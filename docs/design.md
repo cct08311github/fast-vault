@@ -1,6 +1,6 @@
 # FastVault 加密與安全設計
 
-狀態：第 3 版，2026-12-24。Fable 兩輪評審的意見都已併入。`vault-core` 可以動工；第 9 節啟用前還要再單獨評審；Gemini 尚未審。
+狀態：第 3 版，2026-12-24。Fable 評審完成，意見都已併入，`vault-core` 與 `vault-store` 可以動工。第 9 節啟用前還要單獨評審。Gemini 尚未審。
 
 這份文件是 FastVault 安全設計的唯一來源，也包含供應密碼給 FastRemote 的專用管道。外觀、溝通格式與安裝方式以全家桶設計和 `fast-common` 為準，這裡不重複。
 
@@ -136,7 +136,7 @@ XML 解析後保留成完整的節點樹，只改我們認得的節點，其餘�
 
 KeyCheck 裡放的是金鑰衍生的結果而不是主密碼的雜湊，所以在解鎖期間偷到內容的人，每猜一次主密碼仍要付出一輪 Argon2 的成本。換主密碼時也更新標準欄位 `MasterKeyChanged`，但不靠它判斷。
 
-KeePassXC 合併兩個資料庫時，可能用來源的 Meta CustomData 整組取代或移除我們的欄位 **[已驗證]**。FastVault 存檔時也寫入 KeePassXC 用來比新舊的 `_LAST_MODIFIED`，避免合併較舊的檔就全部被清掉。缺少任何一個 `FastVault.*` 欄位時，只重建缺的部分，並採安全的一邊：沒有核准、沒有有效的復原碼、Revision 從本機紀錄的最大值加 1。欄位被換成別的保險箱的值時，`VaultId` 會和 `state` 不同，這時當作 `state` 遺失處理。密碼資料本身不受影響。
+KeePassXC 合併兩個資料庫時，可能用來源的 Meta CustomData 整組取代或移除我們的欄位 **[已驗證]**。FastVault 存檔時也寫入 KeePassXC 用來比新舊的 `_LAST_MODIFIED`，避免合併較舊的檔就全部被清掉。日期格式照 KeePassXC 的寫法，例如 `Thu Dec 24 13:00:27 2026 GMT`。缺少任何一個 `FastVault.*` 欄位時，只重建缺的部分，並採安全的一邊：沒有核准、沒有有效的復原碼、Revision 從本機紀錄的最大值加 1。欄位被換成別的保險箱的值時，`VaultId` 會和 `state` 不同，這時當作 `state` 遺失處理。密碼資料本身不受影響。
 
 ### 4.4 為什麼不直接用 `keepass` 套件
 
