@@ -9,8 +9,18 @@ fn every_listed_form_is_found() {
     .map(|n| format!("{{{n}}}"))
     .collect();
     for part in [
-        "RMVSCM", "WITHOUTSCHEME", "SCM", "SCHEME", "HOST", "PORT", "PATH", "QUERY", "FRAGMENT",
-        "USERINFO", "USERNAME", "PASSWORD",
+        "RMVSCM",
+        "WITHOUTSCHEME",
+        "SCM",
+        "SCHEME",
+        "HOST",
+        "PORT",
+        "PATH",
+        "QUERY",
+        "FRAGMENT",
+        "USERINFO",
+        "USERNAME",
+        "PASSWORD",
     ] {
         forms.push(format!("{{URL:{part}}}"));
     }
@@ -18,7 +28,12 @@ fn every_listed_form_is_found() {
         forms.push(format!("{{DT_{part}}}"));
         forms.push(format!("{{DT_UTC_{part}}}"));
     }
-    for prefixed in ["{S:field}", "{REF:P@I:0123}", "{T-CONV:/a/UPPER/}", "{T-REPLACE-RX:/a/b/c/}"] {
+    for prefixed in [
+        "{S:field}",
+        "{REF:P@I:0123}",
+        "{T-CONV:/a/UPPER/}",
+        "{T-REPLACE-RX:/a/b/c/}",
+    ] {
         forms.push(prefixed.to_string());
     }
     for form in &forms {
@@ -31,10 +46,33 @@ fn every_listed_form_is_found() {
 #[test]
 fn ordinary_braces_are_text() {
     for text in [
-        "", "{", "}", "{}", "x{3}y", "{TITLE", "TITLE}", "{ TITLE}", "{TITLE }", "{TITLES}",
-        "{USER}", "{URL:}", "{URL:HOSTS}", "{URL:HOST", "{URL-HOST}", "{DT_}", "{DT_UTC_}",
-        "{DT_WEEK}", "{DT_UTC}", "{S}", "{REF}", "{T-CONV}", "{T-REPLACE:a}", "S:x",
-        "｛TITLE｝", "{ＴＩＴＬＥ}", "{TİTLE}",
+        "",
+        "{",
+        "}",
+        "{}",
+        "x{3}y",
+        "{TITLE",
+        "TITLE}",
+        "{ TITLE}",
+        "{TITLE }",
+        "{TITLES}",
+        "{USER}",
+        "{URL:}",
+        "{URL:HOSTS}",
+        "{URL:HOST",
+        "{URL-HOST}",
+        "{DT_}",
+        "{DT_UTC_}",
+        "{DT_WEEK}",
+        "{DT_UTC}",
+        "{S}",
+        "{REF}",
+        "{T-CONV}",
+        "{T-REPLACE:a}",
+        "S:x",
+        "｛TITLE｝",
+        "{ＴＩＴＬＥ}",
+        "{TİTLE}",
     ] {
         assert!(!contains(text), "{text}");
     }

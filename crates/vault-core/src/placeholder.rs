@@ -4,8 +4,18 @@ const NAMES: [&str; 9] = [
     "TITLE", "USERNAME", "PASSWORD", "NOTES", "TOTP", "TIMEOTP", "URL", "UUID", "DB_DIR",
 ];
 const URL_PARTS: [&str; 12] = [
-    "RMVSCM", "WITHOUTSCHEME", "SCM", "SCHEME", "HOST", "PORT", "PATH", "QUERY", "FRAGMENT",
-    "USERINFO", "USERNAME", "PASSWORD",
+    "RMVSCM",
+    "WITHOUTSCHEME",
+    "SCM",
+    "SCHEME",
+    "HOST",
+    "PORT",
+    "PATH",
+    "QUERY",
+    "FRAGMENT",
+    "USERINFO",
+    "USERNAME",
+    "PASSWORD",
 ];
 const DATE_PARTS: [&str; 7] = ["SIMPLE", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
 // These take free text, so the opening alone is enough to refuse.
