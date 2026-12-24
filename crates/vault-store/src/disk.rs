@@ -1,0 +1,139 @@
+//! The file operations the store needs, so that tests can interrupt each one.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskError {
+    NotFound,
+    AlreadyExists,
+    /// Held by another program (antivirus, sync tool).
+    Busy,
+    TooLarge,
+    Other(io::ErrorKind),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirItem {
+    pub name: String,
+    pub is_dir: bool,
+}
+
+/// `Sync` so that work outside the queue can run on another thread.
+pub trait Disk: Sync {
+    fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError>;
+    /// Creates a file that must not exist yet. Not durable until `sync`.
+    fn create_new(&self, path: &Path, bytes: &[u8]) -> Result<(), DiskError>;
+    /// Makes the content and the name of the file durable.
+    fn sync(&self, path: &Path) -> Result<(), DiskError>;
+    /// Must fail with `AlreadyExists` rather than replace `to`.
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), DiskError>;
+    /// Moves `from` over `to`; durable once it returns `Ok`.
+    fn replace(&self, from: &Path, to: &Path) -> Result<(), DiskError>;
+    fn remove(&self, path: &Path) -> Result<(), DiskError>;
+    fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError>;
+    /// Creates the folder and its parents; `Ok` if it already exists.
+    fn create_dir(&self, path: &Path) -> Result<(), DiskError>;
+    /// Pause before trying an occupied file again.
+    fn wait(&self, millis: u64);
+}
+
+/// Portable implementation. On Windows `vault-win` implements [`Disk`] itself,
+/// because only `MoveFileExW` with write-through gives `rename` and `replace`
+/// the guarantees above; here `rename` relies on there being one writer.
+pub struct RealDisk;
+
+impl From<io::Error> for DiskError {
+    fn from(e: io::Error) -> Self {
+        // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
+        if cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)) {
+            return Self::Busy;
+        }
+        match e.kind() {
+            io::ErrorKind::NotFound => Self::NotFound,
+            io::ErrorKind::AlreadyExists => Self::AlreadyExists,
+            io::ErrorKind::ResourceBusy => Self::Busy,
+            kind => Self::Other(kind),
+        }
+    }
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+impl Disk for RealDisk {
+    fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
+        let file = fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        if len > max {
+            return Err(DiskError::TooLarge);
+        }
+        let mut out = Vec::with_capacity(usize::try_from(len).map_err(|_| DiskError::TooLarge)?);
+        // The file may grow while it is read, so the cap applies here too.
+        file.take(max.saturating_add(1)).read_to_end(&mut out)?;
+        if out.len() as u64 > max {
+            return Err(DiskError::TooLarge);
+        }
+        Ok(out)
+    }
+
+    fn create_new(&self, path: &Path, bytes: &[u8]) -> Result<(), DiskError> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Ok(file.write_all(bytes)?)
+    }
+
+    fn sync(&self, path: &Path) -> Result<(), DiskError> {
+        // Windows can only flush a handle opened for writing.
+        fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
+        Ok(sync_parent(path)?)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), DiskError> {
+        match fs::symlink_metadata(to) {
+            Ok(_) => Err(DiskError::AlreadyExists),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(fs::rename(from, to)?),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn replace(&self, from: &Path, to: &Path) -> Result<(), DiskError> {
+        fs::rename(from, to)?;
+        Ok(sync_parent(to)?)
+    }
+
+    fn remove(&self, path: &Path) -> Result<(), DiskError> {
+        Ok(fs::remove_file(path)?)
+    }
+
+    fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            // Our own names are ASCII, so anything else is not ours.
+            if let Ok(name) = entry.file_name().into_string() {
+                let is_dir = entry.file_type()?.is_dir();
+                out.push(DirItem { name, is_dir });
+            }
+        }
+        Ok(out)
+    }
+
+    fn create_dir(&self, path: &Path) -> Result<(), DiskError> {
+        Ok(fs::create_dir_all(path)?)
+    }
+
+    fn wait(&self, millis: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(millis));
+    }
+}
