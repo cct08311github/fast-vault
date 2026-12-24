@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use vault_core::grant::{
-    Fingerprint, Grant, Host, Protocol, digest, password_version, split_account, supplied,
+    Fingerprint, Grant, Host, Protocol, credential_version, digest, split_account, supplied,
     version_key_id,
 };
 
@@ -129,16 +129,50 @@ fn anything_unclear_is_no_grant() {
     }
 }
 
+// RDP may pin the certificate; adding, changing or dropping one breaks the approval.
+#[test]
+fn rdp_certificate_fingerprint() {
+    let pinned = RDP.replace(
+        r#""fingerprint":null"#,
+        r#""fingerprint":{"key_type":"x509","sha256":"AbCd"}"#,
+    );
+    let grant = Grant::parse(&json("acc", &[&pinned])).unwrap();
+    let mut host = rdp();
+    assert!(!grant.matches("acc", &host));
+    host.fingerprint = Some(Fingerprint {
+        key_type: "x509".into(),
+        sha256: "AbCd".into(),
+    });
+    assert!(grant.matches("acc", &host));
+    assert!(
+        !Grant::parse(&json("acc", &[RDP]))
+            .unwrap()
+            .matches("acc", &host)
+    );
+    host.fingerprint.as_mut().unwrap().sha256 = "other".into();
+    assert!(!grant.matches("acc", &host));
+}
+
+fn stored(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .map(|(entry, raw)| (format!("FastVault.Grant.{entry}"), raw.to_string()))
+        .collect()
+}
+
 #[test]
 fn an_account_named_twice_is_not_supplied() {
-    let all = BTreeMap::from([
-        ([1; 16], json("twice", &[SSH])),
-        ([2; 16], json("twice", &[RDP])),
-        ([3; 16], json("once", &[RDP])),
-        ([4; 16], "unreadable".to_string()),
+    let all = stored(&[
+        ("a", &json("twice", &[SSH])),
+        ("b", &json("twice", &[RDP])),
+        ("c", &json("once", &[RDP])),
+        ("d", "unreadable"),
     ]);
     let result = supplied(&all);
-    assert_eq!(result.grants.keys().collect::<Vec<_>>(), [&[3; 16]]);
+    assert_eq!(
+        result.grants.keys().collect::<Vec<_>>(),
+        ["FastVault.Grant.c"]
+    );
     assert_eq!(
         result.duplicated_accounts.iter().collect::<Vec<_>>(),
         ["twice"]
@@ -154,23 +188,30 @@ fn hex(bytes: &[u8]) -> String {
 fn keyed_values() {
     let key = [7; 32];
     assert_eq!(
-        hex(&password_version(&key, &[1; 16], b"test-Password-01")),
-        "69377650bad0e977b60a98f74be81b1a"
+        hex(&credential_version(
+            &key,
+            &[1; 16],
+            "user01",
+            "test-Password-01"
+        )),
+        "691057337e50a78967cd684743e378ef"
     );
     assert_eq!(hex(&version_key_id(&key)), "99ec9be0b871b818");
-    let grants = BTreeMap::from([([2; 16], "bc".to_string()), ([1; 16], "a".to_string())]);
+    let grants = stored(&[("b", "bc"), ("a", "a")]);
     assert_eq!(
         hex(&digest(&key, &grants)),
-        "0601b9fe2ce346d814a0957980f1e82580eb6cada79a18bfbc0240216eceb91b"
+        "401208cf2fbf6fd5f1a6228d14ef0329780d03f9a9751f25790054d6d07f1332"
     );
 }
 
 #[test]
-fn digest_separates_entries() {
+fn keyed_values_separate_their_fields() {
     let key = [7; 32];
-    let one = BTreeMap::from([([1; 16], "ab".to_string())]);
-    let other = BTreeMap::from([([1; 16], "a".to_string())]);
-    assert_ne!(digest(&key, &one), digest(&key, &other));
+    let version = |user, password| credential_version(&key, &[1; 16], user, password);
+    assert_ne!(version("ab", "c"), version("a", "bc"));
+    assert_ne!(version("a", "c"), version("b", "c"));
+    let one = stored(&[("a", "ab")]);
+    assert_ne!(digest(&key, &one), digest(&key, &stored(&[("a", "a")])));
     assert_ne!(digest(&key, &one), digest(&key, &BTreeMap::new()));
     assert_ne!(digest(&key, &one), digest(&[8; 32], &one));
 }

@@ -104,16 +104,17 @@ fn has_object_shape(raw: &str) -> bool {
 }
 
 pub struct Supplied {
-    pub grants: BTreeMap<[u8; 16], Grant>,
+    pub grants: BTreeMap<String, Grant>,
     /// Account ids found in more than one entry, to be explained to the user.
     pub duplicated_accounts: BTreeSet<String>,
 }
 
-/// The usable grants among all stored ones, keyed by entry UUID.
-pub fn supplied(all: &BTreeMap<[u8; 16], String>) -> Supplied {
-    let mut grants: BTreeMap<[u8; 16], Grant> = all
+/// The usable grants among all stored ones, keyed like `all` by the CustomData
+/// key, `FastVault.Grant.<entry UUID>`.
+pub fn supplied(all: &BTreeMap<String, String>) -> Supplied {
+    let mut grants: BTreeMap<String, Grant> = all
         .iter()
-        .filter_map(|(entry, raw)| Some((*entry, Grant::parse(raw)?)))
+        .filter_map(|(key, raw)| Some((key.clone(), Grant::parse(raw)?)))
         .collect();
     let mut seen = BTreeSet::new();
     let duplicated_accounts: BTreeSet<String> = grants
@@ -143,14 +144,18 @@ fn finish(mac: Hmac<Sha256>) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-/// Check value over all grants. Keys and values are length-prefixed (u64 LE).
-pub fn digest(version_key: &[u8; 32], grants: &BTreeMap<[u8; 16], String>) -> [u8; 32] {
+// u32 LE length then the bytes. Every input comes from a file capped far below 4 GiB.
+fn framed(mac: &mut Hmac<Sha256>, part: &str) {
+    mac.update(&(part.len() as u32).to_le_bytes());
+    mac.update(part.as_bytes());
+}
+
+/// Check value over all grants, in byte order of their keys.
+pub fn digest(version_key: &[u8; 32], grants: &BTreeMap<String, String>) -> [u8; 32] {
     let mut mac = mac(version_key, "fastvault/v1/grants");
-    for (entry, raw) in grants {
-        for part in [entry.as_slice(), raw.as_bytes()] {
-            mac.update(&(part.len() as u64).to_le_bytes());
-            mac.update(part);
-        }
+    for (key, value) in grants {
+        framed(&mut mac, key);
+        framed(&mut mac, value);
     }
     finish(mac)
 }
@@ -163,10 +168,17 @@ fn truncated<const N: usize>(full: [u8; 32]) -> [u8; N] {
     out
 }
 
-pub fn password_version(version_key: &[u8; 32], entry: &[u8; 16], password: &[u8]) -> [u8; 16] {
-    let mut mac = mac(version_key, "fastvault/v1/password-version");
+/// Changes when the user name or the password does (design 9.5).
+pub fn credential_version(
+    version_key: &[u8; 32],
+    entry: &[u8; 16],
+    username: &str,
+    password: &str,
+) -> [u8; 16] {
+    let mut mac = mac(version_key, "fastvault/v1/credential-version");
     mac.update(entry);
-    mac.update(password);
+    framed(&mut mac, username);
+    framed(&mut mac, password);
     truncated(finish(mac))
 }
 

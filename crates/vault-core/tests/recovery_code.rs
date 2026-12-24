@@ -30,6 +30,8 @@ fn known_answers() {
     for (entropy, text) in VECTORS {
         let code = generate(&mut Fixed(entropy.to_vec())).unwrap();
         assert_eq!(code.as_str(), text);
+        // The full printed text is the recovery file's password (design 5.1).
+        assert_eq!(code.len(), 44);
         assert_eq!(parse(text).unwrap().as_str(), text);
     }
 }
