@@ -206,7 +206,8 @@ pub fn parse(data: &[u8], unprotect: &mut Unprotect<'_>) -> Result<Element> {
             Event::Comment(t) => push_node(&mut stack, Node::Comment, &t.xml10_content())?,
             Event::PI(t) => {
                 let t = std::str::from_utf8(t.as_ref().as_ref()).map_err(|_| Error::BadXml)?;
-                push_node(&mut stack, Node::Pi, t)?;
+                let t = t.replace("\r\n", "\n").replace('\r', "\n");
+                push_node(&mut stack, Node::Pi, &t)?;
             }
             Event::Eof => break,
             _ => return Err(Error::BadXml),

@@ -249,7 +249,7 @@ fn exposes_kdf_and_public_data_without_a_key() {
 #[test]
 fn wrong_key() {
     let locked = Locked::parse(&write(&sample())).unwrap();
-    let other = TransformedKey::from_bytes([0; 32]);
+    let other = TransformedKey::from_bytes(&[0; 32]);
     assert_eq!(
         locked.open(&other, &mut SystemRandom).err(),
         Some(Error::WrongKeyOrDamaged)
@@ -315,11 +315,23 @@ fn refuses_malformed_headers() {
         }));
     }
     damaged(error_of(|b| set(&mut b.inner, 1, [3, 0, 0])));
-    damaged(error_of(|b| set(&mut b.inner, 2, [1; 63])));
+    for len in [0, 1025] {
+        damaged(error_of(|b| set(&mut b.inner, 2, vec![1; len])));
+    }
     damaged(error_of(|b| b.inner.push((3, vec![]))));
     damaged(error_of(|b| b.inner.push((3, vec![2, 0]))));
     assert_eq!(error_of(|b| b.xml = b"<Other/>".to_vec()), Error::BadXml);
     assert_eq!(error_of(|b| b.xml.clear()), Error::BadXml);
+}
+
+#[test]
+fn any_reasonable_inner_key_is_read_and_64_bytes_written() {
+    for len in [1, 32, 64, 1024] {
+        let mut b = Build::default();
+        set(&mut b.inner, 2, vec![9; len]);
+        let db = open(&b.file()).unwrap_or_else(|e| panic!("{len}: {e}"));
+        assert_eq!(unpack(&write(&db)).inner[1].1.len(), 64);
+    }
 }
 
 #[test]

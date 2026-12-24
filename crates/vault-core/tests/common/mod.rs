@@ -21,7 +21,7 @@ pub const AES_UUID: u128 = 0x31C1F2E6BF714350BE5805216AFC5AFF;
 pub const CHACHA_UUID: u128 = 0xD6038A2B8B6F4CB5A524339A31DBB59A;
 
 pub fn key() -> TransformedKey {
-    TransformedKey::from_bytes(T)
+    TransformedKey::from_bytes(&T)
 }
 
 pub type Fields = Vec<(u8, Vec<u8>)>;
@@ -168,22 +168,13 @@ impl Build {
     }
 
     pub fn file_with(&self, mut payload: Vec<u8>) -> Vec<u8> {
-        let mut out = 0x9AA2D903u32.to_le_bytes().to_vec();
-        out.extend(0xB54BFB67u32.to_le_bytes());
-        out.extend(self.version.to_le_bytes());
-        for (id, value) in &self.header {
-            tlv(&mut out, *id, value);
-        }
-        tlv(&mut out, 0, b"\r\n\r\n");
-        let find = |id| self.header.iter().find(|f| f.0 == id).map(|f| &f.1[..]);
-        let (k, base) = keys(find(4).unwrap_or(&[]));
+        let (k, _) = keys(self.field(4));
         if self.gzip {
             payload = gzip(&payload);
         }
         payload.extend(&self.junk);
-        let iv = find(7).unwrap_or(&[]);
-        let is_aes = find(2) == Some(&AES_UUID.to_be_bytes());
-        if is_aes && iv.len() == 16 {
+        let iv = self.field(7);
+        if self.field(2) == AES_UUID.to_be_bytes() && iv.len() == 16 {
             payload = cbc::Encryptor::<Aes256>::new_from_slices(&k, iv)
                 .unwrap()
                 .encrypt_padded_vec::<Pkcs7>(&payload);
@@ -192,11 +183,29 @@ impl Build {
                 .unwrap()
                 .apply_keystream(&mut payload);
         }
+        self.assemble(&payload)
+    }
+
+    fn field(&self, id: u8) -> &[u8] {
+        let found = self.header.iter().find(|f| f.0 == id);
+        found.map_or(&[], |f| &f.1[..])
+    }
+
+    /// Header and authentication around an already encrypted payload.
+    pub fn assemble(&self, data: &[u8]) -> Vec<u8> {
+        let mut out = 0x9AA2D903u32.to_le_bytes().to_vec();
+        out.extend(0xB54BFB67u32.to_le_bytes());
+        out.extend(self.version.to_le_bytes());
+        for (id, value) in &self.header {
+            tlv(&mut out, *id, value);
+        }
+        tlv(&mut out, 0, b"\r\n\r\n");
+        let (_, base) = keys(self.field(4));
         let hash = Sha256::digest(&out);
         let header_mac = mac(&base, u64::MAX, &[&out]);
         out.extend(hash);
         out.extend(header_mac);
-        let blocks = payload.chunks(self.block).chain([&[][..]]);
+        let blocks = data.chunks(self.block).chain([&[][..]]);
         for (i, data) in blocks.enumerate() {
             let size = (data.len() as u32).to_le_bytes();
             out.extend(mac(

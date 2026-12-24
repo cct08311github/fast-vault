@@ -70,9 +70,9 @@ fn argon2_matches_the_reference_implementation() {
             parallelism: p.parse().unwrap(),
             salt: hex(salt),
         };
-        let key = CompositeKey::from_bytes(hex(password).try_into().unwrap());
+        let key = CompositeKey::from_bytes(&hex(password).try_into().unwrap());
         let got = params.derive(&key, 1 << 30).unwrap();
-        let want = TransformedKey::from_bytes(hex(tag).try_into().unwrap());
+        let want = TransformedKey::from_bytes(&hex(tag).try_into().unwrap());
         assert!(
             got.same(&want),
             "vector {count}: {kind} {version} {m} {t} {p}"

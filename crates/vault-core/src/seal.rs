@@ -29,10 +29,11 @@ pub struct Sealed {
 
 impl Sealer {
     pub fn new(rng: &mut dyn Random) -> Result<Self> {
-        let mut key = Zeroizing::new([0u8; 32]);
-        rng.fill(key.as_mut())?;
+        // Filled where it will live, so no copy stays on the stack.
+        let mut key = Arc::new(Zeroizing::new([0u8; 32]));
+        rng.fill(Arc::make_mut(&mut key).as_mut())?;
         Ok(Self {
-            key: Arc::new(key),
+            key,
             next: Arc::default(),
         })
     }

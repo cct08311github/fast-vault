@@ -50,8 +50,8 @@ fn leaf_text_is_exact() {
 
 #[test]
 fn drops_only_indentation_and_normalises_line_ends() {
-    let text = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>\r\n<a>\r\n\t<b>x\r\ny\rz&apos;&#65;</b>\r\n\t<c />\r\n</a>\r\n";
-    assert_eq!(round_trip(text), "<a><b>x\ny\nz'A</b><c/></a>");
+    let text = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>\r\n<a>\r\n\t<b>x\r\ny\rz&apos;&#65;</b><?p a\r\nb\rc?>\r\n\t<c />\r\n</a>\r\n";
+    assert_eq!(round_trip(text), "<a><b>x\ny\nz'A</b><?p a\nb\nc?><c/></a>");
 }
 
 #[test]

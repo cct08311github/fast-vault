@@ -3,9 +3,10 @@
 use aes::Aes256;
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
+use sha2::digest::{FixedOutputReset, Output};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::random::Random;
@@ -24,33 +25,46 @@ const AES_KDF: [u8; 16] = 0xC9D9F39A628A4460BF740D08C18A4FEA_u128.to_be_bytes();
 // KeePassXC's identifier for the same function in KDBX 4 files.
 const AES_KDF_KDBX4: [u8; 16] = 0x7C02BB8279A74AC0927D114A00648238_u128.to_be_bytes();
 
+/// A 32-byte secret on the heap, so moving its owner leaves no copy behind.
+type Secret = Box<Zeroizing<[u8; 32]>>;
+
+/// Hashes straight into `out`; the hasher wipes its own state when dropped.
+pub(crate) fn hash_into<D: Digest + FixedOutputReset>(parts: &[&[u8]], out: &mut Output<D>) {
+    let mut hasher = D::new();
+    parts.iter().for_each(|p| Digest::update(&mut hasher, p));
+    Digest::finalize_into_reset(&mut hasher, out);
+}
+
 /// SHA256(SHA256(password)). As good as the password itself.
-#[derive(ZeroizeOnDrop)]
-pub struct CompositeKey([u8; 32]);
+pub struct CompositeKey(Secret);
 
 impl CompositeKey {
     pub fn from_password(password: &str) -> Self {
-        let inner = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(password.as_bytes())));
-        Self(Sha256::digest(*inner).into())
+        let mut inner = Zeroizing::new([0; 32]);
+        hash_into::<Sha256>(&[password.as_bytes()], (&mut *inner).into());
+        let mut key = Secret::default();
+        hash_into::<Sha256>(&[inner.as_slice()], (&mut **key).into());
+        Self(key)
     }
 
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+    pub fn from_bytes(bytes: &[u8; 32]) -> Self {
+        let mut key = Secret::default();
+        key.copy_from_slice(bytes);
+        Self(key)
     }
 }
 
 /// The KDF output, the only key kept while unlocked.
-#[derive(ZeroizeOnDrop)]
-pub struct TransformedKey(pub(crate) [u8; 32]);
+pub struct TransformedKey(pub(crate) Secret);
 
 impl TransformedKey {
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
+    pub fn from_bytes(bytes: &[u8; 32]) -> Self {
+        Self(CompositeKey::from_bytes(bytes).0)
     }
 
     /// Constant time.
     pub fn same(&self, other: &Self) -> bool {
-        self.0.ct_eq(&other.0).into()
+        self.0.ct_eq(&**other.0).into()
     }
 }
 
@@ -122,7 +136,7 @@ impl KdfParams {
     /// Argon2 runs on the shared rayon pool, so never on more threads than cores.
     pub fn derive(&self, key: &CompositeKey, physical_memory: u64) -> Result<TransformedKey> {
         self.check(physical_memory)?;
-        let mut out = TransformedKey([0; 32]);
+        let mut out = TransformedKey(Secret::default());
         match self {
             Self::Argon2 {
                 variant,
@@ -140,8 +154,9 @@ impl KdfParams {
                     Some(32),
                 )
                 .map_err(|_| Error::KdfLimits)?;
-                // Allocated here so that running out of memory is an error, not an abort.
-                let mut blocks = Vec::new();
+                // Our own work area: running out of memory is an error rather
+                // than an abort, and it is wiped however this returns.
+                let mut blocks = Zeroizing::new(Vec::new());
                 blocks
                     .try_reserve_exact(params.block_count())
                     .map_err(|_| Error::KdfLimits)?;
@@ -155,18 +170,23 @@ impl KdfParams {
                     Argon2Version::V13 => Version::V0x13,
                 };
                 Argon2::new(algorithm, version, params)
-                    .hash_password_into_with_memory(&key.0, salt, &mut out.0, &mut blocks)
+                    .hash_password_into_with_memory(
+                        key.0.as_slice(),
+                        salt,
+                        out.0.as_mut_slice(),
+                        blocks.as_mut_slice(),
+                    )
                     .map_err(|_| Error::KdfLimits)?;
             }
             Self::AesKdf { rounds, salt } => {
                 let cipher = Aes256::new(salt.into());
-                out.0 = key.0;
-                // Two 16-byte blocks in place, so no second copy of the key exists.
-                let (halves, _) = Array::slice_as_chunks_mut(&mut out.0);
+                let mut work = Zeroizing::new(**key.0);
+                // Two 16-byte blocks in place.
+                let (halves, _) = Array::slice_as_chunks_mut(work.as_mut_slice());
                 for _ in 0..*rounds {
                     cipher.encrypt_blocks(halves);
                 }
-                out.0 = Sha256::digest(out.0).into();
+                hash_into::<Sha256>(&[work.as_slice()], (&mut **out.0).into());
             }
         }
         Ok(out)
@@ -368,7 +388,7 @@ mod tests {
 
     #[test]
     fn aes_kdf_is_repeated_ecb_then_sha256() {
-        let key = CompositeKey::from_bytes([1; 32]);
+        let key = CompositeKey::from_bytes(&[1; 32]);
         let cipher = Aes256::new((&[9; 32]).into());
         let mut want = [1u8; 32];
         for _ in 0..3 {
@@ -377,8 +397,8 @@ mod tests {
             }
         }
         let got = aes(3).derive(&key, RAM).unwrap();
-        assert!(got.same(&TransformedKey::from_bytes(Sha256::digest(want).into())));
-        assert!(!got.same(&TransformedKey::from_bytes([0; 32])));
+        assert!(got.same(&TransformedKey::from_bytes(&Sha256::digest(want).into())));
+        assert!(!got.same(&TransformedKey::from_bytes(&[0; 32])));
     }
 
     #[test]
