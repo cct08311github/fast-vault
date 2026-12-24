@@ -1,0 +1,30 @@
+mod common;
+
+use common::*;
+
+#[test]
+fn draft_is_stored_listed_read_and_removed() {
+    let d = disk();
+    let s = store(&d);
+    assert_eq!(s.drafts().unwrap(), Vec::<String>::new());
+    let name = s.store_draft(b"draft".to_vec()).ok().unwrap();
+    assert_eq!(s.drafts().unwrap(), [name.clone()]);
+    assert_eq!(s.read_draft(&name).unwrap(), b"draft");
+    s.remove_draft(&name).unwrap();
+    assert_eq!(s.drafts().unwrap(), Vec::<String>::new());
+    assert!(s.read_draft("../state").is_err());
+}
+
+#[test]
+fn a_failed_write_returns_the_bytes() {
+    let d = disk();
+    let s = store(&d);
+    d.set_full(true);
+    let Err(failed) = s.store_draft(b"draft".to_vec()) else {
+        panic!("written to a full disk");
+    };
+    assert_eq!(failed.bytes, b"draft");
+    assert_eq!(s.drafts().unwrap(), Vec::<String>::new());
+    d.set_full(false);
+    assert!(s.store_draft(failed.bytes).is_ok());
+}
