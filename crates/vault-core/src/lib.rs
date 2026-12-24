@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod kdbx;
 pub mod kdf;
 pub mod random;
 pub mod seal;
