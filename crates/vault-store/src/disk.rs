@@ -20,7 +20,8 @@ pub struct DirItem {
     pub is_dir: bool,
 }
 
-pub trait Disk {
+/// `Sync` so that work outside the queue can run on another thread.
+pub trait Disk: Sync {
     fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError>;
     /// Creates a file that must not exist yet. Not durable until `sync`.
     fn create_new(&self, path: &Path, bytes: &[u8]) -> Result<(), DiskError>;

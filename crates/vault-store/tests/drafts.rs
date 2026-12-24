@@ -8,7 +8,7 @@ fn draft_is_stored_listed_read_and_removed() {
     let s = store(&d);
     assert_eq!(s.drafts().unwrap(), Vec::<String>::new());
     let name = s.store_draft(b"draft".to_vec()).ok().unwrap();
-    assert_eq!(s.drafts().unwrap(), [name.clone()]);
+    assert_eq!(s.drafts().unwrap(), std::slice::from_ref(&name));
     assert_eq!(s.read_draft(&name).unwrap(), b"draft");
     s.remove_draft(&name).unwrap();
     assert_eq!(s.drafts().unwrap(), Vec::<String>::new());

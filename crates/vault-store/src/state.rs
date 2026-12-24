@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Hash, Store, names};
+use crate::{Error, Files, Hash, KeyId, Store, names};
 
 const VERSION: u32 = 1;
 const MAX_STATE: u64 = 64 << 10;
@@ -32,6 +32,8 @@ pub struct State {
     /// The content of the main file; `None` before the first swap.
     pub current: Option<Version>,
     pub pending: Option<Version>,
+    pub current_key_id: Option<KeyId>,
+    pub pending_key_id: Option<KeyId>,
     /// Grants check value of the newest content.
     pub grants: Option<Hash>,
     /// When the newest content was written.
@@ -51,6 +53,8 @@ impl State {
             vault_id,
             current: None,
             pending: None,
+            current_key_id: None,
+            pending_key_id: None,
             grants: None,
             saved_at: 0,
             max_revision: 0,
@@ -60,9 +64,20 @@ impl State {
     }
 }
 
-impl Store<'_> {
+impl State {
+    /// The waiting file belongs to another master password than the main file.
+    pub(crate) fn changes_password(&self) -> bool {
+        self.pending.is_some()
+            && matches!(
+                (self.current_key_id, self.pending_key_id),
+                (Some(current), Some(pending)) if current != pending
+            )
+    }
+}
+
+impl Files<'_> {
     /// `None` when the file is missing, unreadable or not understood.
-    pub fn state(&self) -> Option<State> {
+    pub(crate) fn state_on_disk(&self) -> Option<State> {
         let bytes = self.disk.read(&self.layout.state(), MAX_STATE).ok()?;
         let state: State = serde_json::from_slice(&bytes).ok()?;
         (state.version == VERSION).then_some(state)
@@ -75,15 +90,55 @@ impl Store<'_> {
             .layout
             .root
             .join(format!("state.tmp-{}", names::random()?));
-        self.disk.create_new(&tmp, &bytes)?;
-        self.disk.sync(&tmp)?;
-        self.disk.replace(&tmp, &self.layout.state())?;
-        Ok(())
+        let written = (|| {
+            self.disk.create_new(&tmp, &bytes)?;
+            self.disk.sync(&tmp)?;
+            self.disk.replace(&tmp, &self.layout.state())
+        })();
+        if written.is_err() {
+            let _ = self.disk.remove(&tmp);
+        }
+        Ok(written?)
+    }
+}
+
+impl Store<'_> {
+    /// The newest record, written or not.
+    pub fn state(&self) -> Option<State> {
+        self.state.clone()
     }
 
-    pub fn record_second_ok(&self, now: i64) -> Result<(), Error> {
+    /// True while the newest record is only in memory. No password may be
+    /// supplied, nor a revocation reported, until it is written.
+    pub fn state_unsaved(&self) -> bool {
+        self.unsaved
+    }
+
+    /// Tries again to write a record held in memory.
+    pub fn flush_state(&mut self) -> bool {
+        match self.state.clone().filter(|_| self.unsaved) {
+            Some(state) => self.commit(state),
+            None => true,
+        }
+    }
+
+    /// Makes `state` the current record and writes it. False if it could only
+    /// be kept in memory.
+    pub(crate) fn commit(&mut self, state: State) -> bool {
+        let written = self.write_state(&state).is_ok();
+        self.hold(state, written);
+        written
+    }
+
+    pub(crate) fn hold(&mut self, state: State, written: bool) {
+        self.state = Some(state);
+        self.unsaved = !written;
+    }
+
+    pub fn record_second_ok(&mut self, now: i64) -> Result<(), Error> {
         let mut state = self.state().ok_or(Error::Missing)?;
         state.second_ok = Some(now);
-        self.write_state(&state)
+        self.commit(state);
+        Ok(())
     }
 }

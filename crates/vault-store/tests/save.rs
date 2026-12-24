@@ -1,0 +1,975 @@
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::*;
+use vault_store::Store;
+use vault_store::disk::DiskError;
+use vault_store::fake::FakeDisk;
+use vault_store::files::{Action, Copy, MainFile, Outcome, Report, Save, Swap, Warnings};
+use vault_store::state::Version;
+
+fn request<'a>(bytes: &'a [u8], revision: u64, base: Option<(&[u8], u64)>) -> Save<'a> {
+    Save {
+        bytes,
+        revision,
+        key_id: K1,
+        base: base.map(|(b, r)| Version::of(b, r)),
+        main_key_id: K1,
+        vault_id: VAULT,
+        grants: Some([revision as u8; 32]),
+        now: NOW + revision as i64,
+    }
+}
+
+fn save(s: &mut Store, bytes: &[u8], rev: u64, base: Option<(&[u8], u64)>) -> Report {
+    s.save(&request(bytes, rev, base))
+}
+
+fn saved(s: &mut Store, bytes: &[u8], rev: u64, base: Option<(&[u8], u64)>) {
+    let report = save(s, bytes, rev, base);
+    assert_eq!(report.outcome, Outcome::Saved);
+    assert_eq!(report.warnings, Warnings::default());
+}
+
+const V1: &[u8] = b"content number one";
+const V2: &[u8] = b"content number two, longer";
+const V3: &[u8] = b"content number three, longer still";
+
+fn main_path() -> PathBuf {
+    layout().main()
+}
+
+fn main_of(d: &FakeDisk) -> Option<Vec<u8>> {
+    d.get(&main_path())
+}
+
+fn pending_of(s: &Store, d: &FakeDisk) -> Vec<Vec<u8>> {
+    let startup = s.startup().unwrap();
+    startup
+        .pending
+        .iter()
+        .map(|p| d.get(&p.path).unwrap())
+        .collect()
+}
+
+fn backups(d: &FakeDisk) -> Vec<Vec<u8>> {
+    contents(d, &layout().period(&K1))
+}
+
+/// A disk holding a saved V1.
+fn with_v1() -> FakeDisk {
+    let d = disk();
+    saved(&mut store(&d), V1, 1, None);
+    d
+}
+
+/// A disk where V2 is written but the main file is held by another program.
+fn waiting() -> FakeDisk {
+    let d = with_v1();
+    d.set_busy(&main_path(), true);
+    let report = save(&mut store(&d), V2, 2, Some((V1, 1)));
+    assert_eq!(report.outcome, Outcome::SavedPendingSwap);
+    d
+}
+
+#[test]
+fn saving_replaces_the_main_file_and_backs_it_up() {
+    let d = with_v1();
+    let mut s = store(&d);
+    saved(&mut s, V2, 2, Some((V1, 1)));
+    assert_eq!(main_of(&d).unwrap(), V2);
+    assert_eq!(backups(&d).len(), 2);
+    let state = s.state().unwrap();
+    assert_eq!(state.current, Some(Version::of(V2, 2)));
+    assert_eq!(state.pending, None);
+    assert_eq!(state.grants, Some([2; 32]));
+    let start = s.startup().unwrap();
+    assert_eq!(start.action, Action::Open);
+    assert_eq!(start.main, MainFile::Present(Version::of(V2, 2).hash));
+    assert!(
+        !d.files()
+            .iter()
+            .any(|p| p.to_str().unwrap().contains("tmp"))
+    );
+}
+
+#[test]
+fn a_main_file_changed_elsewhere_is_not_written_over() {
+    let d = with_v1();
+    let mut s = store(&d);
+    d.put(&main_path(), b"edited by another program");
+    let before = d.files();
+    let report = save(&mut s, V2, 2, Some((V1, 1)));
+    assert_eq!(report.outcome, Outcome::ChangedElsewhere);
+    assert_eq!(d.files(), before);
+    // Reloading it does not record it; accepting it does.
+    let changed: &[u8] = b"edited by another program";
+    assert_eq!(
+        save(&mut s, V2, 2, Some((changed, 1))).outcome,
+        Outcome::ChangedElsewhere
+    );
+    s.resolve(Some(copy(changed, 1, K1)), &[], VAULT, None, NOW)
+        .unwrap();
+    // Saving on top of it first keeps a backup of that content.
+    saved(&mut s, V2, 2, Some((b"edited by another program", 1)));
+    assert!(backups(&d).contains(&b"edited by another program".to_vec()));
+}
+
+#[test]
+fn a_main_file_that_appears_is_not_taken_for_a_new_vault() {
+    let d = with_v1();
+    let report = save(&mut store(&d), V2, 2, None);
+    assert_eq!(report.outcome, Outcome::ChangedElsewhere);
+}
+
+#[test]
+fn nothing_is_visible_when_the_new_file_cannot_be_written() {
+    let d = with_v1();
+    let mut s = store(&d);
+    for inject in [FakeDisk::set_full, FakeDisk::set_fail_sync] {
+        inject(&d, true);
+        let report = save(&mut s, V2, 2, Some((V1, 1)));
+        assert!(matches!(report.outcome, Outcome::Failed(_)), "{report:?}");
+        inject(&d, false);
+        assert_eq!(main_of(&d).unwrap(), V1);
+        assert_eq!(s.startup().unwrap().pending.len(), 0);
+        assert_eq!(s.startup().unwrap().action, Action::Open);
+    }
+}
+
+#[test]
+fn an_unwritable_backup_folder_is_only_a_warning() {
+    let d = with_v1();
+    d.set_read_only(&layout().backups(), true);
+    let report = save(&mut store(&d), V2, 2, Some((V1, 1)));
+    assert_eq!(report.outcome, Outcome::Saved);
+    assert!(report.warnings.backup_not_updated);
+    assert_eq!(main_of(&d).unwrap(), V2);
+}
+
+#[test]
+fn an_unwritable_state_file_is_only_a_warning() {
+    let d = with_v1();
+    let mut s = store(&d);
+    d.set_read_only(&layout().state(), true);
+    let report = save(&mut s, V2, 2, Some((V1, 1)));
+    assert_eq!(report.outcome, Outcome::Saved);
+    assert!(report.warnings.state_not_written);
+    assert_eq!(main_of(&d).unwrap(), V2);
+}
+
+#[test]
+fn the_second_location_does_not_affect_saving() {
+    let d = with_v1();
+    let mut s = store(&d);
+    d.set_offline(Path::new("/second"), true);
+    saved(&mut s, V2, 2, Some((V1, 1)));
+    assert!(s.sync_second(NOW).is_err());
+    d.set_offline(Path::new("/second"), false);
+    assert_eq!(s.sync_second(NOW), Ok(0));
+    s.record_second_ok(NOW).unwrap();
+    assert_eq!(s.state().unwrap().second_ok, Some(NOW));
+    assert_eq!(contents(&d, Path::new("/second/11111111")).len(), 2);
+}
+
+#[test]
+fn a_busy_main_file_keeps_the_content_waiting() {
+    let d = waiting();
+    let mut s = store(&d);
+    assert_eq!(main_of(&d).unwrap(), V1);
+    assert_eq!(pending_of(&s, &d), [V2]);
+    assert_eq!(s.startup().unwrap().action, Action::Swap);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Waiting);
+    d.set_busy(&main_path(), false);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Done);
+    assert_eq!(main_of(&d).unwrap(), V2);
+    assert_eq!(s.startup().unwrap().pending.len(), 0);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Nothing);
+}
+
+/// Design section 12: save, save again, lock, quit, restart, release.
+#[test]
+fn saving_again_while_waiting_ends_with_the_last_content() {
+    let d = waiting();
+    let report = save(&mut store(&d), V3, 3, Some((V2, 2)));
+    assert_eq!(report.outcome, Outcome::SavedPendingSwap);
+    assert_eq!(pending_of(&store(&d), &d), [V3]);
+    // Locking and quitting leave nothing in memory: a new store on the disk.
+    let mut s = store(&d);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Waiting);
+    d.set_busy(&main_path(), false);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Done);
+    assert_eq!(main_of(&d).unwrap(), V3);
+    assert_eq!(s.startup().unwrap().action, Action::Open);
+}
+
+#[test]
+fn a_changed_main_file_or_lost_state_asks() {
+    for lose_state in [false, true] {
+        let d = waiting();
+        d.set_busy(&main_path(), false);
+        if lose_state {
+            d.delete(&layout().state());
+        } else {
+            d.put(&main_path(), b"edited by another program");
+        }
+        let mut s = store(&d);
+        let before = main_of(&d);
+        assert_eq!(s.startup().unwrap().action, Action::Ask);
+        assert_eq!(s.retry_swap().unwrap().0, Swap::NeedsChoice);
+        assert_eq!(main_of(&d), before);
+        assert_eq!(pending_of(&s, &d), [V2]);
+    }
+}
+
+#[test]
+fn state_from_garbage_or_a_newer_version_counts_as_missing() {
+    let d = waiting();
+    let mut state = store(&d).state().unwrap();
+    state.version = 2;
+    d.put(&layout().state(), &serde_json::to_vec(&state).unwrap());
+    assert_eq!(store(&d).state(), None);
+    d.put(&layout().state(), b"{");
+    let s = store(&d);
+    assert_eq!(s.state(), None);
+    assert_eq!(s.startup().unwrap().action, Action::Ask);
+}
+
+#[test]
+fn an_unreadable_pending_file_is_reported() {
+    let d = waiting();
+    let s = store(&d);
+    let path = s.startup().unwrap().pending[0].path.clone();
+    d.put(&path, &vec![0; (vault_store::MAX_FILE + 1) as usize]);
+    let start = s.startup().unwrap();
+    assert_eq!(start.pending[0].hash, None);
+    assert_eq!(start.action, Action::Ask);
+}
+
+#[test]
+fn a_missing_or_unreadable_main_without_a_match_offers_a_choice() {
+    let d = with_v1();
+    d.delete(&main_path());
+    let s = store(&d);
+    let start = s.startup().unwrap();
+    assert_eq!(start.main, MainFile::Missing);
+    assert_eq!(start.action, Action::ChooseReplacement);
+    assert_eq!(s.backups(&layout().backups()).unwrap().len(), 1);
+
+    d.put(&main_path(), &vec![0; (vault_store::MAX_FILE + 1) as usize]);
+    let start = s.startup().unwrap();
+    assert_eq!(start.main, MainFile::Unreadable);
+    assert_eq!(start.action, Action::ChooseReplacement);
+}
+
+#[test]
+fn a_missing_main_with_a_matching_pending_file_is_swapped_in() {
+    let d = waiting();
+    d.set_busy(&main_path(), false);
+    d.delete(&main_path());
+    let mut s = store(&d);
+    assert_eq!(s.startup().unwrap().action, Action::Swap);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Done);
+    assert_eq!(main_of(&d).unwrap(), V2);
+}
+
+#[test]
+fn a_swap_that_was_not_recorded_is_only_recorded() {
+    let d = waiting();
+    d.set_busy(&main_path(), false);
+    d.put(&main_path(), V2);
+    let mut s = store(&d);
+    assert_eq!(s.startup().unwrap().action, Action::FinishRecord);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Done);
+    let state = s.state().unwrap();
+    assert_eq!(
+        (state.current, state.pending),
+        (Some(Version::of(V2, 2)), None)
+    );
+}
+
+fn copy(bytes: &[u8], revision: u64, key_id: [u8; 16]) -> Copy {
+    Copy {
+        version: Version::of(bytes, revision),
+        key_id,
+    }
+}
+
+/// Waiting on V2 while another program wrote V3 to the main file.
+fn conflict() -> FakeDisk {
+    let d = waiting();
+    d.set_busy(&main_path(), false);
+    d.put(&main_path(), V3);
+    d
+}
+
+#[test]
+fn resolving_moves_the_other_copy_into_its_own_period() {
+    for keep_main in [true, false] {
+        let d = conflict();
+        let mut s = store(&d);
+        let (main, pending) = (copy(V3, 3, K2), copy(V2, 2, K1));
+        let (chosen, other) = if keep_main {
+            (main, pending)
+        } else {
+            (pending, main)
+        };
+        let (swap, _) = s.resolve(Some(chosen), &[other], VAULT, None, NOW).unwrap();
+        assert_eq!(swap, Swap::Done);
+        let (kept, moved) = if keep_main { (V3, V2) } else { (V2, V3) };
+        assert_eq!(main_of(&d).unwrap(), kept);
+        assert!(contents(&d, &layout().period(&other.key_id)).contains(&moved.to_vec()));
+        assert_eq!(s.startup().unwrap().pending.len(), 0);
+        assert_eq!(s.startup().unwrap().action, Action::Open);
+    }
+}
+
+#[test]
+fn resolving_must_account_for_every_copy_and_save_it_first() {
+    let d = conflict();
+    let mut s = store(&d);
+    let err = s
+        .resolve(Some(copy(V3, 3, K1)), &[], VAULT, None, NOW)
+        .unwrap_err();
+    assert_eq!(err, vault_store::Error::NotCovered);
+    d.set_read_only(&layout().backups(), true);
+    let err = s.resolve(Some(copy(V2, 2, K1)), &[copy(V3, 3, K2)], VAULT, None, NOW);
+    assert!(err.is_err());
+    assert_eq!(main_of(&d).unwrap(), V3);
+    assert_eq!(pending_of(&s, &d), [V2]);
+}
+
+#[test]
+fn retiring_both_copies_leaves_them_in_backups_only() {
+    let d = conflict();
+    let mut s = store(&d);
+    s.resolve(None, &[copy(V3, 3, K2), copy(V2, 2, K1)], VAULT, None, NOW)
+        .unwrap();
+    assert_eq!(main_of(&d), None);
+    assert!(contents(&d, &layout().period(&K2)).contains(&V3.to_vec()));
+    assert!(backups(&d).contains(&V2.to_vec()));
+    assert_eq!(s.startup().unwrap().pending.len(), 0);
+    assert_eq!(s.startup().unwrap().action, Action::ChooseReplacement);
+}
+
+#[test]
+fn a_damaged_main_file_is_renamed_and_never_overwritten() {
+    let d = with_v1();
+    let mut s = store(&d);
+    d.put(&main_path(), b"damage one");
+    let first = s.mark_damaged(NOW).unwrap();
+    d.put(&main_path(), b"damage two");
+    let second = s.mark_damaged(NOW).unwrap();
+    assert_eq!(d.get(&first).unwrap(), b"damage one");
+    assert_eq!(d.get(&second).unwrap(), b"damage two");
+    let name = first.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("vault.damaged-2027"), "{name}");
+    assert_eq!(
+        s.mark_damaged(NOW),
+        Err(vault_store::Error::Disk(DiskError::NotFound))
+    );
+}
+
+#[test]
+fn neither_recorded_nor_swapped_means_not_saved() {
+    for before in [with_v1 as fn() -> FakeDisk, waiting] {
+        let d = before();
+        let mut s = store(&d);
+        let base: (&[u8], u64) = if pending_of(&s, &d).is_empty() {
+            (V1, 1)
+        } else {
+            (V2, 2)
+        };
+        let files = d.files();
+        d.set_busy(&main_path(), true);
+        d.set_read_only(&layout().state(), true);
+        let report = save(&mut s, V3, 3, Some(base));
+        assert_eq!(
+            report.outcome,
+            Outcome::Failed(vault_store::Error::NotRecorded)
+        );
+        // The new file and its backup are gone; anything waiting stays.
+        assert_eq!(d.files(), files);
+        assert!(!s.state_unsaved());
+    }
+}
+
+#[test]
+fn a_record_that_cannot_be_written_is_held_and_retried() {
+    let d = with_v1();
+    let mut s = store(&d);
+    d.set_read_only(&layout().state(), true);
+    let report = save(&mut s, V2, 2, Some((V1, 1)));
+    assert_eq!(report.outcome, Outcome::Saved);
+    assert!(report.warnings.state_not_written);
+    assert!(s.state_unsaved());
+    assert_eq!(s.state().unwrap().current, Some(Version::of(V2, 2)));
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Nothing);
+    assert!(s.state_unsaved());
+    // The next save goes by the record in memory, not the stale one.
+    assert_eq!(save(&mut s, V3, 3, Some((V2, 2))).outcome, Outcome::Saved);
+    d.set_read_only(&layout().state(), false);
+    assert!(s.flush_state());
+    assert!(!s.state_unsaved());
+    assert_eq!(store(&d).state().unwrap().current, Some(Version::of(V3, 3)));
+}
+
+#[test]
+fn a_main_file_changed_during_the_save_is_left_alone() {
+    let mut mismatches = 0;
+    for n in 0..40 {
+        let d = with_v1();
+        d.put_at(n, &main_path(), b"written meanwhile");
+        let mut s = store(&d);
+        let report = save(&mut s, V2, 2, Some((V1, 1)));
+        if report.outcome == Outcome::RecordsMismatch {
+            mismatches += 1;
+            assert_eq!(main_of(&d).unwrap(), b"written meanwhile");
+            assert_eq!(pending_of(&s, &d), [V2]);
+            assert_eq!(s.startup().unwrap().action, Action::Ask);
+        } else {
+            assert_eq!(report.outcome, Outcome::Saved, "op {n}");
+        }
+    }
+    assert!(mismatches > 3);
+}
+
+/// A password change (K1 to K2) that is waiting for the main file.
+fn rekey_waiting(s: &mut Store, d: &FakeDisk) {
+    d.set_busy(&main_path(), true);
+    let report = s.save(&Save {
+        key_id: K2,
+        ..request(V2, 2, Some((V1, 1)))
+    });
+    assert_eq!(report.outcome, Outcome::SavedPendingSwap);
+    d.set_busy(&main_path(), false);
+}
+
+#[test]
+fn a_new_password_is_swapped_in_automatically_only_within_the_session() {
+    let d = with_v1();
+    let mut s = store(&d);
+    rekey_waiting(&mut s, &d);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Done);
+    assert_eq!(s.state().unwrap().current_key_id, Some(K2));
+
+    for restart in [false, true] {
+        let d = with_v1();
+        let mut s = store(&d);
+        rekey_waiting(&mut s, &d);
+        if restart {
+            s = store(&d);
+        } else {
+            s.lock();
+        }
+        assert_eq!(s.startup().unwrap().action, Action::ConfirmPassword);
+        assert_eq!(s.retry_swap().unwrap().0, Swap::NeedsPassword);
+        assert_eq!(main_of(&d).unwrap(), V1);
+        s.confirm_password(Version::of(V2, 2).hash);
+        assert_eq!(s.retry_swap().unwrap().0, Swap::Done);
+        assert_eq!(main_of(&d).unwrap(), V2);
+    }
+}
+
+#[test]
+fn saving_again_during_a_password_change_keeps_the_old_main_period() {
+    let d = with_v1();
+    let mut s = store(&d);
+    rekey_waiting(&mut s, &d);
+    d.set_busy(&main_path(), true);
+    let report = s.save(&Save {
+        key_id: K2,
+        // Even from a caller that names the new period, the record counts.
+        main_key_id: K2,
+        ..request(V3, 3, Some((V2, 2)))
+    });
+    assert_eq!(report.outcome, Outcome::SavedPendingSwap);
+    d.set_busy(&main_path(), false);
+    s.lock();
+    assert_eq!(s.retry_swap().unwrap().0, Swap::NeedsPassword);
+}
+
+#[test]
+fn crash_during_a_password_change_leaves_a_password_that_opens() {
+    for n in 0.. {
+        let mut crashed = false;
+        for mode in [CrashMode::Before, CrashMode::Partial, CrashMode::After] {
+            let d = with_v1();
+            d.crash_at(n, mode);
+            let _ = store(&d).save(&Save {
+                key_id: K2,
+                ..request(V2, 2, Some((V1, 1)))
+            });
+            if !d.crashed() {
+                continue;
+            }
+            crashed = true;
+            for v in d.variants() {
+                let after = d.reboot(v);
+                let what = format!("op {n} {mode:?} {v:?}");
+                let mut s = store(&after);
+                let before = main_of(&after);
+                s.retry_swap().unwrap();
+                // After a restart nothing with the new password moves unasked.
+                assert_eq!(main_of(&after), before, "{what}");
+                match before {
+                    Some(main) => assert!(main == V1 || main == V2, "{what}"),
+                    None => assert!(pending_of(&s, &after).iter().any(|p| p == V2), "{what}"),
+                }
+            }
+        }
+        if !crashed {
+            break;
+        }
+    }
+}
+
+// ---- Every order of save, retry and save again ----
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    Save,
+    Retry,
+    Occupy,
+    Release,
+    Restart,
+}
+
+#[test]
+fn every_order_of_save_and_retry_ends_with_the_newest_content() {
+    use Step::*;
+    const STEPS: [Step; 5] = [Save, Retry, Occupy, Release, Restart];
+    for code in 0..5u32.pow(5) {
+        let order: Vec<Step> = (0..5)
+            .map(|i| STEPS[(code / 5u32.pow(i) % 5) as usize])
+            .collect();
+        let d = with_v1();
+        let mut s = store(&d);
+        let (mut newest, mut revision) = (V1.to_vec(), 1);
+        for step in &order {
+            match step {
+                Save => {
+                    let bytes = format!("content {}", revision + 1).into_bytes();
+                    let report = save(&mut s, &bytes, revision + 1, Some((&newest, revision)));
+                    assert!(
+                        matches!(report.outcome, Outcome::Saved | Outcome::SavedPendingSwap),
+                        "{order:?}: {report:?}"
+                    );
+                    (newest, revision) = (bytes, revision + 1);
+                }
+                Retry => {
+                    let swap = s.retry_swap().unwrap().0;
+                    assert!(
+                        matches!(swap, Swap::Nothing | Swap::Done | Swap::Waiting),
+                        "{order:?}: {swap:?}"
+                    );
+                }
+                Occupy => d.set_busy(&main_path(), true),
+                Release => d.set_busy(&main_path(), false),
+                Restart => s = store(&d),
+            }
+        }
+        d.set_busy(&main_path(), false);
+        s.retry_swap().unwrap();
+        assert_eq!(main_of(&d).unwrap(), newest, "{order:?}");
+        assert_eq!(s.startup().unwrap().action, Action::Open, "{order:?}");
+        assert!(pending_of(&s, &d).is_empty(), "{order:?}");
+    }
+}
+
+#[test]
+fn step_seven_failing_without_a_record_reports_the_change() {
+    let mut reported = 0;
+    for n in 0..40 {
+        let d = with_v1();
+        let mut s = store(&d);
+        d.set_read_only(&layout().state(), true);
+        d.put_at(n, &main_path(), b"written meanwhile");
+        let report = save(&mut s, V2, 2, Some((V1, 1)));
+        if main_of(&d).unwrap() != V2 {
+            reported += 1;
+            assert_eq!(report.outcome, Outcome::ChangedElsewhere, "op {n}");
+            // Neither the new file nor its backup stays behind.
+            assert!(pending_of(&s, &d).is_empty(), "op {n}");
+            assert!(!backups(&d).contains(&V2.to_vec()), "op {n}");
+        }
+    }
+    assert!(reported > 3);
+}
+
+#[test]
+fn saving_on_with_a_state_that_is_never_writable() {
+    for before in [with_v1 as fn() -> FakeDisk, waiting] {
+        let d = before();
+        d.set_busy(&main_path(), false);
+        let mut s = store(&d);
+        d.set_read_only(&layout().state(), true);
+        let (mut newest, mut revision): (Vec<u8>, u64) = match pending_of(&s, &d).pop() {
+            Some(waiting) => (waiting, 2),
+            None => (V1.to_vec(), 1),
+        };
+        for _ in 0..3 {
+            let bytes = format!("content {}", revision + 1).into_bytes();
+            let report = save(&mut s, &bytes, revision + 1, Some((&newest, revision)));
+            assert_eq!(report.outcome, Outcome::Saved);
+            (newest, revision) = (bytes, revision + 1);
+        }
+        assert!(s.state_unsaved());
+        // Restarted with the old record still on disk.
+        for v in d.variants() {
+            let after = d.reboot(v);
+            let mut s = store(&after);
+            assert!(pending_of(&s, &after).is_empty(), "{v:?}");
+            s.retry_swap().unwrap();
+            assert_eq!(main_of(&after).unwrap(), newest, "{v:?}");
+        }
+    }
+}
+
+#[test]
+fn drafts_and_the_second_location_run_beside_a_save() {
+    let d = with_v1();
+    let mut s = store(&d);
+    let files = s.files();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            files.store_draft(b"draft".to_vec()).ok().unwrap();
+            files.sync_second(NOW).unwrap();
+        });
+        saved(&mut s, V2, 2, Some((V1, 1)));
+    });
+    assert_eq!(main_of(&d).unwrap(), V2);
+    assert_eq!(files.drafts().unwrap().len(), 1);
+}
+
+// ---- Interrupting every operation ----
+
+use vault_store::fake::CrashMode;
+
+struct Scenario {
+    name: &'static str,
+    setup: fn() -> FakeDisk,
+    /// The content the save builds on.
+    base: Option<(&'static [u8], u64)>,
+    new: (&'static [u8], u64),
+    /// Content of the last "saved", and of the last "waiting to be swapped".
+    saved: Option<&'static [u8]>,
+    waiting: Option<&'static [u8]>,
+}
+
+/// After a reboot, `retry_swap` must leave a state where nothing is lost and
+/// nothing is left unmentioned.
+fn check(sc: &Scenario, d: &FakeDisk, context: &str) {
+    let mut s = store(d);
+    let (swap, _) = s.retry_swap().unwrap();
+    let start = s.startup().unwrap();
+    let pending = pending_of(&s, d);
+    let main = main_of(d);
+    let new = sc.new.0;
+    let what = format!("{context} swap={swap:?} action={:?}", start.action);
+
+    let kept = main.as_deref() == sc.saved
+        || main.as_deref() == Some(new)
+        || sc.waiting.is_some_and(|w| main.as_deref() == Some(w));
+    assert!(
+        kept,
+        "{what}: main is neither the saved nor the new content"
+    );
+    if let Some(waiting) = sc.waiting {
+        let in_main = main.as_deref() == Some(waiting) || main.as_deref() == Some(new);
+        let listed = pending.iter().any(|p| p == waiting || p == new);
+        assert!(in_main || listed, "{what}: waiting content is gone");
+    }
+    // A copy that differs from the main file is either swapped or asked about.
+    if pending.iter().any(|p| Some(p) != main.as_ref()) {
+        assert_ne!(start.action, Action::Open, "{what}: copy skipped");
+        assert_ne!(start.action, Action::FinishRecord, "{what}: copy skipped");
+    }
+    // Carrying on from an open vault works.
+    if start.action == Action::Open
+        && let Some(bytes) = &main
+    {
+        let revision = if bytes == new { sc.new.1 } else { 1 };
+        let report = save(&mut s, b"saved after the crash", 9, Some((bytes, revision)));
+        assert_eq!(report.outcome, Outcome::Saved, "{what}");
+    }
+}
+
+fn check_reported(sc: &Scenario, d: &FakeDisk, outcome: Outcome) {
+    let what = format!("{} after {outcome:?}", sc.name);
+    match outcome {
+        Outcome::Saved => assert_eq!(main_of(d).as_deref(), Some(sc.new.0), "{what}"),
+        Outcome::SavedPendingSwap => {
+            let mut s = store(d);
+            assert_eq!(s.retry_swap().unwrap().0, Swap::Done, "{what}");
+            assert_eq!(main_of(d).as_deref(), Some(sc.new.0), "{what}");
+        }
+        _ => panic!("{what}"),
+    }
+}
+
+fn crash_everywhere(sc: &Scenario) {
+    let mut n = 0;
+    loop {
+        let mut crashed = false;
+        for mode in [CrashMode::Before, CrashMode::Partial, CrashMode::After] {
+            let d = (sc.setup)();
+            d.crash_at(n, mode);
+            let report = save(&mut store(&d), sc.new.0, sc.new.1, sc.base);
+            if !d.crashed() {
+                // Power lost right after the answer: it must still hold.
+                for v in d.variants() {
+                    check_reported(sc, &d.reboot(v), report.outcome);
+                }
+                continue;
+            }
+            crashed = true;
+            for v in d.variants() {
+                let after = d.reboot(v);
+                let context = format!("{} op {n} {mode:?} {v:?} {report:?}", sc.name);
+                check(sc, &after, &context);
+                // The same again with the main file still occupied.
+                let after = d.reboot(v);
+                after.set_busy(&main_path(), true);
+                let mut s = store(&after);
+                s.retry_swap().unwrap();
+                after.set_busy(&main_path(), false);
+                check(sc, &after, &format!("{context} busy"));
+            }
+        }
+        if !crashed {
+            break;
+        }
+        n += 1;
+    }
+    assert!(n > 5, "{}: only {n} operations", sc.name);
+}
+
+#[test]
+fn crash_while_creating_a_vault() {
+    crash_everywhere(&Scenario {
+        name: "fresh",
+        setup: disk,
+        base: None,
+        new: (V1, 1),
+        saved: None,
+        waiting: None,
+    });
+}
+
+#[test]
+fn crash_during_a_normal_save() {
+    crash_everywhere(&Scenario {
+        name: "normal",
+        setup: with_v1,
+        base: Some((V1, 1)),
+        new: (V2, 2),
+        saved: Some(V1),
+        waiting: None,
+    });
+}
+
+#[test]
+fn crash_while_saving_again_during_a_wait() {
+    crash_everywhere(&Scenario {
+        name: "pending",
+        setup: || {
+            let d = waiting();
+            d.set_busy(&main_path(), false);
+            d
+        },
+        base: Some((V2, 2)),
+        new: (V3, 3),
+        saved: Some(V1),
+        waiting: Some(V2),
+    });
+}
+
+#[test]
+fn crash_while_the_main_file_is_busy() {
+    crash_everywhere(&Scenario {
+        name: "busy",
+        setup: || {
+            let d = with_v1();
+            d.set_busy(&main_path(), true);
+            d
+        },
+        base: Some((V1, 1)),
+        new: (V2, 2),
+        saved: Some(V1),
+        waiting: None,
+    });
+    crash_everywhere(&Scenario {
+        name: "busy and pending",
+        setup: waiting,
+        base: Some((V2, 2)),
+        new: (V3, 3),
+        saved: Some(V1),
+        waiting: Some(V2),
+    });
+}
+
+#[test]
+fn crash_during_retry_keeps_the_waiting_content() {
+    for n in 0.. {
+        let mut crashed = false;
+        for mode in [CrashMode::Before, CrashMode::Partial, CrashMode::After] {
+            let d = waiting();
+            d.set_busy(&main_path(), false);
+            d.crash_at(n, mode);
+            let _ = store(&d).retry_swap();
+            if !d.crashed() {
+                continue;
+            }
+            crashed = true;
+            for v in d.variants() {
+                let after = d.reboot(v);
+                let mut s = store(&after);
+                s.retry_swap().unwrap();
+                assert_eq!(main_of(&after).unwrap(), V2, "op {n} {mode:?} {v:?}");
+                assert_eq!(s.startup().unwrap().action, Action::Open);
+            }
+        }
+        if !crashed {
+            break;
+        }
+    }
+}
+
+#[test]
+fn crash_during_resolve_loses_neither_copy() {
+    for keep_main in [true, false] {
+        for n in 0.. {
+            let mut crashed = false;
+            for mode in [CrashMode::Before, CrashMode::Partial, CrashMode::After] {
+                let d = conflict();
+                let (main, pending) = (copy(V3, 3, K2), copy(V2, 2, K1));
+                let (chosen, other) = if keep_main {
+                    (main, pending)
+                } else {
+                    (pending, main)
+                };
+                d.crash_at(n, mode);
+                let _ = store(&d).resolve(Some(chosen), &[other], VAULT, None, NOW);
+                if !d.crashed() {
+                    continue;
+                }
+                crashed = true;
+                for v in d.variants() {
+                    let after = d.reboot(v);
+                    let mut s = store(&after);
+                    s.retry_swap().unwrap();
+                    let what = format!("{keep_main} op {n} {mode:?} {v:?}");
+                    let all: Vec<Vec<u8>> =
+                        after.files().iter().filter_map(|p| after.get(p)).collect();
+                    for copy in [V2, V3] {
+                        assert!(all.iter().any(|b| b == copy), "{what}: copy lost");
+                    }
+                    let main = main_of(&after);
+                    if pending_of(&s, &after)
+                        .iter()
+                        .any(|p| Some(p) != main.as_ref())
+                    {
+                        assert_ne!(s.startup().unwrap().action, Action::Open, "{what}");
+                    }
+                }
+            }
+            if !crashed {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unrecorded_newer_copy_stops_the_automatic_swap() {
+    let d = waiting();
+    d.put(Path::new("/r/vault.pending-3-0123456789abcdef.kdbx"), V3);
+    d.set_busy(&main_path(), false);
+    let mut s = store(&d);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::NeedsChoice);
+    assert_eq!(main_of(&d).unwrap(), V1);
+    assert_eq!(pending_of(&s, &d).len(), 2);
+}
+
+#[test]
+fn a_replaced_file_that_stays_is_ignored_only_while_its_replacement_exists() {
+    let d = waiting();
+    let mut s = store(&d);
+    let old = s.startup().unwrap().pending[0].path.clone();
+    d.set_busy(&old, true);
+    save(&mut s, V3, 3, Some((V2, 2)));
+    assert_eq!(pending_of(&s, &d), [V3]);
+    assert_eq!(s.startup().unwrap().action, Action::Swap);
+
+    let newer = s.startup().unwrap().pending[0].path.clone();
+    let bytes = d.get(&newer).unwrap();
+    d.delete(&newer);
+    assert_eq!(pending_of(&s, &d), [V2]);
+    assert_eq!(s.startup().unwrap().action, Action::Ask);
+
+    d.put(&newer, &bytes);
+    d.set_busy(&old, false);
+    d.set_busy(&main_path(), false);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Done);
+    assert_eq!(d.get(&old), None);
+}
+
+#[test]
+fn every_order_of_save_and_retry_with_a_failing_state_file() {
+    #[derive(Debug, Clone, Copy)]
+    enum Move {
+        Save,
+        Retry,
+        Occupy,
+        Release,
+        Block,
+        Unblock,
+    }
+    use Move::*;
+    const STEPS: [Move; 6] = [Save, Retry, Occupy, Release, Block, Unblock];
+    for code in 0..6u32.pow(5) {
+        let order: Vec<Move> = (0..5)
+            .map(|i| STEPS[(code / 6u32.pow(i) % 6) as usize])
+            .collect();
+        let d = with_v1();
+        let mut s = store(&d);
+        let (mut newest, mut revision) = (V1.to_vec(), 1);
+        for step in &order {
+            match step {
+                Save => {
+                    let bytes = format!("content {}", revision + 1).into_bytes();
+                    let report = save(&mut s, &bytes, revision + 1, Some((&newest, revision)));
+                    match report.outcome {
+                        Outcome::Saved | Outcome::SavedPendingSwap => {
+                            (newest, revision) = (bytes, revision + 1);
+                        }
+                        // Said not to be saved: the caller keeps what it had.
+                        Outcome::Failed(vault_store::Error::NotRecorded) => {}
+                        other => panic!("{order:?}: {other:?}"),
+                    }
+                }
+                Retry => {
+                    let swap = s.retry_swap().unwrap().0;
+                    assert!(
+                        matches!(swap, Swap::Nothing | Swap::Done | Swap::Waiting),
+                        "{order:?}: {swap:?}"
+                    );
+                }
+                Occupy => d.set_busy(&main_path(), true),
+                Release => d.set_busy(&main_path(), false),
+                Block => d.set_read_only(&layout().state(), true),
+                Unblock => d.set_read_only(&layout().state(), false),
+            }
+        }
+        d.set_busy(&main_path(), false);
+        d.set_read_only(&layout().state(), false);
+        s.retry_swap().unwrap();
+        assert!(!s.state_unsaved(), "{order:?}");
+        assert_eq!(main_of(&d).unwrap(), newest, "{order:?}");
+        let s = store(&d);
+        assert_eq!(s.startup().unwrap().action, Action::Open, "{order:?}");
+        assert!(pending_of(&s, &d).is_empty(), "{order:?}");
+    }
+}

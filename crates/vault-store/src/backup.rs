@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::disk::DiskError;
 use crate::names::{self, BackupName, DAY, parse_backup};
-use crate::{Error, Hash, KeyId, MAX_FILE, Store, hash};
+use crate::{Error, Files, Hash, KeyId, MAX_FILE, hash};
 
 const LATEST: usize = 20;
 const DAYS: i64 = 30;
@@ -65,7 +65,7 @@ fn partial(path: &Path) -> PathBuf {
     name.into()
 }
 
-impl Store<'_> {
+impl Files<'_> {
     fn put_in_period(&self, key_id: &KeyId, name: &str, bytes: &[u8]) -> Result<PathBuf, Error> {
         if bytes.len() as u64 > MAX_FILE {
             return Err(Error::TooLarge);
@@ -137,10 +137,11 @@ impl Store<'_> {
             .filter(|i| !i.is_dir)
             .map(|i| i.name)
             .collect();
-        // Left by an interrupted write.
-        let partials = names
-            .iter()
-            .filter(|n| n.strip_suffix(PARTIAL).is_some_and(|n| kind(n).is_some()));
+        // Left by an interrupted write. Recovery files are left alone.
+        let partials = names.iter().filter(|n| {
+            n.strip_suffix(PARTIAL)
+                .is_some_and(|n| parse_backup(n).is_some())
+        });
         for name in expired(&names, now).iter().chain(partials) {
             let path = dir.join(name);
             if path != verified {

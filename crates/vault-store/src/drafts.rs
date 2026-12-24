@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::{Error, MAX_FILE, Store, names};
+use crate::{Error, Files, MAX_FILE, names};
 
 /// The bytes come back so that the caller can try again later.
 pub struct DraftNotWritten {
@@ -11,7 +11,7 @@ pub struct DraftNotWritten {
     pub bytes: Vec<u8>,
 }
 
-impl Store<'_> {
+impl Files<'_> {
     pub fn store_draft(&self, bytes: Vec<u8>) -> Result<String, DraftNotWritten> {
         let written = (|| {
             if bytes.len() as u64 > MAX_FILE {

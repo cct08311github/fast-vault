@@ -85,6 +85,8 @@ struct Inner {
     ops: u64,
     crash_at: Option<(u64, CrashMode)>,
     crashed: bool,
+    /// Another program's write, made before the given operation.
+    meddle: Option<(u64, PathBuf, Vec<u8>)>,
     busy: BTreeSet<PathBuf>,
     offline: Vec<PathBuf>,
     read_only: Vec<PathBuf>,
@@ -129,6 +131,9 @@ impl Inner {
     fn step(&mut self) -> Result<Option<CrashMode>, DiskError> {
         let n = self.ops;
         self.ops += 1;
+        if let Some((_, path, bytes)) = self.meddle.take_if(|m| m.0 == n) {
+            self.write_durably(&path, &bytes);
+        }
         match self.crash_at {
             Some((at, mode)) if at == n => {
                 self.crashed = true;
@@ -139,6 +144,19 @@ impl Inner {
             }
             _ => Ok(None),
         }
+    }
+
+    fn write_durably(&mut self, path: &Path, bytes: &[u8]) {
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            current: bytes.to_vec(),
+            durable: bytes.to_vec(),
+        });
+        for dir in path.ancestors().skip(1) {
+            self.dirs.insert(dir.into());
+        }
+        self.names.insert(path.into(), id);
+        self.durable.insert(path.into(), id);
     }
 
     fn lookup(&self, path: &Path) -> Result<usize, DiskError> {
@@ -227,17 +245,13 @@ impl FakeDisk {
 
     /// Writes a file as another program would, durably.
     pub fn put(&self, path: &Path, bytes: &[u8]) {
+        self.lock().write_durably(path, bytes);
+    }
+
+    /// Does the same just before the `n`th changing operation from now.
+    pub fn put_at(&self, n: u64, path: &Path, bytes: &[u8]) {
         let mut d = self.lock();
-        let id = d.nodes.len();
-        d.nodes.push(Node {
-            current: bytes.to_vec(),
-            durable: bytes.to_vec(),
-        });
-        for dir in path.ancestors().skip(1) {
-            d.dirs.insert(dir.into());
-        }
-        d.names.insert(path.into(), id);
-        d.durable.insert(path.into(), id);
+        d.meddle = Some((d.ops + n, path.into(), bytes.to_vec()));
     }
 
     pub fn delete(&self, path: &Path) {

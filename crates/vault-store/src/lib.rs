@@ -8,6 +8,7 @@ pub mod disk;
 pub mod drafts;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
+pub mod files;
 pub mod names;
 pub mod state;
 
@@ -17,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 use disk::{DirItem, Disk, DiskError};
 use names::Layout;
+use state::State;
 
 pub type Hash = [u8; 32];
 /// Identifies one master password period.
@@ -41,6 +43,8 @@ pub enum Error {
     NotCovered,
     /// The named copy or location does not exist.
     Missing,
+    /// Neither the record nor the swap could be written; nothing was saved.
+    NotRecorded,
 }
 
 impl From<DiskError> for Error {
@@ -49,12 +53,53 @@ impl From<DiskError> for Error {
     }
 }
 
-pub struct Store<'a> {
+/// File work that needs no record and so stays outside the queue: backups, the
+/// second location and drafts. A job may hold its own copy and run while the
+/// [`Store`] is busy.
+#[derive(Clone)]
+pub struct Files<'a> {
     disk: &'a dyn Disk,
     pub layout: Layout,
 }
 
+/// The single owner of the vault file and its record. Everything that changes
+/// them takes `&mut self`, which makes those operations one queue.
+pub struct Store<'a> {
+    files: Files<'a>,
+    /// The newest record. The copy on disk is read only when this is made.
+    state: Option<State>,
+    unsaved: bool,
+    /// The waiting file of a password change that may be swapped in without
+    /// asking: written or opened since the last lock.
+    confirmed: Option<Hash>,
+}
+
+impl<'a> std::ops::Deref for Store<'a> {
+    type Target = Files<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.files
+    }
+}
+
 impl<'a> Store<'a> {
+    pub fn new(disk: &'a dyn Disk, layout: Layout) -> Self {
+        let files = Files::new(disk, layout);
+        Self {
+            state: files.state_on_disk(),
+            files,
+            unsaved: false,
+            confirmed: None,
+        }
+    }
+
+    /// An independent handle for the work outside the queue.
+    pub fn files(&self) -> Files<'a> {
+        self.files.clone()
+    }
+}
+
+impl<'a> Files<'a> {
     pub fn new(disk: &'a dyn Disk, layout: Layout) -> Self {
         Self { disk, layout }
     }

@@ -1,7 +1,11 @@
 use std::path::Path;
 
+use vault_store::Store;
 use vault_store::disk::{Disk, DiskError, RealDisk};
 use vault_store::fake::{Content, CrashMode, FakeDisk, Variant};
+use vault_store::files::{Action, Outcome, Save};
+use vault_store::names::Layout;
+use vault_store::state::Version;
 
 fn contract(d: &dyn Disk, root: &Path) {
     let (a, b) = (root.join("a"), root.join("b"));
@@ -30,6 +34,40 @@ fn real_disk_keeps_the_contract() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("disk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     contract(&RealDisk, &root);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn saving_works_on_the_real_file_system() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let second = root.join("second");
+    std::fs::create_dir_all(&second).unwrap();
+    let layout = Layout {
+        root: root.join("local"),
+        second: Some(second.clone()),
+    };
+    let mut store = Store::new(&RealDisk, layout);
+    let mut base = None;
+    for (revision, bytes) in [(1, b"one".as_slice()), (2, b"two")] {
+        let report = store.save(&Save {
+            bytes,
+            revision,
+            key_id: [1; 16],
+            base,
+            main_key_id: [1; 16],
+            vault_id: [2; 16],
+            grants: None,
+            now: 1_800_000_000,
+        });
+        assert_eq!(report.outcome, Outcome::Saved);
+        assert_eq!(report.warnings, Default::default());
+        base = Some(Version::of(bytes, revision));
+    }
+    assert_eq!(std::fs::read(store.layout.main()).unwrap(), b"two");
+    assert_eq!(store.startup().unwrap().action, Action::Open);
+    assert_eq!(store.sync_second(1_800_000_000), Ok(0));
+    assert_eq!(store.backups(&second).unwrap().len(), 2);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
