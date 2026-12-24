@@ -82,4 +82,20 @@ cargo test --offline --no-fail-fast
 - 互通測試用的 KeePassXC 指令列程式：`.work/kpx-2.8.0`（可執行）與 `.work/kpx-2.7.12`（還沒執行過），都在各自的 `KeePassXC/KeePassXC.app/Contents/MacOS/keepassxc-cli`。
 - Python（pykeepass、argon2-cffi）：`.work/venv/bin/python`
 - 各部分的工作說明：`.work/brief/`
-- Gemini 第 3 輪的設計審查結果還沒處理：`artifacts/gemini/round3.json`
+
+`.work/` 與 `artifacts/` 都不在 git 裡，只從 GitHub 接手的人看不到。需要的東西請自行準備：`rust-toolchain.toml` 指定的 Rust、`keepassxc-cli`、`pykeepass` 與 `argon2-cffi`。
+
+## 設計審查的現況
+
+- Gemini 第 3 輪原文：[reviews/gemini-design-v5-round3.md](reviews/gemini-design-v5-round3.md)。它認為前一輪的問題都已解決，沒有中、高嚴重度的新問題，核心與存檔可以動工，第 9 節不可動工。
+- 它另列四點低風險細節，**還沒查證，也還沒併入設計**：存檔中立刻鎖定時的金鑰、重啟後刪舊草稿的判斷、清理核准後存檔失敗的處理、日後供應密碼的測試要含 SSH。接手存檔部分時先處理前三點。
+
+## 第 9 節重新設計的依據
+
+以下是 fast-remote 提交 `4873c04` 的實驗回報，這裡沒有重做過：
+
+- 連線程序用低完整性等級，加上 NO_READ_UP 標籤，可以登入，也讀不到加了標籤的檔案與主程式記憶體。FAT32 設定標籤會回報成功但沒有作用，設定後要讀回確認。
+- 擋不住使用者的其他檔案、Windows 認證管理員、剪貼簿、畫面，以及用 DPAPI 解開已拿到的密文。
+- 受限權杖在登入時當掉；AppContainer 還沒有登入成功的證據。
+- 未定案的方向：保險箱的檔案與程序也加上標籤；一次只取一組密碼，經只繼承指定控制代碼的匿名管道交給連線程序。
+- 未解決：FastRemote 的 SSH 與終端解析還在主程式內；被攻破的連線程序仍看得到該條連線的密碼。
