@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod grant;
 pub mod master_password;
 pub mod placeholder;
 pub mod random;
