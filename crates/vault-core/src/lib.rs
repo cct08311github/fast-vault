@@ -4,3 +4,4 @@
 pub mod error;
 pub mod random;
 pub mod seal;
+pub mod variant;
