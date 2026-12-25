@@ -580,22 +580,38 @@ fn every_order_of_save_and_retry_ends_with_the_newest_content() {
 
 #[test]
 fn step_seven_failing_without_a_record_reports_the_change() {
-    let mut reported = 0;
+    let (mut reported, mut moved_first) = (0, 0);
     for n in 0..40 {
         let d = with_v1();
         let mut s = store(&d);
         d.set_read_only(&layout().state(), true);
         d.put_at(n, &main_path(), b"written meanwhile");
         let report = save(&mut s, V2, 2, Some((V1, 1)));
-        if main_of(&d).unwrap() != V2 {
+        if main_of(&d).unwrap() == V2 {
+            continue;
+        }
+        assert!(pending_of(&s, &d).is_empty(), "op {n}");
+        let backed_up = backups(&d).contains(&V2.to_vec());
+        if report.outcome == Outcome::Saved {
+            // The new content was in place first and was then written over.
+            // It is kept in a backup and the change is noticed next time.
+            moved_first += 1;
+            assert!(backed_up, "op {n}");
+            assert_eq!(
+                save(&mut s, V3, 3, Some((V2, 2))).outcome,
+                Outcome::ChangedElsewhere,
+                "op {n}"
+            );
+        } else {
             reported += 1;
             assert_eq!(report.outcome, Outcome::ChangedElsewhere, "op {n}");
             // Neither the new file nor its backup stays behind.
-            assert!(pending_of(&s, &d).is_empty(), "op {n}");
-            assert!(!backups(&d).contains(&V2.to_vec()), "op {n}");
+            assert!(!backed_up, "op {n}");
+            // Every change made before the move is reported.
+            assert_eq!(moved_first, 0, "op {n}");
         }
     }
-    assert!(reported > 3);
+    assert!(reported > 3 && moved_first > 0);
 }
 
 #[test]
@@ -605,8 +621,9 @@ fn saving_on_with_a_state_that_is_never_writable() {
         d.set_busy(&main_path(), false);
         let mut s = store(&d);
         d.set_read_only(&layout().state(), true);
-        let (mut newest, mut revision): (Vec<u8>, u64) = match pending_of(&s, &d).pop() {
-            Some(waiting) => (waiting, 2),
+        let waiting_before = pending_of(&s, &d).pop();
+        let (mut newest, mut revision): (Vec<u8>, u64) = match &waiting_before {
+            Some(waiting) => (waiting.clone(), 2),
             None => (V1.to_vec(), 1),
         };
         for _ in 0..3 {
@@ -616,12 +633,24 @@ fn saving_on_with_a_state_that_is_never_writable() {
             (newest, revision) = (bytes, revision + 1);
         }
         assert!(s.state_unsaved());
+        assert!(pending_of(&s, &d).is_empty());
         // Restarted with the old record still on disk.
         for v in d.variants() {
             let after = d.reboot(v);
             let mut s = store(&after);
-            assert!(pending_of(&s, &after).is_empty(), "{v:?}");
+            // Power loss may undo the removal of the replaced waiting file.
+            // It must then be asked about, never moved over newer content.
+            let returned = pending_of(&s, &after);
+            assert!(returned.iter().eq(&waiting_before) || returned.is_empty());
+            // The old record names it either way, so its absence is told too.
+            let expected = match waiting_before {
+                Some(_) => Swap::NeedsChoice,
+                None => Swap::Nothing,
+            };
+            after.set_busy(&main_path(), true);
             s.retry_swap().unwrap();
+            after.set_busy(&main_path(), false);
+            assert_eq!(s.retry_swap().unwrap().0, expected, "{v:?}");
             assert_eq!(main_of(&after).unwrap(), newest, "{v:?}");
         }
     }
