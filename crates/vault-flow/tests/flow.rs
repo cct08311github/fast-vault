@@ -14,7 +14,9 @@ use vault_core::xml::Element;
 use vault_flow::drafts::OtherDraft;
 use vault_flow::recovery::{NewCode, generate, password_by_code};
 use vault_flow::session::as_new_entry;
-use vault_flow::{After, Copy, Desk, DraftBox, Error, Look, Opened, Place, Result, Session, World};
+use vault_flow::{
+    After, Copy, Desk, DraftBox, Error, Look, Opened, Place, Replaces, Result, Session, World,
+};
 use vault_store::Store;
 use vault_store::fake::{Content, CrashMode, FakeDisk, Variant};
 use vault_store::files::{Outcome, Swap};
@@ -252,7 +254,9 @@ fn locking_during_a_save_still_finishes_it() {
     // The edit is not reported yet, so it is kept as a draft as well.
     let mut drafts = DraftBox::new(desk.files());
     let bytes = session.lock(Some(&draft_of(&next_password("x2"), id)), w!());
-    let name = drafts.put(bytes.unwrap().unwrap(), None).unwrap();
+    let name = drafts
+        .put(bytes.unwrap().unwrap(), Replaces::Nothing)
+        .unwrap();
     drop(next);
     assert_eq!(desk.save(&cipher, NOW).outcome, Outcome::Saved);
     desk.lock();
@@ -301,7 +305,7 @@ fn an_edit_of_a_file_changed_elsewhere_comes_back_as_a_draft() {
     let mut drafts = DraftBox::new(desk.files());
     let mine = draft(&session, id, "x2");
     let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
-    drafts.put(bytes, None);
+    drafts.put(bytes, Replaces::Nothing);
 
     // It is not applied over what the other program wrote; both can stay.
     let mut session = unlock(&mut desk, ONE);
@@ -326,7 +330,7 @@ fn a_draft_whose_save_went_through_after_all_is_not_offered() {
     // Locked before the answer came.
     let mine = draft(&session, id, "x2");
     let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
-    assert!(drafts.put(bytes, None).is_some());
+    assert!(drafts.put(bytes, Replaces::Nothing).is_some());
     assert_eq!(desk.save(&cipher, NOW).outcome, Outcome::Saved);
     desk.lock();
 
@@ -493,7 +497,7 @@ fn drafts_survive_locking_and_a_new_password() {
     let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
     // The disk is full at first.
     d.set_full(true);
-    assert!(drafts.put(bytes, None).is_none());
+    assert!(drafts.put(bytes, Replaces::Nothing).is_none());
     assert!(!drafts.retry());
     d.set_full(false);
     assert!(drafts.retry());
@@ -510,7 +514,7 @@ fn drafts_survive_locking_and_a_new_password() {
     };
     assert_eq!(again.len(), 1);
     for (old, bytes) in again {
-        assert!(drafts.put(bytes, Some(old)).is_some());
+        assert!(drafts.put(bytes, Replaces::Same(old)).is_some());
     }
     assert_eq!(desk.files().drafts().unwrap().len(), 2);
     drop(session);
@@ -541,6 +545,45 @@ fn drafts_survive_locking_and_a_new_password() {
     }
 }
 
+/// What the user last typed was not written yet when the older draft goes.
+#[test]
+fn a_newer_draft_outlives_the_one_it_replaces() {
+    for back_in_time in [false, true] {
+        let d = disk();
+        let (mut desk, session, id) = start(&d);
+        let mut drafts = DraftBox::new(desk.files());
+        let mine = draft(&session, id, "older");
+        let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
+        let older = drafts.put(bytes, Replaces::Nothing).unwrap();
+        let session = unlock(&mut desk, ONE);
+        let mine = draft(&session, id, "newer");
+        let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
+        d.set_full(true);
+        drafts.lock();
+        assert!(drafts.put(bytes, Replaces::Older(older.clone())).is_none());
+
+        let mut session = unlock(&mut desk, ONE);
+        load(&mut drafts, &mut session, ONE).unwrap();
+        assert_eq!(session.drafts().next().unwrap().0, older);
+        d.set_full(false);
+        if back_in_time {
+            assert!(drafts.retry());
+        }
+        session.drop_draft(&older);
+        drafts.finish(older);
+        assert!(drafts.retry());
+        drafts.tidy();
+        drafts.lock();
+
+        let mut session = unlock(&mut desk, ONE);
+        load(&mut drafts, &mut session, ONE).unwrap();
+        let (_, found) = session.drafts().next().unwrap();
+        let field = found.fields.iter().find(|f| f.name == "Password").unwrap();
+        assert_eq!(&**field.value, "newer");
+        assert_eq!(session.drafts().count(), 1);
+    }
+}
+
 /// The main file is chosen again after a change of password that waits.
 #[test]
 fn the_older_file_still_has_its_draft() {
@@ -549,7 +592,7 @@ fn the_older_file_still_has_its_draft() {
     let mut drafts = DraftBox::new(desk.files());
     let mine = draft(&session, id, "from the draft");
     let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
-    drafts.put(bytes, None).unwrap();
+    drafts.put(bytes, Replaces::Nothing).unwrap();
     desk.lock();
     let mut session = unlock(&mut desk, ONE);
     load(&mut drafts, &mut session, ONE).unwrap();
@@ -560,14 +603,14 @@ fn the_older_file_still_has_its_draft() {
         panic!("not saved");
     };
     for (old, bytes) in again {
-        drafts.put(bytes, Some(old)).unwrap();
+        drafts.put(bytes, Replaces::Same(old)).unwrap();
     }
     // Locked without a restart, with the draft changed once more.
     let name = session.drafts().next().unwrap().0.to_owned();
     let mine = draft(&session, id, "changed again");
     let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
     drafts.lock();
-    drafts.put(bytes, Some(name)).unwrap();
+    drafts.put(bytes, Replaces::Older(name)).unwrap();
     desk.lock();
 
     let copies = ready(&mut desk);
@@ -609,7 +652,9 @@ fn the_recovery_code_leads_to_a_new_password() {
     assert!(desk.has_valid_code(&session.standing(), NOW));
     let mut drafts = DraftBox::new(desk.files());
     let bytes = session.lock(Some(&draft(&unlock(&mut desk, ONE), id, "draft")), w!());
-    drafts.put(bytes.unwrap().unwrap(), None).unwrap();
+    drafts
+        .put(bytes.unwrap().unwrap(), Replaces::Nothing)
+        .unwrap();
     desk.lock();
 
     let copies = ready(&mut desk);
@@ -886,7 +931,9 @@ fn a_power_cut_while_changing_the_password_leaves_one_that_works() {
             let (desk, session, id) = start(d);
             let mine = draft(&session, id, "draft");
             let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
-            DraftBox::new(desk.files()).put(bytes, None).unwrap();
+            DraftBox::new(desk.files())
+                .put(bytes, Replaces::Nothing)
+                .unwrap();
         },
         |d| {
             let mut desk = desk(d);
@@ -904,7 +951,7 @@ fn a_power_cut_while_changing_the_password_leaves_one_that_works() {
             let new = session.with_new_password(Some(ONE), TWO, kdf(2), w!());
             if let (_, After::Done(again)) = save(&mut desk, &mut session, &new.unwrap()) {
                 for (old, bytes) in again {
-                    drafts.put(bytes, Some(old));
+                    drafts.put(bytes, Replaces::Same(old));
                 }
                 if desk.settled() {
                     drafts.tidy();

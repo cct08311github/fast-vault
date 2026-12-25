@@ -226,7 +226,8 @@ impl Database {
 
     /// Whether the password is still the one of the recorded period. `key` is
     /// what the present header derives from `composite`. A costly derivation
-    /// is only done again for a vault this computer knows.
+    /// is only done again for a vault this computer knows, or if the file asked
+    /// for as much just now.
     pub(crate) fn key_check_holds(
         &self,
         key: &TransformedKey,
@@ -245,7 +246,7 @@ impl Database {
             // Another salt: the file was saved by a program that renews it.
             let again = if kdf == self.kdf {
                 None
-            } else if kdf.is_costly() && !known {
+            } else if kdf.is_costly() && !known && !kdf.is_within(&self.kdf) {
                 return None;
             } else {
                 Some(kdf.derive(composite, physical_memory).ok()?)

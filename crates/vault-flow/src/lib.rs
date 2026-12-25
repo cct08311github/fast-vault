@@ -14,7 +14,7 @@ pub mod session;
 pub mod watch;
 
 pub use desk::{Copy, Desk, Entered, Facts, Look, Opened, Place};
-pub use drafts::DraftBox;
+pub use drafts::{DraftBox, Replaces};
 pub use session::{After, Cipher, Session, Standing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -16,6 +16,19 @@ const STRENGTH_CHARS: usize = 100;
 pub enum WeakPassword {
     TooShort,
     TooGuessable,
+    /// Holds something that is not seen and that no key types, as text copied
+    /// from a web page can.
+    Unseen,
+}
+
+// Control characters, and those Unicode calls format characters or fillers.
+fn is_unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// Four hyphenated groups of four symbols: 80 random bits.
@@ -33,8 +46,11 @@ pub fn generate(rng: &mut dyn Random) -> Result<Zeroizing<String>, Error> {
     Ok(password)
 }
 
-/// Whether a password the user chose is strong enough.
+/// Whether a password the user chose is strong enough, and can be typed again.
 pub fn check_new(password: &str) -> Result<(), WeakPassword> {
+    if password.contains(is_unseen) {
+        return Err(WeakPassword::Unseen);
+    }
     if password.chars().count() < MIN_CHARS {
         return Err(WeakPassword::TooShort);
     }

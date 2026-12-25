@@ -11,7 +11,7 @@ use vault_core::kdbx::Locked;
 use vault_core::kdf::{CompositeKey, KdfParams};
 use vault_core::random::SystemRandom;
 use vault_core::vault::Vault;
-use vault_flow::drafts::OtherDraft;
+use vault_flow::drafts::{OtherDraft, Replaces};
 use vault_flow::recovery::{Stored, password_by_code, password_from};
 use vault_flow::{
     Cipher, Copy, Desk, DraftBox, Entered, Error, Facts, Look, Opened, Result, Session, Standing,
@@ -100,7 +100,7 @@ pub enum DraftJob {
     Load(Lent<(Session, Zeroizing<String>)>),
     Put {
         bytes: Zeroizing<Vec<u8>>,
-        replaces: Option<String>,
+        replaces: Replaces,
     },
     Finish(String),
     Tidy,

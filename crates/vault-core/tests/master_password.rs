@@ -83,6 +83,22 @@ fn guessable_passwords_are_refused() {
 }
 
 #[test]
+fn what_cannot_be_seen_is_refused() {
+    for c in [
+        '\u{200b}',
+        '\u{feff}',
+        '\u{202e}',
+        '\u{ad}',
+        '\u{e0041}',
+        '\t',
+    ] {
+        let password = format!("kV9#qT2!{c}xLm7$wRz");
+        assert_eq!(check_new(&password), Err(WeakPassword::Unseen), "{c:?}");
+    }
+    assert_eq!(check_new("kV9# qT2! 鑰匙 xLm7$é"), Ok(()));
+}
+
+#[test]
 fn very_long_input_is_quick() {
     let long = "ab".repeat(2_000_000);
     let start = std::time::Instant::now();

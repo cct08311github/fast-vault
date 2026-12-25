@@ -33,7 +33,7 @@ use vault_core::meta::Id;
 use vault_core::random::{Random, SystemRandom};
 use vault_core::sidefile::{Draft, DraftField};
 use vault_core::vault::{Change, Notices, Vault};
-use vault_flow::drafts::OtherDraft;
+use vault_flow::drafts::{OtherDraft, Replaces};
 use vault_flow::recovery::NewCode;
 use vault_flow::session::{Next, as_new_entry};
 use vault_flow::watch::Watch;
@@ -799,8 +799,10 @@ impl App {
             _ => None,
         };
         let replaces = match &self.page {
-            Page::Edit(editor) => editor.draft.clone(),
-            _ => None,
+            Page::Edit(Editor {
+                draft: Some(old), ..
+            }) => Replaces::Older(old.clone()),
+            _ => Replaces::Nothing,
         };
         self.tell(Job::Draft(DraftJob::Lock));
         if let Some(session) = self.session.take()

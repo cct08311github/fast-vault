@@ -371,7 +371,7 @@ impl App {
             Ok(After::Done(again)) => {
                 self.notices.read_only &= session.vault().is_read_only();
                 for (old, bytes) in again {
-                    let replaces = Some(old);
+                    let replaces = Replaces::Same(old);
                     self.job(Job::Draft(DraftJob::Put { bytes, replaces }));
                 }
                 self.relist();

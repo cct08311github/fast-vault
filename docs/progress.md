@@ -1,6 +1,6 @@
 # 進度：2026-12-25
 
-還不能使用，也沒有任何版本。Fable 看過全部程式，沒有嚴重問題；第二次審查的修正已複查，複查又發現的幾項也已修正。Gemini 看過一輪，屬實的都已修正，還沒複查。
+還不能使用，也沒有任何版本。Fable 看過全部程式，沒有嚴重問題；第三次是複查 `9169a83`，沒有會遺失資料的問題，發現的五個小項已修正。Gemini 看過一輪，屬實的都已修正，還沒複查。
 
 ## 做到哪裡
 
@@ -13,11 +13,11 @@
 | 視窗：各頁內容、鍵盤滑鼠、鎖定 | 完成，Fable 看過一次 | `crates/fast-vault` |
 | 視窗接上 Windows：輸入法、檔案視窗、列印、工作階段鎖定與休眠 | 完成，Fable 看過一次 | `crates/fast-vault/src/win` |
 
-審查的結論與每一項的處理：Fable [第 1 次](reviews/fable-code-1.md)、[第 2 次](reviews/fable-code-2.md)，[Gemini](reviews/gemini-code-1.md)。
+審查的結論與每一項的處理：Fable [第 1 次](reviews/fable-code-1.md)、[第 2 次](reviews/fable-code-2.md)、[第 3 次](reviews/fable-code-3.md)，[Gemini](reviews/gemini-code-1.md)。
 
 ## 最後一次測試（2026-12-25）
 
-- Linux：267 項全部通過，clippy 與 rustfmt 沒有問題。流程的測試在存檔、改主密碼、建立復原碼的每一步模擬斷電，重開後都打得開，已回報存好的內容都在。
+- Linux：270 項全部通過，clippy 與 rustfmt 沒有問題。流程的測試在存檔、改主密碼、建立復原碼的每一步模擬斷電，重開後都打得開，已回報存好的內容都在。
 - 互通測試 5 項通過：和 `keepassxc-cli` 2.7.6、`pykeepass` 4.2.0 各輪流存檔 20 次，內容、附件、歷史與自訂欄位都在；KeePassXC 換主密碼、移進回收筒後能正確判定；復原檔可用印出的文字以 KeePassXC 開啟；用 KeePassXC 合併新舊兩份、別的保險箱與它自己建立的檔之後，兩邊的項目都在，較舊的紀錄會被認出來。KeePassXC 合併後留下哪一邊的紀錄無法預料，兩種結果都檢查過（合併測試重複 50 次）。平時不跑，要執行 `cargo test -p vault-core --test programs -- --ignored`。
 - `cargo deny check` 通過：沒有已知漏洞，沒有網路元件。
 - Windows：結果見 [HANDOFF.md](HANDOFF.md)。
@@ -42,11 +42,11 @@
 
 ## 設計還沒寫進程式的部分
 
-第 9 節（供應密碼給其他程式，第 7 版）待複查與實驗，不可動工。
+第 9 節（供應密碼給其他程式，第 8 版）待複查與實驗，不可動工。
 
 ## 下一步
 
-1. 請 Gemini 在原來的十個對話複查修正；請 Fable 複查 `af362a4` 之後的全部修改。
+1. 請 Gemini 在原來的十個對話複查修正。修正完後，連同 Fable 第 3 次的修正一起跑一次 Windows 檢查。
 2. 請 FastRemote 做設計第 9.7 節的實驗；成立並通過複查前，第 9 節不寫程式。
 3. 兩邊都沒有未處理的屬實問題後，請使用者測試一次。
 4. 設計第 12 節剩下的檢查：24 小時模糊測試（`FASTVAULT_FUZZ=86400 cargo test --release -p vault-core --test fuzz`）、500 次強制結束（貼 `check-release` 標籤時會跑）、虛擬機斷電、記憶體傾印掃描、第二位置在 NTFS 隨身碟、exFAT 與不同帳號的網路共用。

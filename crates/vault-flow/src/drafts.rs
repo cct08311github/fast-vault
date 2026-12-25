@@ -12,13 +12,27 @@ use crate::{Result, Session, World};
 /// that a draft never waits for a slow save.
 pub struct DraftBox<'a> {
     files: Files<'a>,
-    /// Not on disk yet, with the older file each one replaces.
-    unwritten: Vec<(Zeroizing<Vec<u8>>, Option<String>)>,
+    unwritten: Vec<Unwritten>,
     /// To be removed once the main file holds what they led to.
     done: Vec<String>,
     /// Drafts written again under another password: old and new name. The
     /// session goes on using the old one.
     moved: Vec<(String, String)>,
+}
+
+/// What a draft on its way to the disk takes the place of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Replaces {
+    Nothing,
+    /// An older state of the same edit.
+    Older(String),
+    /// The same content under an earlier password. Goes when that one goes.
+    Same(String),
+}
+
+struct Unwritten {
+    bytes: Zeroizing<Vec<u8>>,
+    replaces: Replaces,
 }
 
 /// A draft the password did not open.
@@ -41,17 +55,21 @@ impl<'a> DraftBox<'a> {
 
     /// Writes a draft and returns its name, or keeps the bytes for
     /// [`DraftBox::retry`]. The file it replaces goes only after that.
-    pub fn put(&mut self, bytes: Zeroizing<Vec<u8>>, replaces: Option<String>) -> Option<String> {
+    pub fn put(&mut self, bytes: Zeroizing<Vec<u8>>, replaces: Replaces) -> Option<String> {
         match self.files.store_draft(bytes.to_vec()) {
             Ok(name) => {
-                if let Some(old) = replaces {
-                    self.done.push(self.newest(&old));
-                    self.moved.push((old, name.clone()));
+                match replaces {
+                    Replaces::Nothing => {}
+                    Replaces::Older(old) => self.done.push(self.newest(&old)),
+                    Replaces::Same(old) => {
+                        self.done.push(self.newest(&old));
+                        self.moved.push((old, name.clone()));
+                    }
                 }
                 Some(name)
             }
             Err(_) => {
-                self.unwritten.push((bytes, replaces));
+                self.unwritten.push(Unwritten { bytes, replaces });
                 None
             }
         }
@@ -60,8 +78,8 @@ impl<'a> DraftBox<'a> {
     /// Tries again what could not be written: every ten seconds, and before
     /// sleep, sign-out and exit. True if nothing is left.
     pub fn retry(&mut self) -> bool {
-        for (bytes, replaces) in std::mem::take(&mut self.unwritten) {
-            self.put(bytes, replaces);
+        for draft in std::mem::take(&mut self.unwritten) {
+            self.put(draft.bytes, draft.replaces);
         }
         self.unwritten.is_empty()
     }
@@ -75,10 +93,11 @@ impl<'a> DraftBox<'a> {
         moved.map_or(name, |(_, new)| new).to_owned()
     }
 
-    /// The draft was applied and saved, or the user discarded it.
+    /// The draft was applied and saved, or the user discarded it. A newer
+    /// state of it that the user has not seen yet stays.
     pub fn finish(&mut self, name: String) {
         self.unwritten
-            .retain(|(_, old)| old.as_ref() != Some(&name));
+            .retain(|d| !matches!(&d.replaces, Replaces::Same(old) if *old == name));
         self.done.push(self.newest(&name));
         self.done.push(name);
     }

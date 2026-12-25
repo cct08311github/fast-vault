@@ -201,6 +201,30 @@ fn a_renewed_salt_keeps_the_period_and_a_new_password_ends_it() {
     assert_eq!(unlock(&next.bytes, "two", Some(&known(&next))).1, FINE);
 }
 
+/// KeePassXC renewed the salt, and then the file came to another computer.
+#[test]
+fn a_costly_vault_keeps_its_period_on_a_new_computer() {
+    let costly = |salt, mib: u64| KdfParams::Argon2 {
+        variant: Argon2Variant::Id,
+        version: Argon2Version::V13,
+        memory_bytes: mib << 20,
+        iterations: 1,
+        parallelism: 1,
+        salt: vec![salt; 32],
+    };
+    let vault = Vault::create(&pw("one"), costly(1, 257), RAM, NOW, &mut SystemRandom).unwrap();
+    let p = prepare(&vault);
+    // The same cost again is fine. More than the file itself asked for is not.
+    for (mib, new_period) in [(257, false), (1, true)] {
+        let kdf = costly(9, mib);
+        let mut db = raw(&p.bytes, "one");
+        let key = kdf.derive(&pw("one"), RAM).unwrap();
+        db.kdf = kdf;
+        let bytes = db.write(&key, &mut SystemRandom).unwrap();
+        assert_eq!(unlock(&bytes, "one", None).1.new_period, new_period);
+    }
+}
+
 #[test]
 fn each_missing_or_doubled_value_falls_back_to_the_safe_side() {
     let mut vault = create();

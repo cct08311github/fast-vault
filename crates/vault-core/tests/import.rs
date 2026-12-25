@@ -339,6 +339,22 @@ fn chinese_is_told_apart_by_its_characters() {
         assert!(import.encoding == encoding, "{text}");
     }
     assert!(!read("title,password\n銀行,x\n".as_bytes()).guessed);
+    // Nothing speaks for either: Big5.
+    for text in ["備註", "測試", "監視器", "請假"] {
+        let csv = format!("title,password\n{text},x\n");
+        let import = read(&encoding_rs::BIG5.encode(&csv).0);
+        assert_eq!(import.rows[0].title.as_str(), text);
+        assert!(import.guessed);
+    }
+    // These bytes are valid UTF-8 as well, which only the user can tell.
+    for text in ["学校", "医院", "证券"] {
+        let csv = format!("title,password\n{text},x\n");
+        let bytes = encoding_rs::GB18030.encode(&csv).0;
+        assert!(read(&bytes).guessed, "{text}");
+        let chosen = parse(&bytes, Some(Encoding::Gb18030), &Columns::Auto, &[]);
+        assert_eq!(chosen.unwrap().rows[0].title.as_str(), text);
+    }
+    assert!(!read(b"title,password\nmail,x\n").guessed);
     let (bytes, _, _) = encoding_rs::BIG5.encode("title,password\n銀行網站,x\n");
     assert!(read(&bytes).guessed);
     let chosen = parse(&bytes, Some(Encoding::Big5), &Columns::Auto, &[]);

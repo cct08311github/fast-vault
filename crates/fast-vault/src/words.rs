@@ -59,6 +59,7 @@ fn file(e: &FileError) -> &'static str {
 
 pub fn weak(w: WeakPassword) -> &'static str {
     match w {
+        WeakPassword::Unseen => "夾帶了看不見的字元，之後會打不出來。請用鍵盤輸入",
         WeakPassword::TooShort => "至少要 12 個字",
         WeakPassword::TooGuessable => "太容易猜到。建議使用「產生一組」",
     }

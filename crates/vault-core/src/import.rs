@@ -112,8 +112,8 @@ pub struct Unmapped {
 
 pub struct Import {
     pub encoding: Encoding,
-    /// The bytes could have been read as Big5 and as GB18030, so the user
-    /// should look at the result.
+    /// The bytes could have been read in another encoding as well, so the
+    /// user should look at the result.
     pub guessed: bool,
     /// What was used, also if it was found out from the header.
     pub mapping: Mapping,
@@ -300,10 +300,15 @@ fn detect(bytes: &[u8]) -> (bool, Decoded) {
         [0, b, ..] if *b != 0 => return sure(Encoding::Utf16Be),
         _ => {}
     }
-    if std::str::from_utf8(bytes).is_ok() {
-        return sure(Encoding::Utf8);
+    let (big5, gb) = (with(Encoding::Big5), with(Encoding::Gb18030));
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        // Some common words of GB2312 are also valid UTF-8, of two bytes for
+        // each letter. A longer one hardly ever comes about by chance.
+        let short = !text.is_ascii() && text.chars().all(|c| c.len_utf8() < 3);
+        let either = short && (big5.1.is_ok() || gb.1.is_ok());
+        return (either, with(Encoding::Utf8));
     }
-    match (with(Encoding::Big5), with(Encoding::Gb18030)) {
+    match (big5, gb) {
         // Both can often read the same bytes.
         (big5 @ (_, Ok(_)), gb @ (_, Ok(_))) => {
             (true, if looks_like_big5(bytes) { big5 } else { gb })
@@ -323,7 +328,9 @@ fn detect(bytes: &[u8]) -> (bool, Decoded) {
 // Counts the characters that are common in one and rare in the other. In Big5
 // many have a second byte below 0x80, and the most common begin with 0xA4 to
 // 0xAF, where GB2312 has foreign letters and nothing. Half of the common ones
-// of GB2312 begin above 0xC6, where Big5 has the rare ones.
+// of GB2312 begin above 0xC6, where Big5 has the rare ones, and its
+// wide punctuation with 0xA3, where Big5 has phonetic signs. Taiwan writes Big5,
+// so that is the answer when nothing speaks for either.
 fn looks_like_big5(bytes: &[u8]) -> bool {
     let (mut big5, mut gb) = (0usize, 0usize);
     let mut rest = bytes.iter();
@@ -333,11 +340,11 @@ fn looks_like_big5(bytes: &[u8]) -> bool {
         }
         match (lead, rest.next()) {
             (_, Some(..0x80)) | (0xa4..=0xaf, _) => big5 += 1,
-            (0xc7.., _) => gb += 1,
+            (0xa3 | 0xc7.., _) => gb += 1,
             _ => {}
         }
     }
-    big5 > gb
+    big5 >= gb
 }
 
 struct Lines {

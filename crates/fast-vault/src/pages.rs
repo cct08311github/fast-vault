@@ -798,7 +798,7 @@ fn import(page: &ImportPage) -> Vec<Part> {
     parts.push(dim("文字編碼"));
     parts.push(P::Buttons(encodings.into_iter().map(choice).collect()));
     if page.parsed.as_ref().is_ok_and(|import| import.guessed) {
-        parts.push(text("編碼是猜的。請看下面的中文是否正確，不對就選另一種。"));
+        parts.push(text("編碼是猜的。請看下面的內容是否正確，不對就選另一種。"));
     }
     let import = match &page.parsed {
         Ok(import) => import,
