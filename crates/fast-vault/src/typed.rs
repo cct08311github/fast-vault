@@ -44,7 +44,7 @@ impl Typed {
 
     /// Adds at the end; false if it does not fit, and then nothing is added.
     pub fn push(&mut self, text: &str) -> bool {
-        let long = self.text.len() + text.len();
+        let long = self.text.len().saturating_add(text.len());
         if long > self.limit {
             return false;
         }

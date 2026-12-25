@@ -7,6 +7,7 @@ use vault_store::Store;
 use vault_store::disk::Disk;
 use vault_store::names::Layout;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use zeroize::Zeroizing;
 
@@ -24,17 +25,12 @@ pub struct Paper {
     pub code: Lent<Zeroizing<String>>,
 }
 
-/// For the lane that deals with other people's drives and printers.
-enum Errand {
-    Files(OutsideJob),
-    Print(Paper),
-}
-
 pub struct Lanes {
     files: Sender<(u32, crate::lanes::FileJob)>,
     drafts: Sender<(u32, crate::lanes::DraftJob)>,
     second: Sender<(u32, Layout)>,
-    errands: Sender<(u32, Errand)>,
+    outside: Sender<(u32, OutsideJob)>,
+    printer: Sender<(u32, Paper)>,
     pub answers: Receiver<Answer>,
 }
 
@@ -98,11 +94,12 @@ impl Lanes {
             second: lane(back.clone(), move |layout| {
                 Some(second(disk, layout, seconds()))
             }),
-            errands: lane(back, |errand| {
-                Some(match errand {
-                    Errand::Files(job) => outside(job),
-                    Errand::Print(p) => Done::Printed(p.printer.print(&p.about, &p.code)),
-                })
+            outside: lane(back.clone(), |job| Some(outside(job))),
+            printer: lane(back, |p: Paper| {
+                // Some printer drivers need it.
+                // SAFETY: it stays for as long as the thread.
+                let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                Some(Done::Printed(p.printer.print(&p.about, &p.code)))
             }),
             answers: receiver,
         }
@@ -114,11 +111,11 @@ impl Lanes {
             Job::File(job) => self.files.send((epoch, job)).is_ok(),
             Job::Draft(job) => self.drafts.send((epoch, job)).is_ok(),
             Job::Second(layout) => self.second.send((epoch, layout)).is_ok(),
-            Job::Outside(job) => self.errands.send((epoch, Errand::Files(job))).is_ok(),
+            Job::Outside(job) => self.outside.send((epoch, job)).is_ok(),
         };
     }
 
     pub fn print(&self, paper: Paper) {
-        let _ = self.errands.send((0, Errand::Print(paper)));
+        let _ = self.printer.send((0, paper));
     }
 }

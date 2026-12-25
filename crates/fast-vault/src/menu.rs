@@ -84,8 +84,13 @@ impl Menu {
             });
         };
         add("新增項目", "Ctrl+N", Pick::Act(Act::NewEntry));
-        if app.selected().is_some() {
+        let entries = app.vault().map(Vault::entries).unwrap_or_default();
+        let selected = entries.iter().find(|e| Some(e.id) == app.selected());
+        let there = selected.is_some_and(|e| !e.in_bin);
+        if there {
             add("編輯項目", "Ctrl+E", Pick::Act(Act::Edit));
+        }
+        if selected.is_some() {
             add(
                 "複製密碼",
                 "Ctrl+C",
@@ -97,20 +102,21 @@ impl Menu {
                 Pick::Act(Act::CopyField(crate::app::Field::User)),
             );
             add("開啟網址", "Ctrl+U", Pick::Act(Act::OpenUrl));
+        }
+        if there {
             add("看舊版本", "", Pick::Act(Act::History));
         }
         add("匯入", "", Pick::Act(Act::ImportFile));
         add("從備份還原", "", Pick::Act(Act::Copies));
         add("建立新的復原碼", "", Pick::Go(Target::Code));
         add("更換主密碼", "", Pick::Act(Act::NewPassword));
-        if let Some(group) = app.group {
+        let groups = app.vault().map(Vault::groups).unwrap_or_default();
+        let group = groups.iter().find(|g| Some(g.id) == app.group);
+        if let Some(group) = group.filter(|g| !g.in_bin).map(|g| g.id) {
             add("群組改名或移除", "", Pick::GroupPage(group));
         }
-        if app
-            .session
-            .as_ref()
-            .is_some_and(|s| s.drafts().next().is_some())
-        {
+        let session = app.session.as_ref();
+        if session.is_some_and(|s| s.drafts().next().is_some()) || !app.others.is_empty() {
             add("沒完成的編輯", "", Pick::Go(Target::Drafts));
         }
         add("設定", "", Pick::Go(Target::Settings));

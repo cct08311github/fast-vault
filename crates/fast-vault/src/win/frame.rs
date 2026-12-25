@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-    ValidateRect,
+    UpdateWindow, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
@@ -38,7 +38,7 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PCWSTR, Result, w};
+use windows::core::{BOOL, Error, PCWSTR, Result, w};
 
 use super::edit::{self, Edit, same};
 use super::lanes::{Lanes, Paper};
@@ -50,6 +50,7 @@ use crate::view::View;
 
 pub const CLASS: PCWSTR = w!("FastVault");
 const TIMER: usize = 1;
+const NO_DIALOG: &str = "選擇檔案的視窗沒有打開";
 /// Posted by the lanes.
 const ARRIVED: u32 = WM_APP + 1;
 /// How long clearing the clipboard is tried, in milliseconds.
@@ -87,6 +88,10 @@ thread_local! {
 
 /// Windows said to lock while the state was busy.
 static LOCK: AtomicBool = AtomicBool::new(false);
+/// Something could not be drawn, and is to be tried again.
+static AGAIN: AtomicBool = AtomicBool::new(false);
+/// The mouse is let go of by us, which is no reason to give up a click.
+static RELEASING: AtomicBool = AtomicBool::new(false);
 
 fn with<T>(f: impl FnOnce(&mut Frame) -> T) -> Option<T> {
     FRAME.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
@@ -115,9 +120,18 @@ fn follow<T>(f: impl FnOnce(&mut Frame, bool) -> T) -> Option<T> {
 }
 
 /// Locks now, or as soon as the event being handled is done.
-fn lock() {
+fn lock(hwnd: HWND) {
     LOCK.store(true, Ordering::Relaxed);
-    follow(|_, _| ());
+    let done = follow(|_, _| ()).is_some();
+    // SAFETY: a window of this thread, and no pointers.
+    unsafe {
+        if done {
+            // At once: nothing is drawn while the computer sleeps.
+            let _ = UpdateWindow(hwnd);
+        } else {
+            let _ = PostMessageW(Some(hwnd), ARRIVED, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 impl Frame {
@@ -150,6 +164,14 @@ impl Frame {
         if lines { self.notes } else { self.line }
     }
 
+    fn hint(&self, slot: Slot) -> &str {
+        match (&self.app.menu, self.app.inputs.get(&slot)) {
+            (Some(menu), _) => menu.hint,
+            (None, Some(input)) => &input.hint,
+            _ => "",
+        }
+    }
+
     /// Puts an edit control where the user types, with the text there.
     fn place_edit(&mut self) {
         let place = self.view.edit_rect(&self.app);
@@ -162,15 +184,14 @@ impl Frame {
         };
         if let (Some((slot, rect)), Some(edit)) = (place, edit) {
             let new = self.shown != Some(slot);
+            if new {
+                edit.wipe();
+            }
             if new || slot != Slot::Menu && !same(&edit.text(), text(slot)) {
                 edit.set(text(slot));
             }
             if new {
-                let hint = match (&self.app.menu, self.app.inputs.get(&slot)) {
-                    (Some(menu), _) => menu.hint,
-                    (None, Some(input)) => &input.hint,
-                    _ => "",
-                };
+                let hint = self.hint(slot);
                 STYLE.with(|s| {
                     if let Some(style) = s.borrow().as_ref() {
                         style.apply(edit.0, hint);
@@ -220,7 +241,8 @@ impl Frame {
             .renderer
             .edit_style(&self.theme, self.scale, Font::Body);
         for edit in [self.line, self.notes] {
-            style.apply(edit.0, "");
+            let shown = self.shown.filter(|slot| self.edit_of(*slot) == edit);
+            style.apply(edit.0, shown.map_or("", |slot| self.hint(slot)));
         }
         // The controls have the new font by now, so the old one can go.
         STYLE.with(|s| *s.borrow_mut() = Some(style));
@@ -272,17 +294,22 @@ impl Frame {
             target.BeginDraw();
             let drawn = self.renderer.draw(&target, &shapes);
             // A lost device: the next frame makes a new target.
-            if target.EndDraw(None, None).is_err() {
+            let ended = target.EndDraw(None, None);
+            if ended.is_err() {
                 self.target = None;
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
-            drawn
+            drawn.and(ended)
         }
     }
 
     /// True if there is something new to show.
     fn tick(&mut self) -> bool {
         let mut news = self.app.tick();
+        if let Some(copied) = edit::take_copied() {
+            (self.copied, self.clearing) = (Some(copied), None);
+            self.app.copied_by_hand();
+            news = true;
+        }
         if let Some(until) = self.clearing {
             self.clearing = None;
             news |= self.clear(until);
@@ -310,6 +337,19 @@ impl Frame {
             return true;
         }
         false
+    }
+
+    /// The same when there will be no other tick: waits a little if another
+    /// program is using the clipboard.
+    fn clear_at_last(&mut self) {
+        let until = vault_win::idle::now() + 1000;
+        loop {
+            self.clear(until);
+            if self.clearing.take().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// One UTF-16 unit typed into the window itself, so into a secret box.
@@ -404,15 +444,20 @@ fn fulfil(want: Want) {
             with(|f| f.clear(vault_win::idle::now() + CLEARING));
         }
         Want::Browse(what) => {
-            if let Ok(Some(path)) = asks::open(hwnd, what) {
-                update(|f| f.app.picked(what, path));
-            }
+            let answer = asks::open(hwnd, what);
+            update(|f| match answer {
+                Ok(Some(path)) => f.app.picked(what, path),
+                Ok(None) => {}
+                Err(_) => f.app.say(NO_DIALOG),
+            });
         }
         Want::SaveFile(entry, name) => {
-            let Ok(Some(path)) = asks::save(hwnd, &name) else {
-                return;
-            };
-            update(|f| f.app.save_attachment(&entry, &name, path));
+            let answer = asks::save(hwnd, &name);
+            update(|f| match answer {
+                Ok(Some(path)) => f.app.save_attachment(&entry, &name, path),
+                Ok(None) => {}
+                Err(_) => f.app.say(NO_DIALOG),
+            });
         }
         Want::OpenUrl(url) => {
             if !asks::browse(hwnd, &url) {
@@ -468,14 +513,19 @@ fn last_words() {
             for (epoch, job) in f.app.take_jobs() {
                 f.lanes.send(epoch, job);
             }
-            Some(f.app.take_wants())
+            // A last change that was not saved is something to see.
+            f.app.is_quitting().then(|| f.app.take_wants())
         });
         let Some(more) = more.flatten() else {
             break;
         };
         wants.extend(more);
     }
-    with(|f| f.clear(0));
+    with(|f| {
+        f.line.wipe();
+        f.notes.wipe();
+        f.clear_at_last();
+    });
 }
 
 extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -488,10 +538,12 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     };
     match msg {
         WM_PAINT => {
-            // Validated first, so that painting can ask for another frame.
+            // In any case, or Windows would ask for it without end.
             // SAFETY: a window of this thread.
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
-            let _ = with(Frame::paint);
+            if !matches!(with(Frame::paint), Some(Ok(()))) {
+                AGAIN.store(true, Ordering::Relaxed);
+            }
             return LRESULT(0);
         }
         WM_ERASEBKGND => return LRESULT(1),
@@ -535,12 +587,15 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             });
         }
         WM_LBUTTONUP => {
-            mouse(Event::Up);
+            // First, as a click may open a dialog.
+            RELEASING.store(true, Ordering::Relaxed);
             // SAFETY: no pointers.
             let _ = unsafe { ReleaseCapture() };
+            RELEASING.store(false, Ordering::Relaxed);
+            mouse(Event::Up);
         }
         WM_MOUSELEAVE => mouse(|_, _| Event::Leave),
-        WM_CAPTURECHANGED => mouse(|_, _| Event::CaptureLost),
+        WM_CAPTURECHANGED if !RELEASING.load(Ordering::Relaxed) => mouse(|_, _| Event::CaptureLost),
         WM_MOUSEWHEEL => {
             let notches = f32::from((wparam.0 >> 16) as u16 as i16) / 120.0;
             update(|f| f.view.mouse(&mut f.app, &Event::Wheel(notches)));
@@ -556,8 +611,11 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         WM_KILLFOCUS => {
             update(|f| f.app.key_up());
         }
-        WM_TIMER => tick(),
+        WM_TIMER => tick(hwnd),
         ARRIVED => {
+            if LOCK.load(Ordering::Relaxed) {
+                lock(hwnd);
+            }
             while let Some(answer) = with(|f| f.lanes.answers.try_recv().ok()).flatten() {
                 follow(|f, _| f.app.done(answer.0, answer.1));
             }
@@ -604,19 +662,21 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     | WTS_SESSION_LOGOFF
             ) =>
         {
-            lock();
+            lock(hwnd);
         }
-        WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => lock(),
+        WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => lock(hwnd),
         WM_POWERBROADCAST if wparam.0 as u32 == PBT_POWERSETTINGCHANGE && lparam.0 != 0 => {
             // SAFETY: with this message the parameter points to the setting,
             // and this one is a number of four bytes that starts with the
             // only one in use.
             let off = unsafe {
                 let setting = &*(lparam.0 as *const POWERBROADCAST_SETTING);
-                setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && setting.Data[0] == 0
+                setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE
+                    && setting.DataLength >= 4
+                    && setting.Data[0] == 0
             };
             if off {
-                lock();
+                lock(hwnd);
             }
         }
         WM_ENDSESSION if wparam.0 != 0 => last_words(),
@@ -625,7 +685,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             return LRESULT(0);
         }
         WM_DESTROY => {
-            with(|f| f.clear(0));
+            with(Frame::clear_at_last);
             // SAFETY: a window of this thread.
             unsafe {
                 let _ = WTSUnRegisterSessionNotification(hwnd);
@@ -640,7 +700,11 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
 }
 
 /// Once a second. Draws only if there is something new.
-fn tick() {
+fn tick(hwnd: HWND) {
+    if AGAIN.swap(false, Ordering::Relaxed) {
+        // SAFETY: a window of this thread.
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    }
     let still =
         |f: &mut Frame| f.app.session.is_none() && f.clearing.is_none() && f.app.settled_down();
     if with(still) == Some(true) && !LOCK.load(Ordering::Relaxed) {
@@ -723,8 +787,10 @@ pub fn create(root: PathBuf) -> Result<HWND> {
         );
         // Windows 10 before 2004 knows only the older kind, which leaves a
         // black window in pictures.
-        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
+        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err()
+            && SetWindowDisplayAffinity(hwnd, WDA_MONITOR).is_err()
+        {
+            super::expose();
         }
         (hwnd, instance)
     };
@@ -779,7 +845,10 @@ pub fn create(root: PathBuf) -> Result<HWND> {
             flags = SWP_NOZORDER;
         }
         SetWindowPos(hwnd, None, x, y, w, h, flags)?;
-        SetTimer(Some(hwnd), TIMER, 1000, None);
+        // Without it, nothing would lock by itself.
+        if SetTimer(Some(hwnd), TIMER, 1000, None) == 0 {
+            return Err(Error::from_thread());
+        }
     }
     follow(|_, _| ());
     Ok(hwnd)

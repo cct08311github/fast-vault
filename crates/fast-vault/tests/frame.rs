@@ -258,6 +258,13 @@ fn a_vault_from_its_making_to_the_next_start() {
     write("改");
     until("the change", |a| a.typed(Slot::Title) == "改");
 
+    // What is copied out of the control has its time as well.
+    assert_eq!(look(App::clip_until), Some(None));
+    key(VK_A, true);
+    // SAFETY: a window of this thread, and no pointers.
+    unsafe { SendMessageW(focused(), WM_COPY, None, None) };
+    until("the time of the copy", |a| a.clip_until().is_some());
+
     // Locked by Windows in the middle of an edit: nothing stays in sight.
     // SAFETY: no pointers are passed.
     unsafe {

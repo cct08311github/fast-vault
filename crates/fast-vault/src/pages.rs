@@ -192,7 +192,7 @@ fn named(app: &App, copy: &Copy) -> (String, String) {
         Place::Pending => "還沒換上的新內容",
         Place::Backup => "備份",
     };
-    let when = copy.saved_at.map(|t| words::minute(t + app.now.zone));
+    let when = copy.saved_at.map(|t| words::minute(app.now.local(t)));
     let revision = copy.revision.map(|r| format!("第 {r} 版"));
     let detail = match &copy.head {
         Err(e) => words::error(&vault_flow::Error::Vault(*e)),
@@ -220,6 +220,15 @@ fn costly(kdf: &KdfParams) -> Option<Part> {
 
 fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: bool) -> Vec<Part> {
     let mut parts = vec![title("FastVault")];
+    if !app.drafts_written {
+        parts.push(card(
+            CardKind::Warning,
+            "有一筆草稿還沒寫入磁碟",
+            "程式會繼續重試，寫完之前請不要關機。",
+            "",
+            Vec::new(),
+        ));
+    }
     if choose && pick.is_none() {
         parts.push(text(
             "請選擇要打開哪一份。沒選的不會刪除，會移進備份資料夾，之後還能再打開。",
@@ -254,15 +263,6 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
             vec![act(Act::Copies, "改用備份", B::Primary)],
         ));
         return parts;
-    }
-    if !app.drafts_written {
-        parts.push(card(
-            CardKind::Warning,
-            "有一筆草稿還沒寫入磁碟",
-            "程式會繼續重試，寫完之前請不要關機。",
-            "",
-            Vec::new(),
-        ));
     }
     if !app.state.settled {
         parts.push(dim("上次的內容已寫入，正在等待換上正式檔。"));
@@ -421,7 +421,7 @@ fn entry(app: &App) -> Vec<Part> {
         .find(|g| g.id == e.group && g.parent.is_some());
     let mut about: Vec<String> = group.map(|g| g.name.clone()).into_iter().collect();
     if let Some(t) = e.modified {
-        about.push(format!("{} 修改", words::minute(t + app.now.zone)));
+        about.push(format!("{} 修改", words::minute(app.now.local(t))));
     }
     parts.push(dim(about.join("，")));
     if e.in_bin {
@@ -506,7 +506,7 @@ fn history(app: &App, entry: &Id, version: Option<usize>) -> Vec<Part> {
     let times = vault.version_times(entry);
     let when = |n: usize| {
         let time = times.get(n).copied().flatten();
-        time.map_or("時間不明".into(), |t| words::minute(t + app.now.zone))
+        time.map_or("時間不明".into(), |t| words::minute(app.now.local(t)))
     };
     let Some(n) = version else {
         let mut parts = vec![title("舊版本")];
@@ -549,17 +549,38 @@ fn drafts(app: &App) -> Vec<Part> {
     for (n, (_, draft)) in opened.iter().enumerate() {
         let there = entries.iter().find(|e| e.id == draft.entry);
         let named = draft.fields.iter().find(|f| f.name == "Title");
-        let name = named.map_or("（沒有名稱）", |f| &f.value);
+        let name = named.map_or("", |f| &f.value);
+        let name = if name.is_empty() {
+            "（沒有名稱）"
+        } else {
+            name
+        };
         let differs: Vec<&str> = draft
             .fields
             .iter()
             .filter(|f| vault.field(&draft.entry, &f.name).unwrap_or_default() != f.value)
             .map(|f| label(&f.name))
             .collect();
+        let now = vault.field_names(&draft.entry);
+        let kept = |name: &str| draft.fields.iter().any(|f| f.name == name);
+        let gone: Vec<&str> = now
+            .iter()
+            .filter(|(name, _)| {
+                !kept(name) && !vault.field(&draft.entry, name).is_none_or(|v| v.is_empty())
+            })
+            .map(|(name, _)| label(name))
+            .collect();
+        let mut about = Vec::new();
+        if !differs.is_empty() {
+            about.push(format!("和現在不同的欄位：{}", differs.join("、")));
+        }
+        if !gone.is_empty() {
+            about.push(format!("會移除的欄位：{}", gone.join("、")));
+        }
         let detail = match there {
             None => "還沒有這個項目，套用後會新增。".into(),
-            Some(_) if differs.is_empty() => "欄位和現在相同，只有群組不同。".into(),
-            Some(_) => format!("和現在不同的欄位：{}", differs.join("、")),
+            Some(_) if about.is_empty() => "欄位和現在相同，只有群組不同。".into(),
+            Some(_) => about.join("。"),
         };
         parts.push(card(
             CardKind::Info,
@@ -735,7 +756,12 @@ fn other(
             })
             .collect();
         if !names.is_empty() {
-            let all = Shown::Text(names.join("、"));
+            let more = match names.len().saturating_sub(PREVIEW) {
+                0 => String::new(),
+                more => format!("，還有 {more} 個"),
+            };
+            let first = names.get(..PREVIEW).unwrap_or(&names).join("、");
+            let all = Shown::Text(first + &more);
             parts.push(P::Value(
                 format!("{head}（{} 個）", names.len()),
                 all,
@@ -862,7 +888,7 @@ fn import(page: &ImportPage) -> Vec<Part> {
 /// In the order of `Mapping::fields`.
 const FIELDS: [&str; 7] = ["名稱", "帳號", "密碼", "網址", "備註", "群組", "一次性密碼"];
 
-/// Rows of an import shown before it is carried out.
+/// Rows of an import, or names in a backup, shown before it is carried out.
 const PREVIEW: usize = 20;
 
 fn settings(app: &App) -> Vec<Part> {
@@ -904,7 +930,7 @@ fn settings(app: &App) -> Vec<Part> {
         None => "沒有設定".into(),
     };
     parts.push(value("第二個備份位置", place, buttons));
-    let last = app.state.second_ok.map(|t| words::minute(t + app.now.zone));
+    let last = app.state.second_ok.map(|t| words::minute(app.now.local(t)));
     let last = match (&s.second, last) {
         (None, _) => {
             "備份和保險箱都在同一顆硬碟，硬碟壞了會一起失去。建議選隨身碟或檔案伺服器的資料夾。"
@@ -977,7 +1003,7 @@ pub fn alerts(app: &App) -> Vec<(Alert, String)> {
     add(
         app.now.exposed,
         Alert::Exposed,
-        "Windows 沒有完全保護記憶體裡的金鑰",
+        "Windows 沒有完全保護記憶體或畫面",
     );
     all
 }
@@ -990,7 +1016,7 @@ pub fn alert_row(alert: Alert, words: &str) -> crate::form::Do<Act> {
 pub fn on_paper(file: &str, now: Now) -> Vec<String> {
     vec![
         "FastVault 紙本復原碼".into(),
-        format!("建立日期：{}", words::day(now.secs + now.zone)),
+        format!("建立日期：{}", words::day(now.local(now.secs))),
         format!("復原檔：{file}"),
         "忘記主密碼時，用這組復原碼搭配備份資料夾裡的復原檔才打得開保險箱。".into(),
         "在 KeePassXC 使用時，請連同連字號照原樣輸入大寫。請收在安全的地方。".into(),

@@ -305,6 +305,13 @@ pub struct Now {
     pub exposed: bool,
 }
 
+impl Now {
+    /// In local time. Files may hold any time at all.
+    pub fn local(&self, secs: i64) -> i64 {
+        secs.saturating_add(self.zone)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum At {
     List,

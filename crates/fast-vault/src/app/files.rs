@@ -175,7 +175,7 @@ impl App {
 
     pub(super) fn import_now(&mut self) {
         let now = self.now.secs;
-        let day = words::day(now + self.now.zone);
+        let day = words::day(self.now.local(now));
         let page = std::mem::replace(&mut self.page, Page::Entry);
         match &page {
             Page::Import(page) => {

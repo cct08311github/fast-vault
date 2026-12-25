@@ -11,6 +11,8 @@ const SYMBOLS: &[u8] = b"!#%*+-=?@_";
 
 /// At least one of each kind, as many systems ask for.
 pub fn password(length: usize, symbols: bool, rng: &mut dyn Random) -> Result<Zeroizing<String>> {
+    // With too few there would be no room for each kind.
+    let length = length.max(8);
     let kinds: &[&[u8]] = match symbols {
         true => &[LETTERS, DIGITS, SYMBOLS],
         false => &[LETTERS, DIGITS],
@@ -60,6 +62,7 @@ mod tests {
             seen.extend(p.bytes());
         }
         assert_eq!(seen.len(), LETTERS.len() + DIGITS.len() + SYMBOLS.len());
+        assert_eq!(password(0, true, &mut SystemRandom).unwrap().len(), 8);
         let plain = password(20, false, &mut SystemRandom).unwrap();
         assert!(plain.bytes().all(|b| b.is_ascii_alphanumeric()));
     }

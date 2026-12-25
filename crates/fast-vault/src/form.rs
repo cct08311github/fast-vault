@@ -293,6 +293,7 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
             && !self.stops().contains(&stop)
         {
             self.focus = None;
+            self.held = None;
         }
     }
 
@@ -403,6 +404,13 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
     }
 
     pub fn place(&mut self, area: Rect, inputs: &mut Inputs<S>, m: &dyn Measure) {
+        if self.lay(area, inputs, m) {
+            self.lay(area, inputs, m);
+        }
+    }
+
+    /// True if there is less to scroll than before, which moves everything.
+    fn lay(&mut self, area: Rect, inputs: &mut Inputs<S>, m: &dyn Measure) -> bool {
         self.area = area;
         let w = (area.w - Scrollbar::WIDTH - 2.0 * GAP).max(1.0);
         let x = area.x + 1.0 * GAP;
@@ -465,9 +473,7 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
         let before = self.bar.offset();
         self.bar
             .set_range(f64::from(y - start + GAP), f64::from(area.h));
-        if self.bar.offset() != before {
-            self.place(area, inputs, m);
-        }
+        self.bar.offset() != before
     }
 
     /// Whether a place is in sight, so that an edit control may be put there.
@@ -480,6 +486,7 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
             Event::Move(x, y) => self.pointer = Some((x, y)),
             Event::Leave => self.pointer = None,
             Event::Wheel(notches) => {
+                self.held = None;
                 let step = f64::from(notches) * 3.0 * f64::from(CONTROL);
                 self.bar.scroll_to(self.bar.offset() - step);
                 return None;
@@ -490,12 +497,9 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
         let was = self.bar.offset();
         self.bar.event(event);
         let on_bar = matches!(*event, Event::Down(x, y) if self.bar.needed() && self.bar.rect.contains(x, y));
-        if self.bar.offset() != was || on_bar {
-            return None;
-        }
-        if let Event::Down(x, y) | Event::DoubleClick(x, y) = *event
-            && !self.area.contains(x, y)
-        {
+        let outside = matches!(*event, Event::Down(x, y) | Event::DoubleClick(x, y) if !self.area.contains(x, y));
+        if self.bar.offset() != was || on_bar || outside {
+            self.held = None;
             return None;
         }
         let mut hit = None;
@@ -538,6 +542,11 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
                 self.held = held;
             }
             Event::Up(..) | Event::CaptureLost | Event::Leave => self.held = None,
+            // The mouse has left what it holds down. The keyboard has not.
+            Event::Move(x, y) if matches!(self.focus, Some((_, Focus::Pointer))) => {
+                let on = |act| self.button(act).is_some_and(|b| b.rect.contains(x, y));
+                self.held = self.held.filter(|act| on(*act));
+            }
             _ => {}
         }
         hit
@@ -599,12 +608,8 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
             Part::Code(code) => {
                 p.fill(r, CORNER, t.surface);
                 p.frame(r, CORNER, 1.0, t.border);
-                // Three groups to a line are easier to copy by hand.
-                let groups: Vec<&str> = code.split('-').collect();
                 let mut line = Rect::new(r.x, r.y + 2.0 * GAP, r.w, Font::Mono.line());
-                for (n, part) in groups.chunks(3).enumerate() {
-                    let more = if (n + 1) * 3 < groups.len() { " -" } else { "" };
-                    let text = zeroize::Zeroizing::new(part.join(" - ") + more);
+                for text in crate::words::code_lines(code, " - ") {
                     p.text(
                         Text::new(line, &text, Font::Mono, t.text)
                             .centered()

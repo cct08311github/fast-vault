@@ -30,12 +30,17 @@ use crate::app::Now;
 /// A step of protecting this program failed.
 static EXPOSED: AtomicBool = AtomicBool::new(false);
 
+fn expose() {
+    EXPOSED.store(true, Ordering::Relaxed);
+}
+
 /// Runs until the window is closed.
 pub fn run() {
     // Lessens accidental reading only, so a step an old Windows does not
     // know is no reason not to start.
-    let protected = vault_win::process::protect();
-    EXPOSED.store(protected.is_err(), Ordering::Relaxed);
+    if vault_win::process::protect().is_err() {
+        expose();
+    }
     if !vault_core::guard::keep_keys_with(vault_win::memory::keep) {
         return failed("無法保護記憶體中的金鑰。");
     }
@@ -73,15 +78,18 @@ fn already_running() -> bool {
     // SAFETY: static names. The mutex is kept until the program ends.
     unsafe {
         let made = CreateMutexW(None, false, w!("Local\\FastVault.Running"));
-        if made.is_err() || GetLastError() != ERROR_ALREADY_EXISTS {
+        // It cannot be opened if the other one runs as administrator.
+        if made.is_ok() && GetLastError() != ERROR_ALREADY_EXISTS {
             return false;
         }
-        if let Ok(hwnd) = FindWindowW(frame::CLASS, None) {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
+        let Ok(hwnd) = FindWindowW(frame::CLASS, None) else {
+            failed("另一個 FastVault 正在啟動或結束，請稍候再試。");
+            return true;
+        };
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+        let _ = SetForegroundWindow(hwnd);
         true
     }
 }

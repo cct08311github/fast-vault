@@ -71,11 +71,22 @@ pub fn open(owner: HWND, what: Browse) -> Result<Option<PathBuf>> {
     }
 }
 
+/// Short enough for any file system, with its ending.
+fn shorter(name: &str) -> String {
+    const MOST: usize = 120;
+    let (stem, end) = match name.rfind('.') {
+        Some(at) if name.len() - at <= 12 => name.split_at(at),
+        _ => (name, ""),
+    };
+    stem.chars().take(MOST).chain(end.chars()).collect()
+}
+
 /// Where to write an attachment.
 pub fn save(owner: HWND, name: &str) -> Result<Option<PathBuf>> {
     // Names come from files that anyone may have made.
     let odd = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
-    let name = HSTRING::from(name.replace(odd, "_"));
+    let name = shorter(&name.replace(odd, "_"));
+    let name = HSTRING::from(name.trim_end_matches(['.', ' ']));
     // SAFETY: plain COM calls; the texts outlive them.
     unsafe {
         let dialog: IFileSaveDialog =
@@ -85,7 +96,8 @@ pub fn save(owner: HWND, name: &str) -> Result<Option<PathBuf>> {
             options | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT | FOS_OVERWRITEPROMPT,
         )?;
         dialog.SetTitle(w!("另存附件"))?;
-        dialog.SetFileName(&name)?;
+        // Without it, the user types one.
+        let _ = dialog.SetFileName(&name);
         path(&dialog.cast()?, owner)
     }
 }
@@ -99,29 +111,38 @@ pub fn browse(owner: HWND, url: &str) -> bool {
     answer.0 as usize > 32
 }
 
-/// The text on the clipboard.
+/// The clipboard, closed again in any case.
+struct Open;
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // SAFETY: opened before by this thread.
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+/// The text on the clipboard. No box takes what is longer than `MOST`, and
+/// so much of it is enough to find that out.
 pub fn pasted(owner: HWND) -> Option<Zeroizing<String>> {
     const CF_UNICODETEXT: u32 = 13;
+    const MOST: usize = 64 << 10;
     // SAFETY: the block belongs to the clipboard, which stays open until it
     // has been read, and no more is read than it holds.
     unsafe {
         OpenClipboard(Some(owner)).ok()?;
-        let text = GetClipboardData(CF_UNICODETEXT).ok().and_then(|block| {
-            let block = HGLOBAL(block.0);
-            let place = GlobalLock(block).cast::<u16>();
-            if place.is_null() {
-                return None;
-            }
-            let all = std::slice::from_raw_parts(place, GlobalSize(block) / 2);
-            let units = all.split(|u| *u == 0).next().unwrap_or_default();
-            let mut text = Zeroizing::new(String::with_capacity(units.len() * 3));
-            let chars = char::decode_utf16(units.iter().copied());
-            text.extend(chars.map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
-            let _ = GlobalUnlock(block);
-            Some(text)
-        });
-        let _ = CloseClipboard();
-        text
+        let _open = Open;
+        let block = HGLOBAL(GetClipboardData(CF_UNICODETEXT).ok()?.0);
+        let place = GlobalLock(block).cast::<u16>();
+        if place.is_null() {
+            return None;
+        }
+        let all = std::slice::from_raw_parts(place, (GlobalSize(block) / 2).min(MOST));
+        let units = all.split(|u| *u == 0).next().unwrap_or_default();
+        let mut text = Zeroizing::new(String::with_capacity(units.len() * 3));
+        let chars = char::decode_utf16(units.iter().copied());
+        text.extend(chars.map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        let _ = GlobalUnlock(block);
+        Some(text)
     }
 }
 
@@ -174,8 +195,8 @@ impl Printer {
                 return false;
             }
             let drawn = StartPage(self.0) > 0 && {
-                let there = code.with(|code| self.page(about, code)).is_some();
-                there && EndPage(self.0) > 0
+                let whole = code.with(|code| self.page(about, code));
+                whole == Some(true) && EndPage(self.0) > 0
             };
             if drawn {
                 return EndDoc(self.0) > 0;
@@ -185,9 +206,11 @@ impl Printer {
         }
     }
 
+    /// False if not all of it is on the page.
+    ///
     /// # Safety
     /// Only between `StartPage` and `EndPage`.
-    unsafe fn page(&self, about: &[String], code: &str) {
+    unsafe fn page(&self, about: &[String], code: &str) -> bool {
         let dc = self.0;
         // SAFETY: as promised by the caller; every text is as long as its
         // slice, and fonts are put back before they are deleted.
@@ -200,6 +223,7 @@ impl Printer {
             // Three quarters of an inch at the sides.
             let edge = dpi * 3 / 4;
             let mut y = edge;
+            let mut whole = true;
             let mut write = |text: &str, points: i32, face: windows::core::PCWSTR| {
                 let font = CreateFontW(
                     -points * dpi / 72,
@@ -227,7 +251,11 @@ impl Printer {
                     bottom: height,
                 };
                 let format = DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX;
-                y += DrawTextW(dc, &mut units, &mut at, format) + points * dpi / 72;
+                let mut needs = at;
+                DrawTextW(dc, &mut units, &mut needs, format | DT_CALCRECT);
+                let high = DrawTextW(dc, &mut units, &mut at, format);
+                whole &= high > 0 && needs.right <= at.right && y + high <= height;
+                y += high + points * dpi / 72;
                 SelectObject(dc, before);
                 let _ = DeleteObject(font.into());
             };
@@ -235,14 +263,13 @@ impl Printer {
             if let Some(head) = head {
                 write(head, 18, w!("Microsoft JhengHei"));
             }
-            let groups: Vec<&str> = code.split('-').collect();
-            for (n, part) in groups.chunks(3).enumerate() {
-                let more = if (n + 1) * 3 < groups.len() { "-" } else { "" };
-                write(&Zeroizing::new(part.join("-") + more), 24, w!("Consolas"));
+            for line in crate::words::code_lines(code, "-") {
+                write(&line, 24, w!("Consolas"));
             }
             for line in rest.into_iter().flatten() {
                 write(line, 11, w!("Microsoft JhengHei"));
             }
+            whole
         }
     }
 }

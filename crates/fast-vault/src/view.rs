@@ -16,6 +16,8 @@ const PAD: f32 = 3.0 * GAP;
 /// Lines of text longer than this are hard to read.
 const WIDEST: f32 = 640.0;
 const GATE: f32 = 460.0;
+/// What warnings leave of the list.
+const LEAST: f32 = 120.0;
 
 /// The buttons and warnings of the left side.
 #[derive(Default)]
@@ -105,40 +107,51 @@ pub struct View {
 impl View {
     pub fn place(&mut self, app: &mut App, bounds: Rect, m: &dyn Measure) {
         if !matches!(app.screen, Screen::Main) {
-            let w = GATE.min(bounds.w - 2.0 * PAD);
+            let w = GATE.min(bounds.w - 2.0 * PAD).max(0.0);
             let x = bounds.x + ((bounds.w - w) / 2.0).floor();
             let top = (bounds.h * 0.12).floor().min(80.0);
-            let area = Rect::new(x, bounds.y + top, w, bounds.h - top - PAD);
+            let area = Rect::new(x, bounds.y + top, w, (bounds.h - top - PAD).max(0.0));
             app.form.place(area, &mut app.inputs, m);
+            app.toast.place(bounds, m);
             return;
         }
         let side = SIDE.min((bounds.w * 0.42).floor());
         self.side.rect = Rect::new(bounds.x, bounds.y, side, bounds.h);
-        let (x, w) = (bounds.x + PAD, side - 2.0 * PAD);
+        let (x, w) = (bounds.x + PAD, (side - 2.0 * PAD).max(0.0));
         let mut y = bounds.y + PAD;
         self.side.fill(app);
         // The last two at the right edge.
         let mut left = x;
         let mut right = x + w;
         let split = self.side.buttons.len().saturating_sub(2);
-        for (n, b) in self.side.buttons.iter_mut().enumerate() {
-            let wide = b.button.width(m);
-            if n < split {
-                b.button.rect = Rect::new(left, y, wide, CONTROL);
-                left += wide + GAP;
-            }
-        }
         for b in self.side.buttons.iter_mut().skip(split).rev() {
             let wide = b.button.width(m);
             right -= wide;
             b.button.rect = Rect::new(right, y, wide, CONTROL);
             right -= GAP;
         }
+        // The first gives way if there is no room for its whole name.
+        let first: Vec<f32> = self
+            .side
+            .buttons
+            .iter()
+            .take(split)
+            .map(|b| b.button.width(m) + GAP)
+            .collect();
+        let mut over = (left + first.iter().sum::<f32>() - GAP - right).max(0.0);
+        for (b, wide) in self.side.buttons.iter_mut().zip(first) {
+            b.button.rect = Rect::new(left, y, (wide - GAP - over).max(0.0), CONTROL);
+            left += (wide - over).max(0.0);
+            over = 0.0;
+        }
         y += CONTROL + 2.0 * GAP;
         if let Some(search) = app.inputs.get_mut(&Slot::Search) {
             y += search.place(x, y, w, m) + 2.0 * GAP;
         }
         let mut bottom = bounds.bottom() - PAD;
+        // The most urgent come first, and the list keeps some room.
+        let most = ((bottom - y - LEAST) / (CONTROL + GAP)).max(1.0);
+        self.side.alerts.truncate(most as usize);
         for b in self.side.alerts.iter_mut().rev() {
             bottom -= CONTROL;
             b.button.rect = Rect::new(x, bottom, w, CONTROL);
@@ -149,8 +162,8 @@ impl View {
         let area = Rect::new(
             bounds.x + side + PAD,
             bounds.y + PAD,
-            room.min(WIDEST),
-            bounds.h - 2.0 * PAD,
+            room.clamp(0.0, WIDEST),
+            (bounds.h - 2.0 * PAD).max(0.0),
         );
         app.form.place(area, &mut app.inputs, m);
         if let Some(menu) = &mut app.menu {
@@ -187,6 +200,7 @@ impl View {
         };
         if !matches!(app.screen, Screen::Main) {
             app.form.paint(p, &app.inputs, revealed);
+            app.toast.paint(p);
             return;
         }
         let side = self.side.rect;

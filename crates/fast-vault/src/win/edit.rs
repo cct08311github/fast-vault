@@ -28,7 +28,7 @@ thread_local! {
     static COPIED: Cell<Option<Copied>> = const { Cell::new(None) };
 }
 
-/// Taken off the clipboard by the next lock.
+/// To be taken off the clipboard in time, or by the next lock.
 pub fn take_copied() -> Option<Copied> {
     COPIED.take()
 }
@@ -175,7 +175,8 @@ impl Edit {
         let mut units = Zeroizing::new(Vec::with_capacity(text.len() * 2 + 1));
         for c in text.chars() {
             match c {
-                '\r' => {}
+                // A zero would end it here.
+                '\r' | '\0' => {}
                 '\n' => units.extend([13, 10]),
                 c => units.extend_from_slice(c.encode_utf16(&mut [0; 2])),
             }
@@ -201,5 +202,7 @@ fn decode(units: &[u16]) -> Zeroizing<String> {
 
 /// Whether the control shows this text, line ends apart.
 pub fn same(shown: &str, text: &str) -> bool {
-    shown.chars().eq(text.chars().filter(|c| *c != '\r'))
+    shown
+        .chars()
+        .eq(text.chars().filter(|c| !matches!(c, '\r' | '\0')))
 }

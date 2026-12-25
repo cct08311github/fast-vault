@@ -798,6 +798,7 @@ fn an_earlier_version_shows_its_own_fields() {
     s.act(Act::RemoveCustom(0));
     s.lock();
     s.unlock(ONE);
+    s.sees("會移除的欄位：PIN");
     s.click(Act::DraftApply(0));
     s.click(Act::Save);
     let value = |s: &Stage, n| s.app.value(Field::Custom(n)).map(|v| v.to_string());
@@ -815,4 +816,120 @@ fn what_cannot_be_typed_is_not_pasted() {
     let mut s = Stage::new(&disk);
     s.app.paste("\tone\r\ntwo\u{7}\n");
     assert_eq!(s.app.typed(Slot::New), "onetwo");
+    // Not cut off either.
+    s.app.paste(&"x".repeat(5000));
+    assert_eq!(s.app.typed(Slot::New), "onetwo");
+    s.sees("貼上的內容太長");
+}
+
+#[test]
+fn a_secret_is_hidden_as_soon_as_the_mouse_leaves_its_button() {
+    use fast_ui::input::Event;
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u", SECRET);
+    let button = s.app.form.button(Act::ShowField(Field::Secret));
+    let r = button.unwrap().rect;
+    let (x, y) = (r.x + 5.0, r.y + 5.0);
+    for away in [
+        Event::Move(x, r.bottom() + 40.0),
+        Event::Leave,
+        Event::CaptureLost,
+        Event::Wheel(-1.0),
+    ] {
+        s.view.mouse(&mut s.app, &Event::Move(x, y));
+        s.view.mouse(&mut s.app, &Event::Down(x, y));
+        s.view.mouse(&mut s.app, &Event::Move(x + 1.0, y));
+        assert!(s.words().contains(SECRET), "{away:?}");
+        s.view.mouse(&mut s.app, &away);
+        assert!(!s.words().contains(SECRET), "{away:?}");
+        s.view.mouse(&mut s.app, &Event::Up(x, y));
+        s.view.mouse(&mut s.app, &Event::Wheel(100.0));
+        s.place();
+    }
+    // Under a message that comes up meanwhile, or a menu.
+    s.view.mouse(&mut s.app, &Event::Down(x, y));
+    s.app.act(Act::Menu);
+    s.view.mouse(&mut s.app, &Event::Up(x, y));
+    assert!(!s.words().contains(SECRET));
+}
+
+#[test]
+fn warnings_leave_room_in_a_low_window() {
+    use fast_ui::paint::Rect;
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.now.exposed = true;
+    s.settle();
+    s.app.code_ok = Some(false);
+    s.app.notices.weak_kdf = true;
+    s.app.state.settled = false;
+    s.app.state.record_missing = true;
+    s.app.state.backup_missing = true;
+    s.app.settings.second = Some(PathBuf::from("/x"));
+    let count = fast_vault::pages::alerts(&s.app).len();
+    assert!(count >= 4, "{count}");
+    for (w, h) in [(760.0, 480.0), (760.0, 300.0), (1.0, 1.0), (0.0, 0.0)] {
+        let bounds = Rect::new(0.0, 0.0, w, h);
+        s.view.place(&mut s.app, bounds, &common::Fake);
+        let list = s.app.list.rect();
+        assert!(list.w >= 0.0 && list.h >= 0.0);
+        assert!(h < 480.0 || list.h >= 100.0, "{list:?}");
+    }
+}
+
+#[test]
+fn the_menu_offers_only_what_can_be_done() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u", "Pw-1");
+    s.act(Act::Menu);
+    s.sees("編輯項目");
+    s.key(Key::Escape);
+    s.act(Act::ToBin);
+    s.act(Act::Groups);
+    s.type_into(Slot::Menu, "回收");
+    s.key(Key::Enter);
+    s.app.key(Key::Down, false);
+    assert!(s.app.selected().is_some());
+    s.act(Act::Menu);
+    s.sees("複製密碼");
+    let words = s.words();
+    for not in ["編輯項目", "看舊版本", "群組改名或移除"] {
+        assert!(!words.contains(not), "{not}");
+    }
+}
+
+#[test]
+fn times_from_files_may_be_anything() {
+    let now = fast_vault::app::Now {
+        zone: 8 * 3600,
+        ..Default::default()
+    };
+    for (secs, words) in [
+        (i64::MAX, "時間不明"),
+        (i64::MIN, "時間不明"),
+        (0, "1970-01-01 08:00"),
+    ] {
+        assert_eq!(fast_vault::words::minute(now.local(secs)), words);
+    }
+}
+
+#[test]
+fn a_draft_not_yet_written_is_told_on_every_page_of_the_gate() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.lock();
+    let path = disk.files().into_iter().find(|p| p.ends_with("vault.kdbx"));
+    disk.put(&path.unwrap(), b"damaged");
+    let mut s = Stage::new(&disk);
+    s.app.drafts_written = false;
+    s.app.open();
+    s.place();
+    s.sees("有一筆草稿還沒寫入磁碟");
+    s.sees("正式檔打不開");
 }

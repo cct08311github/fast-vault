@@ -600,7 +600,7 @@ impl App {
         }
         self.copy_as_is = None;
         self.wants.push(Want::Copy(value));
-        let secret = matches!(field, Field::Secret | Field::Custom(_));
+        let secret = matches!(field, Field::Secret | Field::Custom(_) | Field::Notes);
         self.clip_before = self.clip_until;
         self.clip_until = secret.then(|| self.now.ms + self.settings.clip * 1000);
         if secret {
@@ -630,6 +630,13 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// Something was copied out of an edit control. Notes may hold secrets.
+    pub fn copied_by_hand(&mut self) {
+        self.clip_until = Some(self.now.ms + self.settings.clip * 1000);
+        let words = format!("已複製，{} 秒後從剪貼簿清除", self.settings.clip);
+        self.say(&words);
     }
 
     /// The clipboard could not be used, or not be cleared.

@@ -7,6 +7,7 @@ use vault_core::master_password::WeakPassword;
 use vault_flow::Error;
 use vault_store::Error as FileError;
 use vault_store::disk::DiskError;
+use zeroize::Zeroizing;
 
 pub fn error(e: &Error) -> String {
     match e {
@@ -95,6 +96,26 @@ pub fn web(url: &str) -> Option<String> {
     (named && rest.chars().all(plain)).then(|| format!("{scheme}://{rest}"))
 }
 
+/// A recovery code in lines of three groups, which are easier to copy by hand.
+pub fn code_lines(code: &str, between: &str) -> Vec<Zeroizing<String>> {
+    let groups: Vec<&str> = code.split('-').collect();
+    let threes = groups.chunks(3).enumerate();
+    let line = |(n, part): (usize, &[&str])| {
+        // Of its full size at once, as growing would leave copies behind.
+        let size = code.len() + part.len() * between.len();
+        let mut line = Zeroizing::new(String::with_capacity(size));
+        for (m, group) in part.iter().enumerate() {
+            line.push_str(if m > 0 { between } else { "" });
+            line.push_str(group);
+        }
+        if (n + 1) * 3 < groups.len() {
+            line.push_str(between.trim_end());
+        }
+        line
+    };
+    threes.map(line).collect()
+}
+
 /// `local` counts from 1970 in local time.
 pub fn day(local: i64) -> String {
     let Ok(t) = OffsetDateTime::from_unix_timestamp(local) else {
@@ -143,6 +164,16 @@ mod tests {
             web("HTTP://x.example/A").as_deref(),
             Some("http://x.example/A")
         );
+    }
+
+    #[test]
+    fn a_code_in_lines() {
+        let lines = |between| -> Vec<String> {
+            let lines = code_lines("AB-CD-EF-GH-IJ-KL-MN", between);
+            lines.iter().map(|l| l.to_string()).collect()
+        };
+        assert_eq!(lines("-"), ["AB-CD-EF-", "GH-IJ-KL-", "MN"]);
+        assert_eq!(lines(" - "), ["AB - CD - EF -", "GH - IJ - KL -", "MN"]);
     }
 
     #[test]

@@ -12,7 +12,12 @@ impl App {
         if !matches!(event, Event::Move(..) | Event::Leave) {
             self.used();
         }
+        // Whoever takes the event, what shows while a button is held is over.
+        let ends = matches!(event, Event::Up(..) | Event::CaptureLost | Event::Leave);
         if self.toast.event(event, Instant::now()) {
+            if ends {
+                self.key_up();
+            }
             return;
         }
         if let Some(mut menu) = self.menu.take() {
@@ -20,6 +25,9 @@ impl App {
                 Some(Some(pick)) => self.pick(pick),
                 Some(None) => self.refresh(),
                 None => self.menu = Some(menu),
+            }
+            if ends {
+                self.key_up();
             }
             return;
         }
@@ -336,14 +344,16 @@ impl App {
             // One line, as copied from a page or a table. What cannot be typed
             // would not be seen here, and nobody could type it again.
             let text = text.trim_matches(['\r', '\n', '\t']);
-            let mut parts = text.split(char::is_control);
-            input.text.push(parts.next().unwrap_or_default());
-            let mut more = false;
-            for part in parts {
-                more = true;
+            let parts = || text.split(char::is_control);
+            let long: usize = parts().map(str::len).sum();
+            if input.text.len() + long > input.text.limit() {
+                self.say("貼上的內容太長，沒有貼上");
+                return self.refresh();
+            }
+            for part in parts() {
                 input.text.push(part);
             }
-            if more {
+            if parts().count() > 1 {
                 self.say("貼上的內容有換行或其他看不見的字元，已經去掉");
             }
             self.refresh();
