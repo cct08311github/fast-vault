@@ -1,6 +1,4 @@
 //! Protected values stay encrypted in memory and are opened one at a time.
-//! Keeping the work key out of the page file and behind page protection is
-//! vault-win's job, not this module's.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9,13 +7,14 @@ use chacha20::cipher::{KeyIvInit, StreamCipher};
 use zeroize::Zeroizing;
 
 use crate::error::Result;
+use crate::guard::Key;
 use crate::random::Random;
 
 /// Clones share the key and the nonce counter, so a copied tree can be edited
 /// without ever reusing a nonce.
 #[derive(Clone)]
 pub struct Sealer {
-    key: Arc<Zeroizing<[u8; 32]>>,
+    key: Key,
     next: Arc<AtomicU64>,
 }
 
@@ -29,11 +28,10 @@ pub struct Sealed {
 
 impl Sealer {
     pub fn new(rng: &mut dyn Random) -> Result<Self> {
-        // Filled where it will live, so no copy stays on the stack.
-        let mut key = Arc::new(Zeroizing::new([0u8; 32]));
-        rng.fill(Arc::make_mut(&mut key).as_mut())?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        rng.fill(key.as_mut())?;
         Ok(Self {
-            key,
+            key: Key::new(&mut key),
             next: Arc::default(),
         })
     }
@@ -54,7 +52,9 @@ impl Sealer {
     fn apply(&self, nonce: u64, data: &mut [u8]) {
         let mut iv = [0u8; 12];
         iv[..8].copy_from_slice(&nonce.to_le_bytes());
-        ChaCha20::new((&**self.key).into(), (&iv).into()).apply_keystream(data);
+        self.key
+            .with(|key| ChaCha20::new(key.into(), (&iv).into()))
+            .apply_keystream(data);
     }
 }
 

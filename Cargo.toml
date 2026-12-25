@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/vault-core", "crates/vault-flow", "crates/vault-store"]
+members = ["crates/vault-core", "crates/vault-flow", "crates/vault-store", "crates/vault-win"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 vault-core = { path = "crates/vault-core" }
+vault-flow = { path = "crates/vault-flow" }
 vault-store = { path = "crates/vault-store" }
 aes = { version = "=0.9.4", features = ["zeroize"] }
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "parallel", "zeroize"] }
@@ -30,6 +31,7 @@ subtle = "=2.6.1"
 time = { version = "=0.3.55", default-features = false }
 zeroize = { version = "=1.9.2", features = ["derive"] }
 zxcvbn = { version = "=3.1.2", default-features = false }
+windows-sys = "=0.61.2"
 # Tests only
 keepass = { version = "=0.18.9", features = ["save_kdbx4"] }
 

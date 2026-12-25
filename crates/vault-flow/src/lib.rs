@@ -10,6 +10,7 @@ pub mod desk;
 pub mod drafts;
 pub mod recovery;
 pub mod session;
+pub mod watch;
 
 pub use desk::{Copy, Desk, Look, Opened, Place};
 pub use drafts::DraftBox;

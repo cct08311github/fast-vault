@@ -250,7 +250,7 @@ impl Vault {
         Ok(())
     }
 
-    pub(crate) fn kdf(&self) -> &KdfParams {
+    pub fn kdf(&self) -> &KdfParams {
         &self.db.kdf
     }
 

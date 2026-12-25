@@ -559,9 +559,10 @@ impl Keys {
             cipher: Zeroizing::new([0; 32]),
             base: Box::new(Zeroizing::new([0; 64])),
         };
-        let t = key.0.as_slice();
-        hash_into::<Sha256>(&[seed, t], (&mut *keys.cipher).into());
-        hash_into::<Sha512>(&[seed, t, &[1]], (&mut **keys.base).into());
+        key.with(|t| {
+            hash_into::<Sha256>(&[seed, t], (&mut *keys.cipher).into());
+            hash_into::<Sha512>(&[seed, t, &[1]], (&mut **keys.base).into());
+        });
         keys
     }
 

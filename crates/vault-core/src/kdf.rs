@@ -1,5 +1,7 @@
 //! Key derivation exactly as KDBX 4 defines it, with every limit checked
 //! before memory is allocated.
+use std::time::{Duration, Instant};
+
 use aes::Aes256;
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
@@ -9,6 +11,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
+use crate::guard::Key;
 use crate::random::Random;
 use crate::variant::{Value, VariantDict};
 
@@ -35,6 +38,13 @@ pub(crate) fn hash_into<D: Digest + FixedOutputReset>(parts: &[&[u8]], out: &mut
     Digest::finalize_into_reset(&mut hasher, out);
 }
 
+/// How often to go over the memory for 0.8 seconds, if three times took this
+/// long.
+fn iterations_for(three: Duration) -> u64 {
+    let wanted = Duration::from_millis(800).as_micros() * 3 / three.as_micros().max(1);
+    u64::try_from(wanted).map_or(12, |t| t.clamp(3, 12))
+}
+
 /// SHA256(SHA256(password)). As good as the password itself.
 pub struct CompositeKey(Secret);
 
@@ -56,16 +66,23 @@ impl CompositeKey {
 
 /// The KDF output, the only key kept while unlocked.
 #[derive(Clone)]
-pub struct TransformedKey(pub(crate) Secret);
+pub struct TransformedKey(Key);
 
 impl TransformedKey {
     pub fn from_bytes(bytes: &[u8; 32]) -> Self {
-        Self(CompositeKey::from_bytes(bytes).0)
+        let mut key = Zeroizing::new(*bytes);
+        Self(Key::new(&mut key))
+    }
+
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&[u8; 32]) -> R) -> R {
+        self.0.with(f)
     }
 
     /// Constant time.
     pub fn same(&self, other: &Self) -> bool {
-        self.0.ct_eq(&**other.0).into()
+        // One after the other: both may be the same guarded copy.
+        let other = other.with(|b| Zeroizing::new(*b));
+        self.with(|a| a.ct_eq(&*other).into())
     }
 }
 
@@ -112,6 +129,41 @@ impl KdfParams {
         })
     }
 
+    /// Parameters that take this computer about 0.8 seconds, found by trying.
+    /// Never less work than `old`, the ones the vault has now.
+    pub fn calibrated(
+        old: Option<&Self>,
+        physical_memory: u64,
+        rng: &mut dyn Random,
+    ) -> Result<Self> {
+        let mut new = Self::new_argon2id(3, rng)?;
+        let mut trial = Zeroizing::new([0; 32]);
+        rng.fill(trial.as_mut())?;
+        let start = Instant::now();
+        new.derive(&CompositeKey::from_bytes(&trial), physical_memory)?;
+        let wanted = iterations_for(start.elapsed());
+        if let Self::Argon2 {
+            memory_bytes,
+            iterations,
+            ..
+        } = &mut new
+        {
+            let mut least = 0;
+            if let Some(Self::Argon2 {
+                memory_bytes: m,
+                iterations: t,
+                ..
+            }) = old
+            {
+                *memory_bytes = (*memory_bytes).max(*m);
+                least = m.saturating_mul(*t).div_ceil(*memory_bytes);
+            }
+            *iterations = wanted.max(least);
+        }
+        new.check(physical_memory)?;
+        Ok(new)
+    }
+
     /// The same work with a salt of its own.
     pub(crate) fn with_new_salt(&self, rng: &mut dyn Random) -> Result<Self> {
         let mut new = self.clone();
@@ -150,7 +202,7 @@ impl KdfParams {
     /// Argon2 runs on the shared rayon pool, so never on more threads than cores.
     pub fn derive(&self, key: &CompositeKey, physical_memory: u64) -> Result<TransformedKey> {
         self.check(physical_memory)?;
-        let mut out = TransformedKey(Secret::default());
+        let mut out = Secret::default();
         match self {
             Self::Argon2 {
                 variant,
@@ -187,7 +239,7 @@ impl KdfParams {
                     .hash_password_into_with_memory(
                         key.0.as_slice(),
                         salt,
-                        out.0.as_mut_slice(),
+                        out.as_mut_slice(),
                         blocks.as_mut_slice(),
                     )
                     .map_err(|_| Error::KdfLimits)?;
@@ -200,10 +252,10 @@ impl KdfParams {
                 for _ in 0..*rounds {
                     cipher.encrypt_blocks(halves);
                 }
-                hash_into::<Sha256>(&[work.as_slice()], (&mut **out.0).into());
+                hash_into::<Sha256>(&[work.as_slice()], (&mut **out).into());
             }
         }
-        Ok(out)
+        Ok(TransformedKey(Key::new(&mut out)))
     }
 
     /// AES-KDF, or Argon2 below the floor the UI warns about.
@@ -322,6 +374,33 @@ mod tests {
     const RAM: u64 = 8 << 30;
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn calibration_only_goes_up() {
+        for (ms, want) in [(0, 12), (100, 12), (300, 8), (799, 3), (5000, 3)] {
+            assert_eq!(iterations_for(Duration::from_millis(ms)), want, "{ms}");
+        }
+        let passes = |old: Option<&KdfParams>| match KdfParams::calibrated(
+            old,
+            4 << 30,
+            &mut crate::random::SystemRandom,
+        )
+        .unwrap()
+        {
+            KdfParams::Argon2 {
+                memory_bytes: m,
+                iterations: t,
+                variant: Argon2Variant::Id,
+                ..
+            } => (m, t),
+            _ => panic!("not Argon2id"),
+        };
+        let (m, t) = passes(None);
+        assert_eq!(m, 256 * MIB);
+        assert!((3..=12).contains(&t));
+        assert_eq!(passes(Some(&argon(64 * MIB, 100, 1))), (256 * MIB, 25));
+        assert_eq!(passes(Some(&argon(512 * MIB, 20, 4))), (512 * MIB, 20));
+    }
 
     fn argon(memory_bytes: u64, iterations: u64, parallelism: u32) -> KdfParams {
         KdfParams::Argon2 {

@@ -4,6 +4,7 @@
 pub mod clock;
 pub mod error;
 pub mod grant;
+pub mod guard;
 pub mod import;
 pub mod kdbx;
 pub mod kdf;

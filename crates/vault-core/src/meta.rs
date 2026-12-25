@@ -70,7 +70,7 @@ fn key_mac(version_key: &[u8; 32], key: &TransformedKey) -> Result<Hmac<Sha256>>
     // Not reachable: HMAC takes keys of any length.
     let mut mac = Hmac::<Sha256>::new_from_slice(version_key).map_err(|_| Error::SelfCheck)?;
     mac.update(b"fastvault/v1/key-check");
-    mac.update(key.0.as_slice());
+    key.with(|t| mac.update(t));
     Ok(mac)
 }
 
