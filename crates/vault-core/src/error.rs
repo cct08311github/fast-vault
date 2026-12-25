@@ -23,6 +23,9 @@ pub enum Error {
     ReadOnly,
     WrongPassword,
     NotFound,
+    /// A new password holds a KeePass substitution, which other programs
+    /// would show as something else (design section 8).
+    Placeholder,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -48,6 +51,9 @@ impl fmt::Display for Error {
             Error::ReadOnly => f.write_str("repair the duplicated identifiers first"),
             Error::WrongPassword => f.write_str("wrong password"),
             Error::NotFound => f.write_str("no such entry or group"),
+            Error::Placeholder => {
+                f.write_str("the password contains a KeePass substitution such as {TITLE}")
+            }
         }
     }
 }

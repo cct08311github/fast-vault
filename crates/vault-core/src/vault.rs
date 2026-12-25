@@ -4,12 +4,13 @@
 //! A change is made on a clone, sealed, written, and only then takes the
 //! place of the vault it came from.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::grant;
+use crate::import::Row;
 use crate::kdbx::{Database, Locked};
 use crate::kdf::{CompositeKey, KdfParams, TransformedKey};
 use crate::meta::{Id, Recovery};
@@ -66,7 +67,8 @@ pub struct Prepared {
     pub vault: Vault,
 }
 
-fn skeleton(now: i64, rng: &mut dyn Random) -> Result<Element> {
+/// An empty database with one group.
+pub(crate) fn skeleton(top: &Id, now: i64) -> Element {
     let time = crate::clock::encode(now);
     let mut meta = Element::with_text("Generator", "FastVault");
     meta = Element::with("Meta", [meta]);
@@ -82,10 +84,20 @@ fn skeleton(now: i64, rng: &mut dyn Random) -> Result<Element> {
     meta.set_text("RecycleBinEnabled", "True");
     meta.set_text("HistoryMaxItems", "10");
     meta.set_text("HistoryMaxSize", "6291456");
-    let top = tree::new_group(&tree::new_id(rng)?, "FastVault", "48", now);
+    let top = tree::new_group(top, "FastVault", "48", now);
     let deleted = Element::new("DeletedObjects");
     let root = Element::with("Root", [top, deleted]);
-    Ok(Element::with("KeePassFile", [meta, root]))
+    Element::with("KeePassFile", [meta, root])
+}
+
+/// Imported passwords and those already there are kept as they are.
+fn no_new_placeholder(edits: &[FieldEdit], present: Option<&str>) -> Result<()> {
+    let new = edits.iter().filter(|e| e.name == "Password");
+    let mut new = new.filter_map(|e| e.value).filter(|v| Some(*v) != present);
+    if new.any(crate::placeholder::contains) {
+        return Err(Error::Placeholder);
+    }
+    Ok(())
 }
 
 fn random_key(rng: &mut dyn Random) -> Result<Zeroizing<[u8; 32]>> {
@@ -104,7 +116,7 @@ impl Vault {
     ) -> Result<Self> {
         let key = kdf.derive(password, physical_memory)?;
         let sealer = Sealer::new(rng)?;
-        let mut db = Database::new(kdf, skeleton(now, rng)?, sealer);
+        let mut db = Database::new(kdf, skeleton(&tree::new_id(rng)?, now), sealer);
         db.set_key_id(&tree::new_id(rng)?);
         db.set_vault_id(&tree::new_id(rng)?, now)?;
         db.set_version_key(&*random_key(rng)?, now)?;
@@ -224,6 +236,14 @@ impl Vault {
         Ok(())
     }
 
+    pub(crate) fn kdf(&self) -> &KdfParams {
+        &self.db.kdf
+    }
+
+    pub(crate) fn key(&self) -> &TransformedKey {
+        &self.key
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
@@ -319,6 +339,103 @@ impl Vault {
         self.db.public_data.as_ref()
     }
 
+    /// Takes over the contents of `other`, such as a backup, and nothing of
+    /// its password, revision or grants (design 7.2). A present grant stays
+    /// only where user name and password are the same in both.
+    pub fn restore(&mut self, other: &Vault, now: i64) -> Result<()> {
+        self.writable()?;
+        other.writable()?;
+        let mut db = other.db.clone();
+        db.minor_version = db.minor_version.max(self.db.minor_version);
+        db.take_settings(&self.db)?;
+        db.take_own_items(&self.db)?;
+        let changed = |id: &Id| db.credentials(id) != self.db.credentials(id);
+        let live = db.live_entries();
+        let keep: BTreeSet<Id> = live.into_iter().filter(|id| !changed(id)).collect();
+        db.retain_grants(|id| keep.contains(id))?;
+        db.touch_items(now)?;
+        self.db = db;
+        Ok(())
+    }
+
+    /// Copies everything outside the recycle bin of `other` into a new group,
+    /// with history and attachments (design 10). Ids already in use here are
+    /// replaced. Returns the group.
+    pub fn import_vault(
+        &mut self,
+        other: &Vault,
+        name: &str,
+        now: i64,
+        rng: &mut dyn Random,
+    ) -> Result<Id> {
+        self.writable()?;
+        other.writable()?;
+        let mut db = self.db.clone();
+        let group = db.copy_from(&other.db, name, now, rng)?;
+        self.db = db;
+        Ok(group)
+    }
+
+    /// Adds the rows of a CSV file in a new group, with the groups they name
+    /// inside it. Either all are added or none.
+    pub fn import_rows(
+        &mut self,
+        rows: &[&Row],
+        name: &str,
+        now: i64,
+        rng: &mut dyn Random,
+    ) -> Result<Id> {
+        self.writable()?;
+        if rows.iter().any(|r| r.flags.unstorable) {
+            return Err(Error::BadXml);
+        }
+        let mut db = self.db.clone();
+        let top = db.groups().first().ok_or(Error::NotFound)?.id;
+        let into = db.add_group(&top, name, now, rng)?;
+        let mut groups = BTreeMap::from([(String::new(), into)]);
+        for row in rows {
+            let (mut path, mut group) = (String::new(), into);
+            for part in row
+                .group
+                .split('/')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                path.push('/');
+                path.push_str(part);
+                group = match groups.get(&path) {
+                    Some(group) => *group,
+                    None => db.add_group(&group, part, now, rng)?,
+                };
+                groups.insert(path.clone(), group);
+            }
+            let edit = |name, value, protected| FieldEdit {
+                name,
+                value: Some(value),
+                protected,
+            };
+            let mut edits = vec![
+                edit("Title", &row.title, false),
+                edit("UserName", &row.username, false),
+                edit("Password", &row.password, true),
+                edit("URL", &row.url, false),
+                edit("Notes", &row.notes, false),
+            ];
+            // Under the names KeePassXC looks for.
+            match row.totp.as_deref() {
+                Some(uri) if uri.starts_with("otpauth://") => edits.push(edit("otp", uri, true)),
+                Some(secret) => {
+                    edits.push(edit("TOTP Seed", secret, true));
+                    edits.push(edit("TOTP Settings", "30;6", false));
+                }
+                None => {}
+            }
+            db.add_entry(&group, &tree::new_id(rng)?, &edits, now)?;
+        }
+        self.db = db;
+        Ok(into)
+    }
+
     // ---- Entries and groups ----
 
     pub fn entries(&self) -> Vec<EntryInfo> {
@@ -344,12 +461,45 @@ impl Vault {
         now: i64,
         rng: &mut dyn Random,
     ) -> Result<Id> {
+        let id = Self::new_id(rng)?;
+        self.add_entry_as(group, &id, edits, now)?;
+        Ok(id)
+    }
+
+    /// An id for an entry that is still being written.
+    pub fn new_id(rng: &mut dyn Random) -> Result<Id> {
+        tree::new_id(rng)
+    }
+
+    pub(crate) fn add_entry_as(
+        &mut self,
+        group: &Id,
+        id: &Id,
+        edits: &[FieldEdit],
+        now: i64,
+    ) -> Result<()> {
         self.writable()?;
-        self.db.add_entry(group, edits, now, rng)
+        no_new_placeholder(edits, None)?;
+        self.db.add_entry(group, id, edits, now)
+    }
+
+    pub fn version_times(&self, id: &Id) -> Vec<Option<i64>> {
+        self.db.version_times(id)
+    }
+
+    pub fn version_field(&self, id: &Id, n: usize, name: &str) -> Option<Zeroizing<String>> {
+        self.db.version_field(id, n, name)
+    }
+
+    pub fn restore_version(&mut self, id: &Id, n: usize, now: i64) -> Result<()> {
+        self.writable()?;
+        self.db.restore_version(id, n, now)
     }
 
     pub fn edit_entry(&mut self, id: &Id, edits: &[FieldEdit], now: i64) -> Result<()> {
         self.writable()?;
+        let present = self.field(id, "Password");
+        no_new_placeholder(edits, present.as_deref().map(String::as_str))?;
         self.db.edit_entry(id, edits, now)
     }
 

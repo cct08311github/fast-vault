@@ -112,6 +112,19 @@ impl KdfParams {
         })
     }
 
+    /// The same work with a salt of its own.
+    pub(crate) fn with_new_salt(&self, rng: &mut dyn Random) -> Result<Self> {
+        let mut new = self.clone();
+        match &mut new {
+            Self::Argon2 { salt, .. } => {
+                *salt = vec![0; 32];
+                rng.fill(salt)?;
+            }
+            Self::AesKdf { salt, .. } => rng.fill(salt)?,
+        }
+        Ok(new)
+    }
+
     pub fn check(&self, physical_memory: u64) -> Result<()> {
         let ok = match self {
             Self::Argon2 {

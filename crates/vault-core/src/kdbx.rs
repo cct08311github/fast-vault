@@ -148,6 +148,21 @@ impl Database {
         dict
     }
 
+    /// Everything outside the contents: keys, encryption and the date the
+    /// password was last changed.
+    pub(crate) fn take_settings(&mut self, other: &Self) -> Result<()> {
+        self.cipher = other.cipher;
+        self.kdf = other.kdf.clone();
+        self.kdf_dict = other.kdf_dict.clone();
+        self.public_data = other.public_data.clone();
+        const CHANGED: &str = "MasterKeyChanged";
+        let changed = other.root.child("Meta").and_then(|m| m.text_of(CHANGED));
+        if let Some(changed) = changed {
+            self.meta_mut()?.set_text(CHANGED, &changed);
+        }
+        Ok(())
+    }
+
     /// Keeps unknown inner fields in place after attachments were removed.
     pub(crate) fn shift_inner_fields(&mut self, gone: &BTreeSet<usize>) {
         for field in &mut self.inner_unknown {

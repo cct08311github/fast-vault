@@ -13,6 +13,7 @@ pub mod placeholder;
 pub mod random;
 pub mod recovery_code;
 pub mod seal;
+pub mod sidefile;
 pub mod tree;
 pub mod variant;
 pub mod vault;

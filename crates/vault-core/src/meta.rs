@@ -89,7 +89,7 @@ impl Database {
         items.filter(|e| e.name == "Item")
     }
 
-    fn get(&self, key: &str) -> Option<Zeroizing<String>> {
+    pub(crate) fn get(&self, key: &str) -> Option<Zeroizing<String>> {
         let is = |e: &&Element| e.text_of("Key").as_deref() == Some(key);
         let mut found = self.items().filter(is);
         let value = found.next()?.text_of("Value")?;
@@ -129,7 +129,7 @@ impl Database {
         Ok(())
     }
 
-    /// Moves our own values, and nothing else, over from `other`.
+    /// Replaces our own values, and nothing else, with those of `other`.
     pub(crate) fn take_own_items(&mut self, other: &Database) -> Result<()> {
         self.remove(|k| k.starts_with(PREFIX))?;
         let own = |e: &&Element| e.text_of("Key").is_some_and(|k| k.starts_with(PREFIX));

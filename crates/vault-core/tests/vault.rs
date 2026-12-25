@@ -2,10 +2,13 @@
 //! has changed in between.
 use vault_core::error::Error;
 use vault_core::grant;
+use vault_core::import::{self, Columns};
 use vault_core::kdbx::{Binary, Database, Locked};
 use vault_core::kdf::{Argon2Variant, Argon2Version, CompositeKey, KdfParams};
 use vault_core::meta::{Id, Recovery};
 use vault_core::random::SystemRandom;
+use vault_core::recovery_code;
+use vault_core::sidefile::{Draft, DraftField, open_recovery};
 use vault_core::tree::FieldEdit;
 use vault_core::vault::{Known, Notices, Prepared, Vault};
 use vault_core::xml::{Element, Node};
@@ -124,19 +127,8 @@ fn with_grant(p: &Prepared, ids: &[Id]) -> (Vec<u8>, Known) {
     let bytes = elsewhere(&p.bytes, "one", "one", |db| {
         ids.iter().for_each(|id| put_grant(db, id))
     });
-    let mut grants = std::collections::BTreeMap::new();
-    let mut version_key = [0; 32];
-    for item in custom_data(&mut raw(&bytes, "one")).elements() {
-        let (key, value) = (item.text_of("Key").unwrap(), item.text_of("Value").unwrap());
-        if key == "FastVault.VersionKey" {
-            use base64ct::{Base64, Encoding};
-            Base64::decode(&value, &mut version_key).unwrap();
-        } else if key.starts_with("FastVault.Grant.") {
-            grants.insert(key, value);
-        }
-    }
     let mut known = known(p);
-    known.grants = Some(grant::digest(&version_key, &grants));
+    known.grants = Some(digest_of(&bytes, "one"));
     (bytes, known)
 }
 
@@ -550,4 +542,276 @@ fn changing_the_password_starts_a_new_period() {
     let q = prepare(&vault);
     assert_eq!(q.key_id, p.key_id);
     assert_eq!(unlock(&q.bytes, "two", Some(&known(&q))).1, FINE);
+}
+
+fn password(vault: &Vault, id: &Id) -> String {
+    vault.field(id, "Password").unwrap().to_string()
+}
+
+#[test]
+fn a_new_password_may_not_be_a_substitution() {
+    let mut vault = create();
+    let group = vault.groups()[0].id;
+    let bad = [set("Password", "x{REF:P@T:a}")];
+    let rng = &mut SystemRandom;
+    assert_eq!(
+        vault.add_entry(&group, &bad, NOW, rng).err(),
+        Some(Error::Placeholder)
+    );
+    let id = add(&mut vault, "a", "x{3}y");
+    assert_eq!(
+        vault.edit_entry(&id, &bad, NOW).err(),
+        Some(Error::Placeholder)
+    );
+    // One that came from elsewhere does not stand in the way of other edits.
+    let bytes = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+        let sealed = db.sealer.seal(b"x{REF:P@T:a}");
+        let entry = top(db).elements_mut().find(|e| e.name == "Entry").unwrap();
+        for string in entry.elements_mut() {
+            if string.name == "String" && string.text_of("Key").unwrap() == "Password" {
+                string.child_mut("Value").unwrap().sealed = Some(sealed.clone());
+            }
+        }
+    });
+    let (mut vault, _) = unlock(&bytes, "one", None);
+    let edits = [set("Title", "b"), set("Password", "x{REF:P@T:a}")];
+    vault.edit_entry(&id, &edits, NOW).unwrap();
+}
+
+#[test]
+fn the_recovery_file_opens_with_the_printed_text_only() {
+    let mut vault = create();
+    add(&mut vault, "a", "x1");
+    let rng = &mut SystemRandom;
+    let code = recovery_code::generate(rng).unwrap();
+    let wrong = vault.recovery_file("two", &code, RAM, NOW, rng);
+    assert_eq!(wrong.err(), Some(Error::WrongPassword));
+    let bytes = vault.recovery_file("one", &code, RAM, NOW, rng).unwrap();
+    assert_eq!(*open_recovery(&bytes, &code, RAM, rng).unwrap(), "one");
+    let typed = recovery_code::parse(&code.to_lowercase().replace('-', " ")).unwrap();
+    assert_eq!(*open_recovery(&bytes, &typed, RAM, rng).unwrap(), "one");
+    let other = recovery_code::generate(rng).unwrap();
+    assert!(open_recovery(&bytes, &other, RAM, rng).is_err());
+    assert!(open_recovery(&bytes, "one", RAM, rng).is_err());
+
+    // It names the period, has a salt of its own and holds nothing else.
+    let db = raw(&bytes, &code);
+    assert_eq!(db.key_id(), Some(vault.key_id().unwrap()));
+    assert!(db.kdf != raw(&prepare(&vault).bytes, "one").kdf);
+    assert_eq!(db.entries().len(), 1);
+}
+
+fn draft(vault: &Vault, entry: Id, fields: &[(&str, &str)]) -> Draft {
+    let field = |(name, value): &(&str, &str)| DraftField {
+        name: name.to_string(),
+        value: value.to_string().into(),
+        protected: *name == "Password",
+    };
+    Draft {
+        entry,
+        group: vault.groups()[0].id,
+        fields: fields.iter().map(field).collect(),
+    }
+}
+
+#[test]
+fn a_draft_comes_back_after_locking() {
+    let mut vault = create();
+    let rng = &mut SystemRandom;
+    let id = add(&mut vault, "a", "x1");
+    let note = [set("Notes", "gone in the draft")];
+    vault.edit_entry(&id, &note, NOW).unwrap();
+    let mine = draft(&vault, id, &[("Title", "a"), ("Password", "x2")]);
+    let bytes = vault.draft_file(&mine, None, NOW, rng).unwrap();
+    let saved = prepare(&vault);
+
+    let (mut vault, _) = unlock(&saved.bytes, "one", Some(&known(&saved)));
+    let open = vault.open_draft(&bytes, None, RAM, rng).unwrap();
+    assert_eq!(open.replaces, None);
+    vault.apply_draft(&open.draft, NOW).unwrap();
+    assert_eq!(password(&vault, &id), "x2");
+    assert_eq!(*vault.field(&id, "Notes").unwrap(), "");
+    assert_eq!(vault.entries().len(), 1);
+
+    // Its entry is gone: added again, in the same group.
+    vault.delete(&id, NOW).unwrap();
+    vault.apply_draft(&open.draft, NOW).unwrap();
+    assert_eq!(password(&vault, &id), "x2");
+
+    // After a new password it needs the old one, and is then replaced.
+    vault
+        .change_password(&pw("two"), kdf(2), RAM, NOW, rng)
+        .unwrap();
+    let with = |p: Option<&str>, bytes: &[u8]| {
+        let p = p.map(pw);
+        vault.open_draft(bytes, p.as_ref(), RAM, &mut SystemRandom)
+    };
+    assert_eq!(with(None, &bytes).err(), Some(Error::WrongPassword));
+    assert_eq!(
+        with(Some("two"), &bytes).err(),
+        Some(Error::WrongKeyOrDamaged)
+    );
+    let old = with(Some("one"), &bytes).unwrap().draft;
+    let new = vault.draft_file(&old, Some("old.kdbx"), NOW, rng).unwrap();
+    let again = with(None, &new).unwrap();
+    assert_eq!(again.replaces.as_deref(), Some("old.kdbx"));
+    let fields = again.draft.fields;
+    let password = fields.iter().find(|f| f.name == "Password").unwrap();
+    assert_eq!(*password.value, "x2");
+}
+
+#[test]
+fn restoring_takes_the_contents_and_nothing_else() {
+    let mut vault = create();
+    let (a, b) = (add(&mut vault, "a", "x1"), add(&mut vault, "b", "x2"));
+    let gone = add(&mut vault, "gone", "x3");
+    let old = prepare(&vault);
+    let mut vault = old.vault.clone();
+    vault.delete(&gone, NOW).unwrap();
+    vault.edit_entry(&a, &[set("Password", "x9")], NOW).unwrap();
+    let rng = &mut SystemRandom;
+    vault
+        .change_password(&pw("two"), kdf(2), RAM, NOW, rng)
+        .unwrap();
+    let p = prepare(&vault);
+    let bytes = elsewhere(&p.bytes, "two", "two", |db| {
+        put_grant(db, &a);
+        put_grant(db, &b);
+    });
+    let record = Known {
+        grants: Some(digest_of(&bytes, "two")),
+        ..known(&p)
+    };
+    let (mut vault, notices) = unlock(&bytes, "two", Some(&record));
+    assert_eq!(notices, FINE);
+
+    // The backup has a grant of its own, which must not come along.
+    let backup = elsewhere(&old.bytes, "one", "one", |db| put_grant(db, &gone));
+    let (backup, _) = unlock(&backup, "one", None);
+    vault.restore(&backup, NOW).unwrap();
+    assert_eq!(
+        [a, b, gone].map(|id| password(&vault, &id)),
+        ["x1", "x2", "x3"]
+    );
+    assert_eq!(vault.grants().len(), 1);
+    let q = prepare(&vault);
+    assert_eq!((q.key_id, q.vault_id), (p.key_id, p.vault_id));
+    assert!(q.revision > p.revision);
+    assert_eq!(unlock(&q.bytes, "two", Some(&known(&q))).1, FINE);
+}
+
+fn digest_of(bytes: &[u8], password: &str) -> [u8; 32] {
+    let mut db = raw(bytes, password);
+    let mut grants = std::collections::BTreeMap::new();
+    let mut version_key = [0; 32];
+    for item in custom_data(&mut db).elements() {
+        let (key, value) = (item.text_of("Key").unwrap(), item.text_of("Value").unwrap());
+        if key == "FastVault.VersionKey" {
+            use base64ct::{Base64, Encoding};
+            Base64::decode(&value, &mut version_key).unwrap();
+        } else if key.starts_with("FastVault.Grant.") {
+            grants.insert(key, value);
+        }
+    }
+    grant::digest(&version_key, &grants)
+}
+
+#[test]
+fn restoring_an_old_version_keeps_the_history() {
+    let mut vault = create();
+    let a = add(&mut vault, "a", "x1");
+    vault
+        .edit_entry(&a, &[set("Password", "x2")], NOW + 1)
+        .unwrap();
+    vault
+        .edit_entry(&a, &[set("Title", "a2")], NOW + 2)
+        .unwrap();
+    let p = prepare(&vault);
+    let (bytes, seen) = with_grant(&p, &[a]);
+    let (mut vault, _) = unlock(&bytes, "one", Some(&seen));
+    assert_eq!(vault.version_times(&a), [Some(NOW), Some(NOW + 1)]);
+    // Same credentials: the grant stays.
+    vault.restore_version(&a, 1, NOW + 3).unwrap();
+    assert_eq!(
+        (password(&vault, &a).as_str(), vault.grants().len()),
+        ("x2", 1)
+    );
+    vault.restore_version(&a, 0, NOW + 4).unwrap();
+    assert_eq!(
+        (password(&vault, &a).as_str(), vault.grants().len()),
+        ("x1", 0)
+    );
+    assert_eq!(vault.version_times(&a).len(), 4);
+    assert_eq!(vault.version_field(&a, 2, "Title").unwrap().as_str(), "a2");
+    assert!(vault.restore_version(&a, 9, NOW).is_err());
+    prepare(&vault);
+}
+
+#[test]
+fn importing_a_vault_renames_only_what_clashes() {
+    let mut vault = create();
+    let a = add(&mut vault, "a", "x1");
+    vault.edit_entry(&a, &[set("Password", "x2")], NOW).unwrap();
+    let p = prepare(&vault);
+    let bytes = elsewhere(&p.bytes, "one", "one", |db| {
+        attach(db, 0, "f", b"attachment");
+        put_grant(db, &a);
+    });
+    let (mut other, _) = unlock(&bytes, "one", None);
+    let rng = &mut SystemRandom;
+    let new = add(&mut other, "new", "x5");
+    let trash = add(&mut other, "trash", "x6");
+    other.recycle(&trash, NOW, rng).unwrap();
+
+    let group = vault.import_vault(&other, "匯入", NOW, rng).unwrap();
+    assert!(vault.grants().is_empty());
+    let entries = vault.entries();
+    assert_eq!(entries.len(), 3);
+    let copy = entries
+        .iter()
+        .find(|e| *e.title == "a" && e.id != a)
+        .unwrap();
+    assert_eq!(copy.group, group);
+    assert_eq!(password(&vault, &copy.id), "x2");
+    assert_eq!(password(&vault, &new), "x5");
+    assert!(entries.iter().any(|e| e.id == new && e.group == group));
+    let old = vault.version_field(&copy.id, 0, "Password").unwrap();
+    assert_eq!(*old, "x1");
+
+    let p = prepare(&vault);
+    let db = raw(&p.bytes, "one");
+    assert_eq!(db.binaries.len(), 1);
+    assert_eq!(*db.binaries[0].data(&db.sealer), *b"attachment");
+    // Twice is fine as well.
+    let (mut vault, notices) = unlock(&p.bytes, "one", Some(&known(&p)));
+    assert_eq!(notices, FINE);
+    vault.import_vault(&other, "匯入", NOW, rng).unwrap();
+    assert_eq!(vault.entries().len(), 5);
+    prepare(&vault);
+}
+
+#[test]
+fn importing_rows_makes_their_groups_once() {
+    let csv = "Group,Title,Username,Password,URL,Notes,TOTP\n\
+        Root/主機,a,u,x1{REF:P@T:a},https://example.test,n,JBSWY3DPEHPK3PXP\n\
+        Root/主機,b,u,x2,,,otpauth://totp/x?secret=JBSWY3DPEHPK3PXP\n\
+        ,c,,x3,,,\n";
+    let import = import::parse(csv.as_bytes(), None, &Columns::Auto, &[]).unwrap();
+    let rows: Vec<_> = import.rows.iter().collect();
+    let mut vault = create();
+    let into = vault
+        .import_rows(&rows, "匯入", NOW, &mut SystemRandom)
+        .unwrap();
+    let names: Vec<String> = vault.groups().iter().map(|g| g.name.to_string()).collect();
+    assert_eq!(names, ["FastVault", "匯入", "Root", "主機"]);
+    let entries = vault.entries();
+
+    let by = |title: &str| entries.iter().find(|e| *e.title == title).unwrap().id;
+    let ungrouped = entries.iter().find(|e| *e.title == "c").unwrap();
+    assert_eq!(ungrouped.group, into);
+    // Text stays text.
+    assert_eq!(password(&vault, &by("a")), "x1{REF:P@T:a}");
+    assert!(vault.field(&by("a"), "TOTP Seed").is_some());
+    assert!(vault.field(&by("b"), "otp").is_some());
+    prepare(&vault);
 }

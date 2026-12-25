@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::clock;
 use crate::error::{Error, Result};
-use crate::kdbx::Database;
+use crate::kdbx::{Binary, Database};
 use crate::meta::Id;
 use crate::random::Random;
 use crate::seal::Sealer;
@@ -89,6 +89,10 @@ fn open(value: &Element, sealer: &Sealer) -> Zeroizing<String> {
         Ok(text) => text.to_owned(),
         Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
     })
+}
+
+fn modified(e: &Element) -> Option<i64> {
+    clock::decode(&e.child("Times")?.text_of("LastModificationTime")?)
 }
 
 /// Calls `f` for `group` and everything below, in document order. The flag
@@ -292,15 +296,13 @@ impl Database {
             if let (true, (Some(id), Some(group))) = (is(e, "Entry"), ids) {
                 let text =
                     |name| field(e, name).map_or_else(Default::default, |v| open(v, &self.sealer));
-                let modified = e.child("Times");
-                let modified = modified.and_then(|t| t.text_of("LastModificationTime"));
                 out.push(EntryInfo {
                     id,
                     group,
                     title: text("Title"),
                     username: text("UserName"),
                     url: text("URL"),
-                    modified: modified.and_then(|t| clock::decode(&t)),
+                    modified: modified(e),
                     in_bin,
                 });
             }
@@ -383,13 +385,12 @@ impl Database {
     pub(crate) fn add_entry(
         &mut self,
         group: &Id,
+        id: &Id,
         edits: &[FieldEdit],
         now: i64,
-        rng: &mut dyn Random,
-    ) -> Result<Id> {
-        let id = new_id(rng)?;
+    ) -> Result<()> {
         let mut entry = Element::new("Entry");
-        entry.set_text("UUID", &id_text(&id));
+        entry.set_text("UUID", &id_text(id));
         entry.set_text("IconID", "0");
         entry.push(new_times(now));
         let empty = STANDARD.map(|(name, ..)| FieldEdit {
@@ -401,7 +402,7 @@ impl Database {
         self.apply(&mut entry, edits);
         let group = find_mut(self.top_mut()?, "Group", group).ok_or(Error::NotFound)?;
         group.push(entry);
-        Ok(id)
+        Ok(())
     }
 
     /// Keeps the present version in the history first. Changes nothing if the
@@ -416,10 +417,55 @@ impl Database {
         if same {
             return Ok(());
         }
-        let mut version = old.clone();
-        version.remove_elements(|e| is(e, "History"));
         let mut entry = old.clone();
         self.apply(&mut entry, edits);
+        self.supersede(id, entry, now)
+    }
+
+    /// Earlier versions of an entry, oldest first.
+    fn versions(&self, id: &Id) -> impl Iterator<Item = &Element> {
+        let history = self.entry(id).and_then(|e| e.child("History"));
+        let versions = history.into_iter().flat_map(Element::elements);
+        versions.filter(|e| is(e, "Entry"))
+    }
+
+    /// When each earlier version was last changed, oldest first.
+    pub fn version_times(&self, id: &Id) -> Vec<Option<i64>> {
+        self.versions(id).map(modified).collect()
+    }
+
+    pub fn version_field(&self, id: &Id, n: usize, name: &str) -> Option<Zeroizing<String>> {
+        field(self.versions(id).nth(n)?, name).map(|v| open(v, &self.sealer))
+    }
+
+    /// Brings back an earlier version, attachments included. A grant given to
+    /// other credentials is lost.
+    pub(crate) fn restore_version(&mut self, id: &Id, n: usize, now: i64) -> Result<()> {
+        let mut entry = self.versions(id).nth(n).ok_or(Error::NotFound)?.clone();
+        let present = self.entry(id).ok_or(Error::NotFound)?;
+        entry.set_text("UUID", &id_text(id));
+        entry.remove_elements(|e| is(e, "History"));
+        if let Some(history) = present.child("History") {
+            entry.push(history.clone());
+        }
+        let before = self.credentials(id);
+        self.supersede(id, entry, now)?;
+        if before != self.credentials(id) {
+            self.retain_grants(|granted| granted != id)?;
+        }
+        Ok(())
+    }
+
+    /// User name and password.
+    pub(crate) fn credentials(&self, id: &Id) -> [Option<Zeroizing<String>>; 2] {
+        ["UserName", "Password"].map(|name| self.field(id, name))
+    }
+
+    /// Puts `entry` in the place of the present one, which goes into its
+    /// history.
+    fn supersede(&mut self, id: &Id, mut entry: Element, now: i64) -> Result<()> {
+        let mut version = self.entry(id).ok_or(Error::NotFound)?.clone();
+        version.remove_elements(|e| is(e, "History"));
         stamp(&mut entry, "LastModificationTime", now);
 
         let keep = self.root.child("Meta");
@@ -596,4 +642,113 @@ impl Database {
         self.shift_inner_fields(&gone);
         renumber(&mut self.root, &to);
     }
+
+    /// Copies the groups and entries of `other`, except its recycle bin, into
+    /// a new group.
+    pub(crate) fn copy_from(
+        &mut self,
+        other: &Self,
+        name: &str,
+        now: i64,
+        rng: &mut dyn Random,
+    ) -> Result<Id> {
+        let bin = other.bin();
+        let mut top = other.top()?.clone();
+        remove_group(&mut top, bin);
+        top.set_text("Name", name);
+
+        let mut used = BTreeSet::new();
+        self.visit(&mut |e, _, _| used.extend(id_of(e, "UUID")));
+        let mut renamed = BTreeMap::new();
+        new_ids(&mut top, &used, &mut renamed, rng)?;
+        follow_ids(&mut top, &renamed);
+        reseal(&mut top, &other.sealer, &self.sealer);
+
+        let mut wanted = BTreeSet::new();
+        refs(&top, &mut wanted);
+        let mut to = BTreeMap::new();
+        for old in wanted {
+            let binary = other
+                .binaries
+                .get(old)
+                .ok_or(Error::Damaged("attachment"))?;
+            to.insert(old, self.binaries.len());
+            let data = binary.data(&other.sealer);
+            let copy = Binary::new(binary.protected, &data, &self.sealer);
+            self.binaries.push(copy);
+        }
+        renumber(&mut top, &to);
+        self.copy_icons(other)?;
+
+        self.minor_version = self.minor_version.max(other.minor_version);
+        stamp(&mut top, "LocationChanged", now);
+        let id = id_of(&top, "UUID").ok_or(Error::SelfCheck)?;
+        self.top_mut()?.push(top);
+        Ok(id)
+    }
+
+    fn copy_icons(&mut self, other: &Self) -> Result<()> {
+        fn icons(db: &Database) -> impl Iterator<Item = &Element> {
+            let icons = db.root.child("Meta").and_then(|m| m.child("CustomIcons"));
+            icons.into_iter().flat_map(Element::elements)
+        }
+        let have: BTreeSet<Id> = icons(self).filter_map(|e| id_of(e, "UUID")).collect();
+        let is_new = |e: &&Element| id_of(e, "UUID").is_some_and(|id| !have.contains(&id));
+        let new: Vec<Element> = icons(other).filter(is_new).cloned().collect();
+        let meta = self.meta_mut()?;
+        if !new.is_empty() && meta.child("CustomIcons").is_none() {
+            meta.push(Element::new("CustomIcons"));
+        }
+        if let Some(icons) = meta.child_mut("CustomIcons") {
+            new.into_iter().for_each(|icon| icons.push(icon));
+        }
+        Ok(())
+    }
+}
+
+fn remove_group(group: &mut Element, id: Option<Id>) {
+    if id.is_some() {
+        group.remove_elements(|e| is(e, "Group") && id_of(e, "UUID") == id);
+        let groups = group.elements_mut().filter(|e| is(e, "Group"));
+        groups.for_each(|e| remove_group(e, id));
+    }
+}
+
+/// New ids for everything whose id is in `used`.
+fn new_ids(
+    e: &mut Element,
+    used: &BTreeSet<Id>,
+    renamed: &mut BTreeMap<Id, Id>,
+    rng: &mut dyn Random,
+) -> Result<()> {
+    if let Some(old) = id_of(e, "UUID").filter(|id| used.contains(id)) {
+        renamed.insert(old, new_id(rng)?);
+    }
+    for child in e.elements_mut() {
+        if is(child, "Entry") || is(child, "Group") {
+            new_ids(child, used, renamed, rng)?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies the new ids, in the history and in references as well.
+fn follow_ids(e: &mut Element, renamed: &BTreeMap<Id, Id>) {
+    for name in ["UUID", "PreviousParentGroup", "LastTopVisibleEntry"] {
+        if let Some(new) = id_of(e, name).and_then(|old| renamed.get(&old)) {
+            e.set_text(name, &id_text(new));
+        }
+    }
+    for child in e.elements_mut() {
+        if ["Entry", "Group", "History"].contains(&child.name.as_str()) {
+            follow_ids(child, renamed);
+        }
+    }
+}
+
+fn reseal(e: &mut Element, from: &Sealer, to: &Sealer) {
+    if let Some(sealed) = &mut e.sealed {
+        *sealed = to.seal(&from.open(sealed));
+    }
+    e.elements_mut().for_each(|c| reseal(c, from, to));
 }

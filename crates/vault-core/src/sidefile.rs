@@ -1,0 +1,191 @@
+//! The small databases kept beside the vault: the recovery file (design 5)
+//! and the draft of an unfinished edit (design 6.1.1).
+
+use zeroize::Zeroizing;
+
+use crate::error::{Error, Result};
+use crate::kdbx::{Database, Locked};
+use crate::kdf::CompositeKey;
+use crate::meta::Id;
+use crate::random::Random;
+use crate::seal::Sealer;
+use crate::tree::{FieldEdit, new_id};
+use crate::vault::{Vault, skeleton};
+
+const REPLACES: &str = "FastVault.Replaces";
+
+impl Vault {
+    /// A file that gives back the master password for `code`, which is the
+    /// printed text as [`crate::recovery_code::parse`] returns it. Read back before it is returned.
+    pub fn recovery_file(
+        &self,
+        password: &str,
+        code: &str,
+        physical_memory: u64,
+        now: i64,
+        rng: &mut dyn Random,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        if !self.is_password(&CompositeKey::from_password(password), physical_memory)? {
+            return Err(Error::WrongPassword);
+        }
+        let top = new_id(rng)?;
+        let mut db = Database::new(
+            self.kdf().with_new_salt(rng)?,
+            skeleton(&top, now),
+            Sealer::new(rng)?,
+        );
+        db.set_key_id(&self.key_id()?);
+        let edits = [field("Title", "FastVault"), field("Password", password)];
+        db.add_entry(&top, &new_id(rng)?, &edits, now)?;
+        let key = CompositeKey::from_password(code);
+        let key = db.kdf.derive(&key, physical_memory)?;
+        let bytes = db.write(&key, rng)?;
+        if *open_recovery(&bytes, code, physical_memory, rng)? != password {
+            return Err(Error::SelfCheck);
+        }
+        Ok(bytes)
+    }
+
+    /// Encrypts a draft with the present key, so it takes no time to derive
+    /// one. `replaces` names the draft file it takes over from after a change
+    /// of password.
+    pub fn draft_file(
+        &self,
+        draft: &Draft,
+        replaces: Option<&str>,
+        now: i64,
+        rng: &mut dyn Random,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let root = skeleton(&draft.group, now);
+        let mut db = Database::new(self.kdf().clone(), root, Sealer::new(rng)?);
+        db.set_key_id(&self.key_id()?);
+        if let Some(name) = replaces {
+            db.put(REPLACES, name, now)?;
+        }
+        let edits: Vec<FieldEdit> = draft.fields.iter().map(DraftField::edit).collect();
+        db.add_entry(&draft.group, &draft.entry, &edits, now)?;
+        let bytes = db.write(self.key(), rng)?;
+        let again = Locked::parse(&bytes)?.open(self.key(), rng)?;
+        if !again.same_content(&db) {
+            return Err(Error::SelfCheck);
+        }
+        Ok(bytes)
+    }
+
+    /// Opens a draft with the present key, or if it was made with another
+    /// salt, with the password while that is still at hand.
+    pub fn open_draft(
+        &self,
+        bytes: &[u8],
+        password: Option<&CompositeKey>,
+        physical_memory: u64,
+        rng: &mut dyn Random,
+    ) -> Result<OpenDraft> {
+        let file = Locked::parse(bytes)?;
+        let db = if file.kdf() == self.kdf() {
+            file.open(self.key(), rng)?
+        } else {
+            let password = password.ok_or(Error::WrongPassword)?;
+            file.open(&file.kdf().derive(password, physical_memory)?, rng)?
+        };
+        let [entry] = &db.entries()[..] else {
+            return Err(Error::Damaged("draft"));
+        };
+        let field = |(name, protected): (String, bool)| {
+            let value = db.field(&entry.id, &name)?;
+            Some(DraftField {
+                name,
+                value,
+                protected,
+            })
+        };
+        Ok(OpenDraft {
+            draft: Draft {
+                entry: entry.id,
+                group: entry.group,
+                fields: db
+                    .field_names(&entry.id)
+                    .into_iter()
+                    .filter_map(field)
+                    .collect(),
+            },
+            replaces: db.get(REPLACES).map(|s| s.to_string()),
+        })
+    }
+
+    /// Carries out a draft: changes its entry, or adds one if that is gone.
+    pub fn apply_draft(&mut self, draft: &Draft, now: i64) -> Result<()> {
+        let mut edits: Vec<FieldEdit> = draft.fields.iter().map(DraftField::edit).collect();
+        if !self.entries().iter().any(|e| e.id == draft.entry) {
+            let groups = self.groups();
+            let known = groups.iter().find(|g| g.id == draft.group && !g.in_bin);
+            let group = known.or(groups.first()).ok_or(Error::NotFound)?.id;
+            return self.add_entry_as(&group, &draft.entry, &edits, now);
+        }
+        let present = self.field_names(&draft.entry);
+        let dropped = present
+            .iter()
+            .filter(|(name, _)| !draft.fields.iter().any(|f| f.name == *name));
+        edits.extend(dropped.map(|(name, protected)| FieldEdit {
+            name,
+            value: None,
+            protected: *protected,
+        }));
+        self.edit_entry(&draft.entry, &edits, now)
+    }
+}
+
+/// An unfinished edit. Attachments are not part of it.
+pub struct Draft {
+    /// The entry being edited, or a new id (see [`Vault::new_id`]).
+    pub entry: Id,
+    pub group: Id,
+    pub fields: Vec<DraftField>,
+}
+
+pub struct DraftField {
+    pub name: String,
+    pub value: Zeroizing<String>,
+    pub protected: bool,
+}
+
+impl DraftField {
+    fn edit(&self) -> FieldEdit<'_> {
+        FieldEdit {
+            name: &self.name,
+            value: Some(&self.value),
+            protected: self.protected,
+        }
+    }
+}
+
+pub struct OpenDraft {
+    pub draft: Draft,
+    /// The older draft file this one makes unnecessary.
+    pub replaces: Option<String>,
+}
+
+fn field<'a>(name: &'a str, value: &'a str) -> FieldEdit<'a> {
+    FieldEdit {
+        name,
+        value: Some(value),
+        protected: false,
+    }
+}
+
+/// The master password in a recovery file.
+pub fn open_recovery(
+    bytes: &[u8],
+    code: &str,
+    physical_memory: u64,
+    rng: &mut dyn Random,
+) -> Result<Zeroizing<String>> {
+    let file = Locked::parse(bytes)?;
+    let key = CompositeKey::from_password(code);
+    let db = file.open(&file.kdf().derive(&key, physical_memory)?, rng)?;
+    let [entry] = &db.entries()[..] else {
+        return Err(Error::Damaged("recovery file"));
+    };
+    db.field(&entry.id, "Password")
+        .ok_or(Error::Damaged("recovery file"))
+}
