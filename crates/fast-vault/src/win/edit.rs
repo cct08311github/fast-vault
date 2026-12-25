@@ -2,7 +2,10 @@
 //! a line and one for notes are moved to whichever box is being typed in.
 //! Secrets are never typed in them.
 
+use std::cell::Cell;
+
 use fast_ui::paint::Rect;
+use vault_win::clipboard::Copied;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::{EM_GETSEL, EM_LIMITTEXT, EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -19,6 +22,17 @@ const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Edit(pub HWND);
 
+thread_local! {
+    /// What was last copied from one of the controls. Apart from the state,
+    /// which may be busy.
+    static COPIED: Cell<Option<Copied>> = const { Cell::new(None) };
+}
+
+/// Taken off the clipboard by the next lock.
+pub fn take_copied() -> Option<Copied> {
+    COPIED.take()
+}
+
 /// Copying goes the way of all our copies: marked, so that clipboard
 /// histories leave it alone.
 extern "system" fn copies(
@@ -32,9 +46,15 @@ extern "system" fn copies(
     if matches!(message, WM_COPY | WM_CUT) {
         let edit = Edit(hwnd);
         let text = edit.selected();
-        let copied =
-            !text.is_empty() && vault_win::clipboard::copy(super::raw(hwnd), &text).is_ok();
-        if message == WM_CUT && copied {
+        let copied = match text.is_empty() {
+            true => None,
+            false => vault_win::clipboard::copy(super::raw(hwnd), &text).ok(),
+        };
+        let done = copied.is_some();
+        if done {
+            COPIED.set(copied);
+        }
+        if message == WM_CUT && done {
             let nothing = [0u16];
             // SAFETY: an empty text that ends in zero.
             unsafe {
@@ -99,6 +119,17 @@ impl Edit {
     pub fn hide(&self) {
         // SAFETY: a window of this thread.
         let _ = unsafe { ShowWindow(self.0, SW_HIDE) };
+        self.wipe();
+    }
+
+    /// Empties it, writing over the text first: Windows gives the memory of
+    /// the control back as it is.
+    pub fn wipe(&self) {
+        // SAFETY: a window of this thread.
+        let length = unsafe { GetWindowTextLengthW(self.0) };
+        if length > 0 {
+            self.set(&" ".repeat(usize::try_from(length).unwrap_or(0)));
+        }
         self.set("");
     }
 

@@ -251,7 +251,7 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
             Vec::new(),
         ));
     }
-    if !app.state.settled && app.state.second_ok.is_some() {
+    if !app.state.settled {
         parts.push(dim("上次的內容已寫入，正在等待換上正式檔。"));
     }
     parts.push(P::Input(Slot::Password));
@@ -662,7 +662,7 @@ fn other(
                 parts.push(dim(named(app, copy).1));
             }
         }
-        Other::File(path) => {
+        Other::File(path, _) => {
             let name = path.file_name().unwrap_or_default();
             parts.push(dim(name.to_string_lossy()));
         }

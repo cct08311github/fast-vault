@@ -66,6 +66,15 @@ fn partial(path: &Path) -> PathBuf {
     name.into()
 }
 
+/// What is left of earlier periods.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Removed {
+    /// Files that could not be removed.
+    pub stuck: usize,
+    /// Files of periods this vault knows nothing of.
+    pub unknown: usize,
+}
+
 impl Files<'_> {
     fn put_in_period(&self, key_id: &KeyId, name: &str, bytes: &[u8]) -> Result<PathBuf, Error> {
         if bytes.len() as u64 > MAX_FILE {
@@ -146,13 +155,14 @@ impl Files<'_> {
 
     /// Removes the backups and recovery files of these earlier periods, only
     /// on the user's word. Other folders may belong to another vault with the
-    /// same second location. Returns how many could not be removed; an
-    /// unreachable second location is an error.
-    pub fn remove_periods(&self, past: &[KeyId], keep: &KeyId) -> Result<usize, Error> {
+    /// same second location, or hold what was set aside when another file was
+    /// chosen; they stay and are counted. An unreachable second location is
+    /// an error.
+    pub fn remove_periods(&self, past: &[KeyId], keep: &KeyId) -> Result<Removed, Error> {
         let folder = |id: &KeyId| self.layout.period(id).file_name().map(OsString::from);
         let past: BTreeSet<_> = past.iter().filter_map(folder).collect();
         let keep = folder(keep);
-        let mut left = 0;
+        let mut removed = Removed::default();
         let roots = std::iter::once(self.layout.backups()).chain(self.layout.second.clone());
         for root in roots {
             if self.layout.second.as_ref() == Some(&root) {
@@ -161,13 +171,17 @@ impl Files<'_> {
             }
             for backup in self.backups(&root)? {
                 let period = backup.path.parent().and_then(Path::file_name);
-                let old = period.is_some_and(|p| past.contains(p)) && period != keep.as_deref();
-                if old && self.disk.remove(&backup.path).is_err() {
-                    left += 1;
+                if period == keep.as_deref() {
+                    continue;
+                }
+                if !period.is_some_and(|p| past.contains(p)) {
+                    removed.unknown += 1;
+                } else if self.disk.remove(&backup.path).is_err() {
+                    removed.stuck += 1;
                 }
             }
         }
-        Ok(left)
+        Ok(removed)
     }
 
     /// Our files in the period folders under `root`.

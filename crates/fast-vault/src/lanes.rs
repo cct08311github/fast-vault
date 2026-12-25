@@ -10,14 +10,20 @@ use vault_core::kdf::{CompositeKey, KdfParams};
 use vault_core::random::SystemRandom;
 use vault_core::vault::Vault;
 use vault_flow::drafts::OtherDraft;
-use vault_flow::recovery::{NewCode, password_from};
-use vault_flow::{Cipher, Copy, Desk, DraftBox, Error, Look, Opened, Result, Session, World};
+use vault_flow::recovery::{Stored, password_by_code, password_from};
+use vault_flow::{
+    Cipher, Copy, Desk, DraftBox, Entered, Error, Facts, Look, Opened, Result, Session, Standing,
+    World,
+};
+use vault_store::backup::Removed;
 use vault_store::disk::Disk;
 use vault_store::files::Report;
 use vault_store::names::Layout;
 use vault_store::{Files, Store};
 use zeroize::Zeroizing;
 
+use crate::app::Browse;
+use crate::lent::Lent;
 use crate::settings::Settings;
 
 /// Password or recovery code, as typed.
@@ -25,10 +31,24 @@ pub enum Key {
     Password(Zeroizing<String>),
     Code(Zeroizing<String>),
     /// A recovery file picked by hand, and its code.
-    CodeFor(PathBuf, Zeroizing<String>),
+    CodeFor(Arc<Vec<u8>>, Zeroizing<String>),
 }
 
-/// For the lane that owns the vault file.
+/// For a new recovery file.
+pub struct CodeWork {
+    pub session: Session,
+    pub password: Zeroizing<String>,
+    pub code: Zeroizing<String>,
+}
+
+pub struct PasswordWork {
+    pub session: Session,
+    pub present: Option<Zeroizing<String>>,
+    pub new: Zeroizing<String>,
+}
+
+/// For the lane that owns the vault file. What holds a key or a password is
+/// lent, so that it does not outlast a lock.
 pub enum FileJob {
     Look {
         /// Go on although newer content cannot be read.
@@ -38,40 +58,30 @@ pub enum FileJob {
     Open {
         copies: Arc<Vec<Copy>>,
         pick: Option<usize>,
-        key: Key,
+        key: Lent<Key>,
     },
     Enter {
-        opened: Box<Opened>,
+        facts: Box<Facts>,
         copies: Arc<Vec<Copy>>,
-        by_code: bool,
-        password: Zeroizing<String>,
     },
-    Create(Zeroizing<String>),
+    Create(Lent<Zeroizing<String>>),
     Save(Box<Cipher>),
     Retry,
     Lock,
-    NewPassword {
-        session: Box<Session>,
-        present: Option<Zeroizing<String>>,
-        new: Zeroizing<String>,
-    },
-    NewCode {
-        session: Box<Session>,
-        password: Zeroizing<String>,
-    },
+    NewPassword(Lent<PasswordWork>),
+    NewCode(Standing, Lent<CodeWork>),
     /// Is there a recovery code that works, and are earlier ones to go?
-    CheckCode(Box<Session>),
+    CheckCode(Standing),
     /// All copies to choose from. A main file that is no vault is set aside.
     Backups {
         aside: bool,
     },
     /// Opens a backup or another file to take from it.
     OpenOther {
-        session: Box<Session>,
         from: From,
-        password: Option<Zeroizing<String>>,
+        with: Lent<(Session, Option<Zeroizing<String>>)>,
     },
-    ForgetOld(Box<Session>, Zeroizing<String>),
+    ForgetOld(Lent<(Session, Zeroizing<String>)>),
     SecondLocation(Option<PathBuf>),
     SecondDone,
     Settings(Settings),
@@ -79,16 +89,13 @@ pub enum FileJob {
 
 pub enum From {
     Backup(Arc<Vec<Copy>>, usize),
-    File(PathBuf),
+    File(Arc<Vec<u8>>),
 }
 
 /// For the lane that owns the drafts.
 pub enum DraftJob {
     /// Opens the drafts while the password is at hand.
-    Load {
-        session: Box<Session>,
-        password: Zeroizing<String>,
-    },
+    Load(Lent<(Session, Zeroizing<String>)>),
     Put {
         bytes: Zeroizing<Vec<u8>>,
         replaces: Option<String>,
@@ -98,11 +105,18 @@ pub enum DraftJob {
     Retry,
 }
 
+/// Files the user picked, which may be on a drive that takes for ever.
+pub enum OutsideJob {
+    Read(Browse, PathBuf),
+    Write(PathBuf, Lent<Zeroizing<Vec<u8>>>),
+}
+
 pub enum Job {
     File(FileJob),
     Draft(DraftJob),
     /// Bring the second location up to date.
     Second(Layout),
+    Outside(OutsideJob),
 }
 
 /// What the files are like after a job.
@@ -116,25 +130,33 @@ pub struct State {
     pub second_ok: Option<i64>,
 }
 
+/// Which copy it was, with the password.
+pub type Found = (Box<Opened>, usize, Zeroizing<String>);
+
 pub enum Done {
     Looked(Result<(Look, State)>),
-    /// Which copy it was, with the password.
-    Opened(Result<(Box<Opened>, usize, Zeroizing<String>)>),
-    Entered(Result<(Box<Session>, Zeroizing<String>)>),
+    Opened(Result<Found>),
+    Entered(Result<Entered>),
     Created(Result<Box<Session>>),
     Saved(Report, State),
     Retried(State),
     NewPassword(Result<(Box<Vault>, Zeroizing<String>)>),
-    NewCode(Result<Box<NewCode>>),
+    NewCode(Result<Stored>),
     Code(bool),
     Backups(Result<Vec<Copy>>),
     Other(Result<Box<Vault>>),
-    Forgot(Result<usize>),
+    Forgot(Result<Removed>),
     Drafts(Box<Session>, Result<Vec<OtherDraft>>),
     /// False while a draft is only in memory.
     DraftsWritten(bool),
     Second(bool),
     Settings(bool),
+    /// Nothing if it could not be read or is too large.
+    Read(Browse, PathBuf, Option<Zeroizing<Vec<u8>>>),
+    Written(bool),
+    Printed(bool),
+    /// What it needed was taken back by a lock.
+    Dropped,
 }
 
 const MAX_FILE: u64 = 64 << 20;
@@ -165,6 +187,16 @@ impl<'a> FileLane<'a> {
     }
 
     pub fn run(&mut self, job: FileJob, now: i64) -> Option<Done> {
+        match job {
+            FileJob::Lock => self.desk.lock(),
+            FileJob::SecondLocation(second) => self.desk.set_second(second),
+            job => return Some(self.answer(job, now).unwrap_or(Done::Dropped)),
+        }
+        None
+    }
+
+    /// Nothing if a lock came first.
+    fn answer(&mut self, job: FileJob, now: i64) -> Option<Done> {
         let mut rng = SystemRandom;
         let world = &mut World {
             physical_memory: self.memory,
@@ -177,23 +209,15 @@ impl<'a> FileLane<'a> {
                 Done::Looked(look.map(|l| (l, self.state())))
             }
             FileJob::Open { copies, pick, key } => {
-                Done::Opened(self.open(&copies, pick, key, world))
+                Done::Opened(self.open(&copies, pick, &key, world)?)
             }
-            FileJob::Enter {
-                opened,
-                copies,
-                by_code,
-                password,
-            } => {
-                let session = self.desk.enter(*opened, &copies, by_code, now);
-                Done::Entered(session.map(|s| (Box::new(s), password)))
+            FileJob::Enter { facts, copies } => {
+                Done::Entered(self.desk.enter(&facts, &copies, now))
             }
-            FileJob::Create(password) => Done::Created(
-                KdfParams::calibrated(None, self.memory, world.rng)
-                    .map_err(Error::from)
-                    .and_then(|kdf| Session::create(&password, kdf, world))
-                    .map(Box::new),
-            ),
+            FileJob::Create(password) => Done::Created(password.with(|password| {
+                let kdf = KdfParams::calibrated(None, self.memory, world.rng)?;
+                Ok(Box::new(Session::create(password, kdf, world)?))
+            })?),
             FileJob::Save(cipher) => {
                 let report = self.desk.save(&cipher, now);
                 self.state.backup_missing = report.warnings.backup_not_updated;
@@ -208,31 +232,24 @@ impl<'a> FileLane<'a> {
                 }
                 Done::Retried(self.state())
             }
-            FileJob::Lock => {
-                self.desk.lock();
-                return None;
+            FileJob::NewPassword(work) => Done::NewPassword(work.with(|w| {
+                let old = Some(w.session.vault().kdf());
+                let kdf = KdfParams::calibrated(old, self.memory, world.rng)?;
+                let present = w.present.as_ref().map(|p| p.as_str());
+                let vault = w.session.with_new_password(present, &w.new, kdf, world)?;
+                Ok((Box::new(vault), w.new.clone()))
+            })?),
+            FileJob::NewCode(standing, work) => {
+                let made = match self.desk.in_place(&standing) {
+                    false => Err(Error::NotInPlace),
+                    true => work.with(|w| w.session.code_file(&w.password, &w.code, world))?,
+                };
+                drop(work);
+                Done::NewCode(made.and_then(|f| self.desk.store_code(&standing, f, now)))
             }
-            FileJob::NewPassword {
-                session,
-                present,
-                new,
-            } => {
-                let old = Some(session.vault().kdf());
-                let vault = KdfParams::calibrated(old, self.memory, world.rng)
-                    .map_err(Error::from)
-                    .and_then(|kdf| {
-                        let present = present.as_ref().map(|p| p.as_str());
-                        session.with_new_password(present, &new, kdf, world)
-                    });
-                Done::NewPassword(vault.map(|v| (Box::new(v), new)))
-            }
-            FileJob::NewCode { session, password } => {
-                let code = self.desk.new_code(&session, &password, world);
-                Done::NewCode(code.map(Box::new))
-            }
-            FileJob::CheckCode(session) => {
-                self.desk.drop_earlier_codes(&session, now);
-                Done::Code(self.desk.has_valid_code(&session, now))
+            FileJob::CheckCode(standing) => {
+                self.desk.drop_earlier_codes(&standing, now);
+                Done::Code(self.desk.has_valid_code(&standing, now))
             }
             FileJob::Backups { aside } => {
                 let ready = match aside {
@@ -241,18 +258,32 @@ impl<'a> FileLane<'a> {
                 };
                 Done::Backups(ready.and_then(|()| self.desk.backups()))
             }
-            FileJob::OpenOther {
-                session,
-                from,
-                password,
-            } => Done::Other(self.other(&session, from, password, world)),
-            FileJob::ForgetOld(session, password) => {
-                Done::Forgot(self.desk.forget_old_periods(&session, &password, world))
+            FileJob::OpenOther { from, with } => {
+                Done::Other(with.with(|(session, password)| {
+                    let key = password.as_ref().map(|p| CompositeKey::from_password(p));
+                    let parsed;
+                    let file = match &from {
+                        From::Backup(copies, n) => {
+                            let copy = copies.get(*n).ok_or(Error::WrongPassword)?;
+                            copy.file.as_ref().map_err(|e| *e)?
+                        }
+                        From::File(bytes) => {
+                            parsed = Locked::parse(bytes)?;
+                            &parsed
+                        }
+                    };
+                    let memory = world.physical_memory;
+                    let vault = session.vault();
+                    let other = vault.open_other(file, key.as_ref(), memory, world.rng)?;
+                    Ok(Box::new(other))
+                })?)
             }
-            FileJob::SecondLocation(second) => {
-                self.desk.set_second(second);
-                return None;
+            FileJob::ForgetOld(with) => {
+                let leave = with.with(|(session, password)| session.forget(password, world))?;
+                drop(with);
+                Done::Forgot(leave.and_then(|l| self.desk.forget_old_periods(&l)))
             }
+            FileJob::Lock | FileJob::SecondLocation(_) => return None,
             FileJob::Settings(settings) => {
                 Done::Settings(settings.store(self.disk, &self.root).is_ok())
             }
@@ -268,58 +299,31 @@ impl<'a> FileLane<'a> {
         &self,
         copies: &[Copy],
         pick: Option<usize>,
-        key: Key,
+        key: &Lent<Key>,
         world: &mut World,
-    ) -> Result<(Box<Opened>, usize, Zeroizing<String>)> {
-        let password = match key {
-            Key::Password(password) => password,
-            Key::Code(code) => {
-                let of = match pick {
-                    Some(n) => copies.get(n..=n).unwrap_or_default(),
-                    None => copies,
-                };
-                self.desk.password_by_code(of, &code, world)?
-            }
-            Key::CodeFor(path, code) => {
-                let bytes = self.disk.read(&path, MAX_FILE);
-                let bytes = bytes.map_err(vault_store::Error::from)?;
-                password_from(&bytes, &code, world)?
-            }
+    ) -> Option<Result<Found>> {
+        let of = match pick {
+            Some(n) => copies.get(n..=n).unwrap_or_default(),
+            None => copies,
         };
-        let (at, opened) = match pick {
-            Some(n) => {
-                let copy = copies.get(n).ok_or(Error::WrongPassword)?;
-                (n, self.desk.open(copy, &password, world)?)
-            }
-            None => self.desk.open_first(copies, &password, world)?,
-        };
-        Ok((Box::new(opened), at, password))
-    }
-
-    fn other(
-        &self,
-        session: &Session,
-        from: From,
-        password: Option<Zeroizing<String>>,
-        world: &mut World,
-    ) -> Result<Box<Vault>> {
-        let key = password.map(|p| CompositeKey::from_password(&p));
-        let open = |file: &Locked, world: &mut World| {
-            session
-                .vault()
-                .open_other(file, key.as_ref(), world.physical_memory, world.rng)
-        };
-        Ok(Box::new(match from {
-            From::Backup(copies, n) => {
-                let copy = copies.get(n).ok_or(Error::WrongPassword)?;
-                open(copy.file.as_ref().map_err(|e| *e)?, world)?
-            }
-            From::File(path) => {
-                let bytes = self.disk.read(&path, MAX_FILE);
-                let bytes = bytes.map_err(vault_store::Error::from)?;
-                open(&Locked::parse(&bytes)?, world)?
-            }
-        }))
+        // Read before the key is used, as the disk may be slow.
+        let by_code = key.with(|k| matches!(k, Key::Code(_)))?;
+        let files = by_code.then(|| self.desk.recovery_files(of));
+        key.with(|key| {
+            let password = match key {
+                Key::Password(password) => password.clone(),
+                Key::Code(code) => password_by_code(&files.unwrap_or_default(), code, world)?,
+                Key::CodeFor(bytes, code) => password_from(bytes, code, world)?,
+            };
+            let (at, opened) = match pick {
+                Some(n) => {
+                    let copy = copies.get(n).ok_or(Error::WrongPassword)?;
+                    (n, self.desk.open(copy, &password, world)?)
+                }
+                None => self.desk.open_first(copies, &password, world)?,
+            };
+            Ok((Box::new(opened), at, password))
+        })
     }
 }
 
@@ -329,6 +333,22 @@ pub struct DraftLane<'a> {
 }
 
 impl<'a> DraftLane<'a> {
+    fn load(&mut self, with: Lent<(Session, Zeroizing<String>)>, now: i64) -> Option<Done> {
+        let world = &mut World {
+            physical_memory: self.memory,
+            now,
+            rng: &mut SystemRandom,
+        };
+        let others = match self.drafts.read() {
+            Ok(read) => {
+                with.with(|(session, password)| self.drafts.open(read, session, password, world))?
+            }
+            Err(e) => Err(e),
+        };
+        let (session, _) = with.take()?;
+        Some(Done::Drafts(Box::new(session), others))
+    }
+
     pub fn new(files: Files<'a>, memory: u64) -> Self {
         Self {
             drafts: DraftBox::new(files),
@@ -338,18 +358,7 @@ impl<'a> DraftLane<'a> {
 
     pub fn run(&mut self, job: DraftJob, now: i64) -> Option<Done> {
         match job {
-            DraftJob::Load {
-                mut session,
-                password,
-            } => {
-                let world = &mut World {
-                    physical_memory: self.memory,
-                    now,
-                    rng: &mut SystemRandom,
-                };
-                let others = self.drafts.load(&mut session, &password, world);
-                Some(Done::Drafts(session, others))
-            }
+            DraftJob::Load(with) => Some(self.load(with, now).unwrap_or(Done::Dropped)),
             DraftJob::Put { bytes, replaces } => {
                 self.drafts.put(bytes, replaces);
                 Some(Done::DraftsWritten(self.drafts.all_written()))
@@ -369,4 +378,22 @@ impl<'a> DraftLane<'a> {
 
 pub fn second(disk: &dyn Disk, layout: Layout, now: i64) -> Done {
     Done::Second(Files::new(disk, layout).sync_second(now).is_ok())
+}
+
+pub fn outside(job: OutsideJob) -> Done {
+    match job {
+        OutsideJob::Read(what, path) => {
+            let read = || {
+                let size = std::fs::metadata(&path).ok()?.len();
+                let bytes = (size <= MAX_FILE).then(|| std::fs::read(&path))?;
+                bytes.ok().map(Zeroizing::new)
+            };
+            let bytes = read();
+            Done::Read(what, path, bytes)
+        }
+        OutsideJob::Write(path, bytes) => {
+            let bytes = bytes.take();
+            Done::Written(bytes.is_some_and(|b| std::fs::write(path, &b).is_ok()))
+        }
+    }
 }

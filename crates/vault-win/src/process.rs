@@ -20,7 +20,8 @@ use windows_sys::Win32::System::LibraryLoader::{
     SetDllDirectoryW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, ProcessImageLoadPolicy, SetProcessMitigationPolicy, TerminateProcess,
+    GetCurrentProcess, ProcessImageLoadPolicy, SetProcessMitigationPolicy,
+    SetProcessWorkingSetSize, TerminateProcess,
 };
 
 use crate::rights::{Descriptor, user};
@@ -41,6 +42,7 @@ pub fn protect() -> io::Result<()> {
         no_crash_dumps(),
         no_reports_about_us(),
         limit_access(),
+        room_for_locked_pages(),
     ];
     steps.into_iter().collect()
 }
@@ -62,6 +64,12 @@ fn load_only_from_safe_places() -> io::Result<()> {
             size_of::<u32>(),
         )
     })
+}
+
+/// How much may be kept out of the page file goes by this.
+fn room_for_locked_pages() -> io::Result<()> {
+    // SAFETY: sizes only.
+    ok(unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), 8 << 20, 256 << 20) })
 }
 
 /// Ends the program at once. The usual ways to give up go through Windows

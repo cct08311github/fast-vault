@@ -6,7 +6,7 @@
 //! questions to the user, which go on for long, come after.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -26,7 +26,9 @@ use windows::Win32::Graphics::Gdi::{
     ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
+use windows::Win32::System::Power::{
+    POWERBROADCAST_SETTING, RegisterPowerSettingNotification, RegisterSuspendResumeNotification,
+};
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
@@ -38,10 +40,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, Result, w};
 
-use super::edit::{Edit, same};
-use super::lanes::Lanes;
+use super::edit::{self, Edit, same};
+use super::lanes::{Lanes, Paper};
 use super::{asks, memory, now, raw, theme};
-use crate::app::{App, Browse, Slot, Want};
+use crate::app::{App, Slot, Want};
 use crate::form::Kind;
 use crate::settings::Settings;
 use crate::view::View;
@@ -52,8 +54,6 @@ const TIMER: usize = 1;
 const ARRIVED: u32 = WM_APP + 1;
 /// How long clearing the clipboard is tried, in milliseconds.
 const CLEARING: u64 = 5000;
-/// The largest file taken in.
-const LARGEST: u64 = 64 << 20;
 /// How long the session may end while the last draft is written.
 const LAST: Duration = Duration::from_secs(4);
 
@@ -293,6 +293,10 @@ impl Frame {
     /// Takes a copied password off the clipboard, or tries again on the next
     /// tick. True if it is given up.
     fn clear(&mut self, until: u64) -> bool {
+        // What was copied last is what may be there.
+        if let Some(copied) = edit::take_copied() {
+            self.copied = Some(copied);
+        }
         let Some(copied) = &self.copied else {
             return false;
         };
@@ -389,6 +393,7 @@ fn fulfil(want: Want) {
     match want {
         Want::Copy(text) => match copy(raw(hwnd), &text) {
             Ok(copied) => {
+                edit::take_copied();
                 with(|f| (f.copied, f.clearing) = (Some(copied), None));
             }
             Err(_) => {
@@ -400,23 +405,14 @@ fn fulfil(want: Want) {
         }
         Want::Browse(what) => {
             if let Ok(Some(path)) = asks::open(hwnd, what) {
-                picked(what, path);
+                update(|f| f.app.picked(what, path));
             }
         }
         Want::SaveFile(entry, name) => {
             let Ok(Some(path)) = asks::save(hwnd, &name) else {
                 return;
             };
-            // Locked meanwhile, there is nothing any more.
-            if let Some(bytes) = update(|f| f.app.attachment(&entry, &name)).flatten() {
-                let saved = std::fs::write(path, &bytes).is_ok();
-                update(|f| {
-                    f.app.say(match saved {
-                        true => "附件已存成檔案，它沒有加密",
-                        false => "附件沒有寫入，請確認位置與空間",
-                    })
-                });
-            }
+            update(|f| f.app.save_attachment(&entry, &name, path));
         }
         Want::OpenUrl(url) => {
             if !asks::browse(hwnd, &url) {
@@ -427,20 +423,20 @@ fn fulfil(want: Want) {
             let Some(printer) = asks::printer(hwnd) else {
                 return;
             };
-            if let Some((about, code)) = update(|f| f.app.paper()).flatten() {
-                let printed = printer.print(&about, &code);
-                update(|f| {
-                    f.app.say(match printed {
-                        true => "已送到印表機",
-                        false => "列印失敗",
-                    })
-                });
-            }
+            update(|f| {
+                if let Some((about, code)) = f.app.paper() {
+                    f.lanes.print(Paper {
+                        printer,
+                        about,
+                        code,
+                    });
+                }
+            });
         }
         Want::Wipe => {
             with(|f| {
-                f.line.set("");
-                f.notes.set("");
+                f.line.wipe();
+                f.notes.wipe();
                 f.high = None;
                 f.renderer.clear_cache();
             });
@@ -450,21 +446,6 @@ fn fulfil(want: Want) {
             let _ = unsafe { DestroyWindow(hwnd) };
         }
     }
-}
-
-fn picked(what: Browse, path: PathBuf) {
-    let read = matches!(what, Browse::Import | Browse::Attachment);
-    let bytes = read.then(|| contents(&path));
-    update(|f| match bytes {
-        Some(None) => f.app.say("檔案讀不出來，或超過 64 MB"),
-        bytes => f.app.picked(what, path, bytes.flatten()),
-    });
-}
-
-fn contents(path: &Path) -> Option<zeroize::Zeroizing<Vec<u8>>> {
-    let size = std::fs::metadata(path).ok()?.len();
-    let bytes = (size <= LARGEST).then(|| std::fs::read(path))?;
-    bytes.ok().map(zeroize::Zeroizing::new)
 }
 
 /// The session ends in a moment: lock, and wait for the draft to be written.
@@ -570,6 +551,10 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => {
             update(Frame::edited);
+        }
+        // The key that is held down goes up in another window.
+        WM_KILLFOCUS => {
+            with(|f| f.app.key_up());
         }
         WM_TIMER => tick(),
         ARRIVED => {
@@ -726,6 +711,7 @@ pub fn create(root: PathBuf) -> Result<HWND> {
         ImmAssociateContext(hwnd, HIMC::default());
         // Without these two, only the time that passes locks the vault.
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        let _ = RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE);
         let _ = RegisterPowerSettingNotification(
             HANDLE(hwnd.0),
             &GUID_CONSOLE_DISPLAY_STATE,

@@ -5,14 +5,14 @@ use std::path::PathBuf;
 use vault_core::error::Error as VaultError;
 use vault_core::kdbx::Locked;
 use vault_core::kdf::CompositeKey;
-use vault_core::meta;
+use vault_core::meta::{self, Id};
 use vault_core::vault::{Known, Notices, Vault};
-use vault_store::backup::BackupKind;
+use vault_store::backup::{BackupKind, Removed};
 use vault_store::files::{Action, MainFile, Report, Save, Startup, Swap, Warnings};
 use vault_store::state::Version;
 use vault_store::{Files, Hash, KeyId, Store, files, hash};
 
-use crate::session::{Cipher, Session};
+use crate::session::{Cipher, Forget, Session, Standing};
 use crate::{Error, Result, World};
 
 /// Where backups of a file go whose header names no period.
@@ -75,6 +75,47 @@ pub struct Opened {
     hash: Hash,
     /// As the file has it; the vault may already count on from a newer one.
     revision: u64,
+}
+
+/// What is on disk once a copy has become the current vault.
+pub struct Entered {
+    base: Option<Version>,
+    main_key_id: KeyId,
+}
+
+/// What entering has to know about an opened copy. Holds no key.
+pub struct Facts {
+    place: Place,
+    version: Version,
+    vault_id: Id,
+    key_id: KeyId,
+    grants: Hash,
+}
+
+impl Opened {
+    pub fn facts(&self) -> Result<Facts> {
+        Ok(Facts {
+            place: self.place,
+            version: Version {
+                hash: self.hash,
+                revision: self.revision,
+            },
+            vault_id: self.vault.vault_id()?,
+            key_id: self.vault.key_id()?,
+            grants: self.vault.grants_digest()?,
+        })
+    }
+
+    /// The unlocked vault, after [`Desk::enter`] made this copy the current
+    /// one. `by_code` tells that the password came from a recovery code.
+    pub fn into_session(self, on_disk: Entered, by_code: bool) -> Session {
+        let in_file = on_disk.base.is_some();
+        let save_now = !in_file || self.notices.grants_cleaned;
+        let key_id = on_disk.main_key_id;
+        let mut session = Session::new(self.vault, on_disk.base, key_id, save_now, by_code);
+        session.period_on_disk = in_file && !self.notices.new_period;
+        session
+    }
 }
 
 pub struct Desk<'a> {
@@ -227,30 +268,21 @@ impl<'a> Desk<'a> {
 
     /// Makes an opened copy the current vault. The other copies in `seen`,
     /// all that the user was shown, go to the backups of their period; any
-    /// other copy found on disk makes this fail. `by_code` tells that the
-    /// password came from a recovery code.
-    pub fn enter(
-        &mut self,
-        opened: Opened,
-        seen: &[Copy],
-        by_code: bool,
-        now: i64,
-    ) -> Result<Session> {
+    /// other copy found on disk makes this fail.
+    pub fn enter(&mut self, opened: &Facts, seen: &[Copy], now: i64) -> Result<Entered> {
         let start = self.store.startup()?;
         self.all_read(&start)?;
-        let vault_id = opened.vault.vault_id()?;
-        let key_id = opened.vault.key_id()?;
-        let grants = Some(opened.vault.grants_digest()?);
-        let version = Version {
-            hash: opened.hash,
-            revision: opened.revision,
-        };
+        let (version, key_id) = (opened.version, opened.key_id);
+        let (vault_id, grants) = (opened.vault_id, Some(opened.grants));
         let on_disk = seen.iter().filter(|c| c.place != Place::Backup);
-        let others = on_disk.filter(|c| c.hash != opened.hash);
-        let others: Vec<files::Copy> = others.map(|c| c.named(opened.revision)).collect();
+        let others = on_disk.filter(|c| c.hash != version.hash);
+        let others: Vec<files::Copy> = others.map(|c| c.named(version.revision)).collect();
         if opened.place == Place::Backup {
             self.store.resolve(None, &others, vault_id, None, now)?;
-            return Ok(Session::new(opened.vault, None, key_id, true, by_code));
+            return Ok(Entered {
+                base: None,
+                main_key_id: key_id,
+            });
         }
 
         let state = self.store.state().filter(|s| s.vault_id == vault_id);
@@ -271,15 +303,10 @@ impl<'a> Desk<'a> {
                 .resolve(Some(chosen), &others, vault_id, grants, now)?;
         }
         let main_period = self.store.state().and_then(|s| s.current_key_id);
-        let mut session = Session::new(
-            opened.vault,
-            Some(version),
-            main_period.unwrap_or(key_id),
-            opened.notices.grants_cleaned,
-            by_code,
-        );
-        session.period_on_disk = !opened.notices.new_period;
-        Ok(session)
+        Ok(Entered {
+            base: Some(version),
+            main_key_id: main_period.unwrap_or(key_id),
+        })
     }
 
     /// Writes what a session prepared. May take long; no key is involved.
@@ -314,7 +341,8 @@ impl<'a> Desk<'a> {
         !waiting && !self.store.state_unsaved()
     }
 
-    pub(crate) fn in_place(&self, session: &Session) -> bool {
+    /// Whether this very content is the main file, in the present period.
+    pub fn in_place(&self, session: &Standing) -> bool {
         let current = self.store.state().and_then(|s| s.current);
         self.settled() && session.period_on_disk && current.is_some() && current == session.base
     }
@@ -339,16 +367,9 @@ impl<'a> Desk<'a> {
     }
 
     /// Removes the backups and recovery files of this vault's earlier
-    /// passwords, after the user asked for it with the present one. Returns
-    /// how many could not be removed.
-    pub fn forget_old_periods(
-        &self,
-        session: &Session,
-        password: &str,
-        world: &World,
-    ) -> Result<usize> {
-        session.check_password(password, world)?;
-        let key_id = session.vault().key_id()?;
+    /// passwords, after the user asked for it with the present one.
+    pub fn forget_old_periods(&self, forget: &Forget) -> Result<Removed> {
+        let session = &forget.standing;
         let has_backup = || {
             let backups = self.backups().unwrap_or_default();
             let base = session.base.map(|v| v.hash);
@@ -357,7 +378,6 @@ impl<'a> Desk<'a> {
         if !self.in_place(session) || !has_backup() {
             return Err(Error::NotInPlace);
         }
-        let past = session.vault().past_periods();
-        Ok(self.store.remove_periods(&past, &key_id)?)
+        Ok(self.store.remove_periods(&forget.past, &forget.keep)?)
     }
 }

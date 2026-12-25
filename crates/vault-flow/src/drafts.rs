@@ -79,11 +79,23 @@ impl<'a> DraftBox<'a> {
         });
     }
 
-    /// Opens the drafts on disk while the password is still at hand. They
-    /// stay with the session, encrypted in memory; those it cannot open are
-    /// returned.
-    pub fn load(
+    /// The drafts on disk, by name. One that cannot be read is empty.
+    pub fn read(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let names = self.files.drafts()?.into_iter();
+        let open = names.filter(|n| !self.done.contains(n));
+        let read = |n: String| {
+            let bytes = self.files.read_draft(&n).unwrap_or_default();
+            (n, bytes)
+        };
+        Ok(open.map(read).collect())
+    }
+
+    /// Opens what [`DraftBox::read`] found while the password is still at
+    /// hand. The drafts stay with the session, encrypted in memory; those it
+    /// cannot open are returned.
+    pub fn open(
         &mut self,
+        read: Vec<(String, Vec<u8>)>,
         session: &mut Session,
         password: &str,
         world: &mut World,
@@ -91,11 +103,7 @@ impl<'a> DraftBox<'a> {
         let password = CompositeKey::from_password(password);
         let key_id = session.vault().key_id()?;
         let (mut open, mut other) = (Vec::new(), Vec::new());
-        for name in self.files.drafts()? {
-            if self.done.contains(&name) {
-                continue;
-            }
-            let bytes = self.files.read_draft(&name).unwrap_or_default();
+        for (name, bytes) in read {
             let vault = session.vault();
             match vault.open_draft(&bytes, Some(&password), world.physical_memory, world.rng) {
                 Ok(draft) => open.push((name, draft)),

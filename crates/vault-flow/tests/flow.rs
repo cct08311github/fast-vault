@@ -11,12 +11,15 @@ use vault_core::sidefile::{Draft, DraftField};
 use vault_core::tree::FieldEdit;
 use vault_core::vault::Vault;
 use vault_core::xml::Element;
+use vault_flow::drafts::OtherDraft;
+use vault_flow::recovery::{NewCode, generate, password_by_code};
 use vault_flow::session::as_new_entry;
-use vault_flow::{After, Copy, Desk, DraftBox, Error, Look, Opened, Place, Session, World};
+use vault_flow::{After, Copy, Desk, DraftBox, Error, Look, Opened, Place, Result, Session, World};
 use vault_store::Store;
 use vault_store::fake::{Content, CrashMode, FakeDisk, Variant};
 use vault_store::files::{Outcome, Swap};
 use vault_store::names::Layout;
+use zeroize::Zeroizing;
 
 const ONE: &str = "tulip7 Kanban glacier ox";
 const TWO: &str = "velvet9 Orbit pickle dune";
@@ -125,6 +128,37 @@ fn ready(desk: &mut Desk) -> Vec<Copy> {
     }
 }
 
+fn enter(desk: &mut Desk, opened: Opened, seen: &[Copy], by_code: bool) -> Result<Session> {
+    let on_disk = desk.enter(&opened.facts()?, seen, NOW)?;
+    Ok(opened.into_session(on_disk, by_code))
+}
+
+fn load(drafts: &mut DraftBox, session: &mut Session, with: &str) -> Result<Vec<OtherDraft>> {
+    let read = drafts.read()?;
+    drafts.open(read, session, with, w!())
+}
+
+fn make_code(desk: &Desk, session: &Session, password: &str) -> Result<NewCode> {
+    let standing = session.standing();
+    if !desk.in_place(&standing) {
+        return Err(Error::NotInPlace);
+    }
+    let code = generate(&mut SystemRandom)?;
+    let file = session.code_file(password, &code, w!())?;
+    Ok(desk.store_code(&standing, file, NOW)?.with(code))
+}
+
+fn by_code(desk: &Desk, copies: &[Copy], code: &str) -> Result<Zeroizing<String>> {
+    password_by_code(&desk.recovery_files(copies), code, w!())
+}
+
+/// Files that could not be removed, and files not known to be ours.
+fn forget(desk: &Desk, session: &Session, password: &str) -> Result<(usize, usize)> {
+    let leave = session.forget(password, &world(&mut SystemRandom))?;
+    let left = desk.forget_old_periods(&leave)?;
+    Ok((left.stuck, left.unknown))
+}
+
 fn choose(desk: &mut Desk) -> Vec<Copy> {
     match desk.look(false).unwrap() {
         Look::Choose(copies) => copies,
@@ -136,7 +170,7 @@ fn unlock(desk: &mut Desk, password: &str) -> Session {
     let copies = ready(desk);
     let (n, opened) = desk.open_first(&copies, password, w!()).unwrap();
     assert_eq!(n, 0);
-    desk.enter(opened, &copies, false, NOW).unwrap()
+    enter(desk, opened, &copies, false).unwrap()
 }
 
 fn draft(session: &Session, entry: Id, password: &str) -> Draft {
@@ -264,7 +298,7 @@ fn an_edit_of_a_file_changed_elsewhere_comes_back_as_a_draft() {
 
     // It is not applied over what the other program wrote; both can stay.
     let mut session = unlock(&mut desk, ONE);
-    assert_eq!(drafts.load(&mut session, ONE, w!()), Ok(vec![]));
+    assert_eq!(load(&mut drafts, &mut session, ONE), Ok(vec![]));
     let (_, open) = session.drafts().next().unwrap();
     let copy = as_new_entry(open, "（衝突副本）", w!()).unwrap();
     let mut vault = session.vault().clone();
@@ -290,7 +324,7 @@ fn a_draft_whose_save_went_through_after_all_is_not_offered() {
     desk.lock();
 
     let mut session = unlock(&mut desk, ONE);
-    assert_eq!(drafts.load(&mut session, ONE, w!()), Ok(vec![]));
+    assert_eq!(load(&mut drafts, &mut session, ONE), Ok(vec![]));
     assert_eq!(session.drafts().count(), 0);
     assert_eq!(password(&session, &id), "x2");
     drafts.tidy();
@@ -410,7 +444,7 @@ fn a_waiting_password_change_opens_with_either_password() {
             .unwrap();
         save_waiting(&d, &mut desk, &mut session, &changed);
         assert_eq!(
-            desk.new_code(&session, TWO, w!()).err(),
+            make_code(&desk, &session, TWO).err(),
             Some(Error::NotInPlace)
         );
         drop(session);
@@ -424,7 +458,7 @@ fn a_waiting_password_change_opens_with_either_password() {
         let with = if newer { TWO } else { ONE };
         let (n, opened) = desk.open_first(&copies, with, w!()).unwrap();
         assert_eq!(n, usize::from(!newer));
-        let mut session = desk.enter(opened, &copies, false, NOW).unwrap();
+        let mut session = enter(&mut desk, opened, &copies, false).unwrap();
         assert!(desk.settled());
         assert_eq!(password(&session, &id), "x1");
         let changed = with_password(&session, &id, "x2");
@@ -453,7 +487,7 @@ fn drafts_survive_locking_and_a_new_password() {
     desk.lock();
 
     let mut session = unlock(&mut desk, ONE);
-    assert_eq!(drafts.load(&mut session, ONE, w!()), Ok(vec![]));
+    assert_eq!(load(&mut drafts, &mut session, ONE), Ok(vec![]));
     assert_eq!(session.drafts().count(), 1);
     let changed = session
         .with_new_password(Some(ONE), TWO, kdf(2), w!())
@@ -475,8 +509,8 @@ fn drafts_survive_locking_and_a_new_password() {
         let mut drafts = DraftBox::new(desk.files());
         let copies = ready(&mut desk);
         let (_, opened) = desk.open_first(&copies, with, w!()).unwrap();
-        let mut session = desk.enter(opened, &copies, false, NOW).unwrap();
-        let other = drafts.load(&mut session, with, w!()).unwrap();
+        let mut session = enter(&mut desk, opened, &copies, false).unwrap();
+        let other = load(&mut drafts, &mut session, with).unwrap();
         assert_eq!(other.len(), usize::from(waits));
         let all: Vec<_> = session.drafts().map(|(n, d)| (n.to_owned(), d)).collect();
         assert_eq!(all.len(), 1);
@@ -495,14 +529,14 @@ fn drafts_survive_locking_and_a_new_password() {
 }
 
 fn new_code(desk: &mut Desk, session: &mut Session, password: &str) -> String {
-    let code = desk.new_code(session, password, w!()).unwrap();
+    let code = make_code(desk, session, password).unwrap();
     let end = code.code[code.code.len() - 9..].to_lowercase();
     let wrong = code.confirm(session, "AAAA-AAAA", NOW);
     assert_eq!(wrong.err(), Some(Error::RecoveryCode));
     let vault = code.confirm(session, &end, NOW).unwrap();
     saved(desk, session, &vault);
     desk.files().sync_second(NOW).unwrap();
-    desk.drop_earlier_codes(session, NOW);
+    desk.drop_earlier_codes(&session.standing(), NOW);
     code.code.to_string()
 }
 
@@ -510,10 +544,10 @@ fn new_code(desk: &mut Desk, session: &mut Session, password: &str) -> String {
 fn the_recovery_code_leads_to_a_new_password() {
     let d = disk();
     let (mut desk, mut session, id) = start(&d);
-    assert!(!desk.has_valid_code(&session, NOW));
+    assert!(!desk.has_valid_code(&session.standing(), NOW));
     let first = new_code(&mut desk, &mut session, ONE);
     let code = new_code(&mut desk, &mut session, ONE);
-    assert!(desk.has_valid_code(&session, NOW));
+    assert!(desk.has_valid_code(&session.standing(), NOW));
     let mut drafts = DraftBox::new(desk.files());
     let bytes = session.lock(Some(&draft(&unlock(&mut desk, ONE), id, "draft")), w!());
     drafts.put(bytes.unwrap().unwrap(), None).unwrap();
@@ -521,19 +555,19 @@ fn the_recovery_code_leads_to_a_new_password() {
 
     let copies = ready(&mut desk);
     // The file of the first code was removed when the second was confirmed.
-    assert!(desk.password_by_code(&copies, &first, w!()).is_err());
+    assert!(by_code(&desk, &copies, &first).is_err());
     // The local recovery file is gone; the second location still has it.
     for path in d.files() {
         if path.starts_with("/r") && path.to_str().unwrap().contains("recovery-") {
             d.delete(&path);
         }
     }
-    let found = desk.password_by_code(&copies, &code, w!()).unwrap();
+    let found = by_code(&desk, &copies, &code).unwrap();
     let (_, opened) = desk.open_first(&copies, &found, w!()).unwrap();
-    let mut session = desk.enter(opened, &copies, true, NOW).unwrap();
+    let mut session = enter(&mut desk, opened, &copies, true).unwrap();
     assert!(session.must_change_password());
-    assert_eq!(drafts.load(&mut session, &found, w!()), Ok(vec![]));
-    assert!(desk.has_valid_code(&session, NOW));
+    assert_eq!(load(&mut drafts, &mut session, &found), Ok(vec![]));
+    assert!(desk.has_valid_code(&session.standing(), NOW));
     let changed = with_password(&session, &id, "x2");
     assert_eq!(
         session.begin_save(&changed, w!()).err(),
@@ -546,20 +580,17 @@ fn the_recovery_code_leads_to_a_new_password() {
     assert_eq!(outcome, Outcome::Saved);
     assert!(matches!(after, After::Done(again) if again.len() == 1));
     assert!(!session.must_change_password());
-    assert!(!desk.has_valid_code(&session, NOW));
+    assert!(!desk.has_valid_code(&session.standing(), NOW));
 
     // The old code opens the backups of its time, until those are given up.
     let old = desk.backups().unwrap();
-    let found = desk.password_by_code(&old, &code, w!()).unwrap();
+    let found = by_code(&desk, &old, &code).unwrap();
     assert!(desk.open_first(&old, &found, w!()).is_ok());
-    assert_eq!(
-        desk.forget_old_periods(&session, TWO, &world(&mut SystemRandom)),
-        Ok(0)
-    );
+    assert_eq!(forget(&desk, &session, TWO), Ok((0, 0)));
     let left = desk.backups().unwrap();
     assert!(!left.is_empty());
     assert!(desk.open_first(&left, ONE, w!()).is_err());
-    assert!(desk.password_by_code(&left, &code, w!()).is_err());
+    assert!(by_code(&desk, &left, &code).is_err());
 }
 
 #[test]
@@ -570,17 +601,17 @@ fn a_changed_password_elsewhere_voids_the_code_but_keeps_its_file() {
     drop(session);
     elsewhere(&d, ONE, TWO, |_| {});
     let mut session = unlock(&mut desk, TWO);
-    assert!(!desk.has_valid_code(&session, NOW));
+    assert!(!desk.has_valid_code(&session.standing(), NOW));
     // One save first, so that the new recovery file gets a period of its own.
-    let refused = desk.new_code(&session, TWO, w!());
+    let refused = make_code(&desk, &session, TWO);
     assert_eq!(refused.err(), Some(Error::NotInPlace));
     let same = session.vault().clone();
     saved(&mut desk, &mut session, &same);
     let new = new_code(&mut desk, &mut session, TWO);
     let copies = ready(&mut desk);
-    assert_eq!(*desk.password_by_code(&copies, &new, w!()).unwrap(), TWO);
+    assert_eq!(*by_code(&desk, &copies, &new).unwrap(), TWO);
     let backups = desk.backups().unwrap();
-    let old = desk.password_by_code(&backups, &code, w!()).unwrap();
+    let old = by_code(&desk, &backups, &code).unwrap();
     let (_, opened) = desk.open_first(&backups, &old, w!()).unwrap();
     assert_eq!(*opened.vault.field(&id, "Password").unwrap(), "x1");
 }
@@ -605,7 +636,7 @@ fn without_a_main_file_a_backup_takes_its_place() {
         assert!(copies.iter().all(|c| c.place == Place::Backup));
         let (n, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
         assert_eq!(n, 0);
-        let mut session = desk.enter(opened, &copies, false, NOW).unwrap();
+        let mut session = enter(&mut desk, opened, &copies, false).unwrap();
         assert!(session.must_save());
         let same = session.vault().clone();
         saved(&mut desk, &mut session, &same);
@@ -629,7 +660,7 @@ fn a_forgotten_new_password_leaves_the_old_period() {
     seen.extend(desk.backups().unwrap());
     let (n, opened) = desk.open_first(&seen, ONE, w!()).unwrap();
     assert_eq!(seen[n].place, Place::Backup);
-    let mut session = desk.enter(opened, &seen, false, NOW).unwrap();
+    let mut session = enter(&mut desk, opened, &seen, false).unwrap();
     let same = session.vault().clone();
     saved(&mut desk, &mut session, &same);
     assert_eq!(password(&unlock(&mut desk, ONE), &id), "x1");
@@ -656,7 +687,7 @@ fn an_older_file_is_pointed_out() {
     let copies = ready(&mut desk);
     let (_, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
     assert_eq!(opened.notices.older_than, Some(2));
-    let mut session = desk.enter(opened, &copies, false, NOW).unwrap();
+    let mut session = enter(&mut desk, opened, &copies, false).unwrap();
     let changed = with_password(&session, &id, "x3");
     saved(&mut desk, &mut session, &changed);
     assert_eq!(session.vault().revision(), 3);
@@ -707,7 +738,7 @@ fn open_any(d: &FakeDisk, passwords: &[&str]) -> (Session, bool) {
         }
     }
     let found = found.expect("no password opens anything");
-    let mut session = desk.enter(found, &copies, false, NOW).unwrap();
+    let mut session = enter(&mut desk, found, &copies, false).unwrap();
     let same = session.vault().clone();
     let (outcome, _) = save(&mut desk, &mut session, &same);
     assert_eq!(outcome, Outcome::Saved);
@@ -730,7 +761,7 @@ fn a_power_cut_while_saving_leaves_old_or_new() {
                 return;
             };
             let (_, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
-            let Ok(mut session) = desk.enter(opened, &copies, false, NOW) else {
+            let Ok(mut session) = enter(&mut desk, opened, &copies, false) else {
                 return;
             };
             let changed = with_password(&session, &first_id(&session), "x2");
@@ -761,10 +792,10 @@ fn a_power_cut_while_changing_the_password_leaves_one_that_works() {
                 return;
             };
             let (_, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
-            let Ok(mut session) = desk.enter(opened, &copies, false, NOW) else {
+            let Ok(mut session) = enter(&mut desk, opened, &copies, false) else {
                 return;
             };
-            if drafts.load(&mut session, ONE, w!()).is_err() {
+            if load(&mut drafts, &mut session, ONE).is_err() {
                 return;
             }
             let new = session.with_new_password(Some(ONE), TWO, kdf(2), w!());
@@ -785,7 +816,7 @@ fn a_power_cut_while_changing_the_password_leaves_one_that_works() {
             let desk = desk(d);
             let opens = [ONE, TWO].iter().any(|p| {
                 let mut drafts = DraftBox::new(desk.files());
-                drafts.load(&mut session, p, w!()).unwrap();
+                load(&mut drafts, &mut session, p).unwrap();
                 session
                     .drafts()
                     .any(|(_, d)| d.fields.iter().any(|f| *f.value == "draft"))
@@ -811,17 +842,17 @@ fn a_power_cut_while_making_a_code_never_shows_a_dead_one() {
                 return;
             };
             let (_, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
-            let Ok(mut session) = desk.enter(opened, &copies, false, NOW) else {
+            let Ok(mut session) = enter(&mut desk, opened, &copies, false) else {
                 return;
             };
-            let Ok(code) = desk.new_code(&session, ONE, w!()) else {
+            let Ok(code) = make_code(&desk, &session, ONE) else {
                 return;
             };
             *codes.borrow_mut() = code.code.to_string();
             let end = &code.code[code.code.len() - 9..];
             let vault = code.confirm(&session, end, NOW).unwrap();
             if save(&mut desk, &mut session, &vault).0 == Outcome::Saved {
-                desk.drop_earlier_codes(&session, NOW);
+                desk.drop_earlier_codes(&session.standing(), NOW);
             }
         },
         |d| {
@@ -831,9 +862,9 @@ fn a_power_cut_while_making_a_code_never_shows_a_dead_one() {
             // The paper in hand works as soon as it exists.
             let code = codes.borrow();
             if !code.is_empty() {
-                assert_eq!(*desk.password_by_code(&copies, &code, w!()).unwrap(), ONE);
+                assert_eq!(*by_code(&desk, &copies, &code).unwrap(), ONE);
             }
-            assert!(desk.has_valid_code(&session, NOW));
+            assert!(desk.has_valid_code(&session.standing(), NOW));
         },
     );
 }
@@ -860,7 +891,7 @@ fn newer_content_that_cannot_be_read_is_never_passed_over_in_silence() {
         panic!("not asked");
     };
     let (_, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
-    let session = desk.enter(opened, &copies, false, NOW).unwrap();
+    let session = enter(&mut desk, opened, &copies, false).unwrap();
     assert_eq!(password(&session, &id), "x1");
     drop(session);
     d.set_closed(&waiting, false);
@@ -870,7 +901,7 @@ fn newer_content_that_cannot_be_read_is_never_passed_over_in_silence() {
     // It can also become unreadable between looking and entering.
     let (_, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
     d.set_closed(&waiting, true);
-    let entered = desk.enter(opened, &copies, false, NOW);
+    let entered = enter(&mut desk, opened, &copies, false);
     assert_eq!(entered.err(), Some(Error::Unread));
 }
 
@@ -901,12 +932,12 @@ fn forgetting_old_passwords_spares_another_vault_in_the_same_place() {
         files.filter(|p| p.starts_with("/second/")).count()
     };
     let before = on_second(&d);
-    let rng = &mut SystemRandom;
-    let world = world(rng);
-    let refused = desk.forget_old_periods(&session, ONE, &world);
+    let refused = forget(&desk, &session, ONE);
     assert_eq!(refused, Err(Error::WrongPassword));
     assert_eq!(on_second(&d), before);
-    assert_eq!(desk.forget_old_periods(&session, TWO, &world), Ok(0));
+    let (stuck, unknown) = forget(&desk, &session, TWO).unwrap();
+    assert_eq!(stuck, 0);
+    assert!(unknown > 0);
     // One backup of ours under the first password, and nothing else.
     assert_eq!(on_second(&d), before - 1);
 }

@@ -1,6 +1,7 @@
 //! What each button does.
 
 use super::*;
+use crate::lent::Lent;
 
 impl App {
     pub(super) fn unlock(&mut self, key: Key) {
@@ -15,6 +16,7 @@ impl App {
             input.error = None;
         }
         self.problem = None;
+        let key = self.loans.lend(key);
         self.wait("正在解鎖…", FileJob::Open { copies, pick, key });
     }
 
@@ -49,6 +51,7 @@ impl App {
             }
             Act::Create => {
                 if let Some(password) = self.new_password() {
+                    let password = self.loans.lend(password);
                     self.wait("正在建立保險箱…", FileJob::Create(password));
                 }
             }
@@ -195,9 +198,8 @@ impl App {
             Act::RemoveCustom(n) => self.remove_custom(n),
             Act::Warning(alert) => self.warned(alert),
             Act::NewCode => {
-                let Some(session) = &self.session else { return };
-                let (session, password) = (Box::new(session.view()), self.secret(Slot::Password));
-                self.wait("正在建立復原碼…", FileJob::NewCode { session, password });
+                let password = self.secret(Slot::Password);
+                self.make_code(password);
             }
             Act::PrintCode => {
                 self.wants.push(Want::Print);
@@ -223,12 +225,13 @@ impl App {
                     return;
                 };
                 let Some(session) = &self.session else { return };
-                let job = FileJob::NewPassword {
-                    session: Box::new(session.view()),
+                let work = PasswordWork {
+                    session: session.view(),
                     present: (!forced).then(|| self.secret(Slot::Password)),
                     new,
                 };
-                self.wait("正在換主密碼…", job);
+                let work = self.loans.lend(work);
+                self.wait("正在換主密碼…", FileJob::NewPassword(work));
             }
             Act::SuggestPassword => {
                 if let Ok(password) = vault_core::master_password::generate(&mut self.rng)
@@ -266,8 +269,9 @@ impl App {
                 if password.is_empty() {
                     self.fault(Slot::Password, "刪除之前請輸入目前的主密碼");
                 } else if let Some(session) = &self.session {
-                    let session = Box::new(session.view());
-                    self.wait("正在刪除舊的備份…", FileJob::ForgetOld(session, password));
+                    let work = (session.view(), password);
+                    let work = self.loans.lend(work);
+                    self.wait("正在刪除舊的備份…", FileJob::ForgetOld(work));
                 }
             }
             Act::PickSecond => self.wants.push(Want::Browse(Browse::Second)),
@@ -331,9 +335,7 @@ impl App {
     pub(super) fn adjust(&mut self, f: impl FnOnce(&mut Settings)) {
         f(&mut self.settings);
         let limits = self.settings.limits();
-        if let Some(watch) = &mut self.watch {
-            watch.set_limits(limits);
-        }
+        self.watch.set_limits(limits);
         self.keep_settings();
     }
 
@@ -517,6 +519,16 @@ impl App {
         let Some(value) = self.value(field).filter(|v| !v.is_empty()) else {
             return;
         };
+        let this = self.selected().map(|id| (id, field));
+        if vault_core::placeholder::contains(&value) && self.copy_as_is != this {
+            self.copy_as_is = this;
+            self.problem = Some(
+                "這個欄位含有 KeePass 的代換語法，FastVault 不會代換。要照原文複製，請再按一次。"
+                    .into(),
+            );
+            return;
+        }
+        self.copy_as_is = None;
         self.wants.push(Want::Copy(value));
         let secret = matches!(field, Field::Secret | Field::Custom(_));
         self.clip_until = secret.then(|| self.now.ms + self.settings.clip * 1000);
@@ -528,18 +540,22 @@ impl App {
         }
     }
 
-    /// The bytes of an attachment, unless it was locked meanwhile.
-    pub fn attachment(&self, entry: &Id, name: &str) -> Option<Zeroizing<Vec<u8>>> {
-        self.vault()?.attachment(entry, name)
+    /// The user picked where an attachment goes. Nothing happens if it was
+    /// locked meanwhile.
+    pub fn save_attachment(&mut self, entry: &Id, name: &str, path: PathBuf) {
+        if let Some(bytes) = self.vault().and_then(|v| v.attachment(entry, name)) {
+            let bytes = self.loans.lend(bytes);
+            self.job(Job::Outside(OutsideJob::Write(path, bytes)));
+        }
     }
 
     /// What to print around the recovery code, and the code, while it is on
     /// show.
-    pub fn paper(&self) -> Option<(Vec<String>, Zeroizing<String>)> {
+    pub fn paper(&mut self) -> Option<(Vec<String>, Lent<Zeroizing<String>>)> {
         match (&self.session, &self.page) {
             (Some(_), Page::Code(Some(code))) => {
                 let about = crate::pages::on_paper(&code.file_name, self.now);
-                Some((about, code.code.clone()))
+                Some((about, self.loans.lend(code.code.clone())))
             }
             _ => None,
         }

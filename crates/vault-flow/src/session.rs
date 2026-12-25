@@ -3,7 +3,7 @@
 use vault_core::error::Error as VaultError;
 use vault_core::kdf::{CompositeKey, KdfParams};
 use vault_core::master_password;
-use vault_core::meta::Id;
+use vault_core::meta::{Id, Recovery};
 use vault_core::sidefile::{Draft, OpenDraft};
 use vault_core::vault::Vault;
 use vault_store::files::{Outcome, Report};
@@ -38,6 +38,23 @@ pub struct Cipher {
     pub(crate) grants: Hash,
     pub(crate) base: Option<Version>,
     pub(crate) main_key_id: KeyId,
+}
+
+/// What the desk has to know about a session. Holds no key, so it may wait
+/// for a slow disk.
+#[derive(Clone)]
+pub struct Standing {
+    pub(crate) base: Option<Version>,
+    pub(crate) period_on_disk: bool,
+    pub(crate) recovery: Option<Recovery>,
+}
+
+/// Leave to remove what earlier passwords open. Only the present password
+/// gets it.
+pub struct Forget {
+    pub(crate) standing: Standing,
+    pub(crate) past: Vec<KeyId>,
+    pub(crate) keep: KeyId,
 }
 
 /// The vault as it will be once its [`Cipher`] is on disk.
@@ -125,6 +142,23 @@ impl Session {
         let new = CompositeKey::from_password(new);
         vault.change_password(&new, kdf, world.physical_memory, world.now, world.rng)?;
         Ok(vault)
+    }
+
+    pub fn standing(&self) -> Standing {
+        Standing {
+            base: self.base,
+            period_on_disk: self.period_on_disk,
+            recovery: self.vault.recovery(),
+        }
+    }
+
+    pub fn forget(&self, password: &str, world: &World) -> Result<Forget> {
+        self.check_password(password, world)?;
+        Ok(Forget {
+            standing: self.standing(),
+            past: self.vault.past_periods(),
+            keep: self.vault.key_id()?,
+        })
     }
 
     pub fn check_password(&self, password: &str, world: &World) -> Result<()> {

@@ -1,0 +1,135 @@
+//! What a lane may use only until the vault is locked.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+struct Inner<T> {
+    value: Mutex<Option<T>>,
+    over: AtomicBool,
+}
+
+/// A password or an unlocked vault on its way through a lane. Locking takes
+/// it back even while the lane waits for a slow disk, so nothing that may
+/// take long belongs inside [`Lent::with`] except deriving a key.
+pub struct Lent<T>(Arc<Inner<T>>);
+
+impl<T> Inner<T> {
+    fn empty_if_over(&self) {
+        if self.over.load(Ordering::SeqCst)
+            && let Ok(mut value) = self.value.try_lock()
+        {
+            *value = None;
+        }
+    }
+}
+
+impl<T> Lent<T> {
+    /// Uses it, unless it was taken back.
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        self.0.empty_if_over();
+        let result = {
+            let mut value = self.0.value.lock().unwrap_or_else(PoisonError::into_inner);
+            value.as_mut().map(f)
+        };
+        // Taking back does not wait for us, so what it could not do is done
+        // here, after the value is free again.
+        self.0.empty_if_over();
+        result
+    }
+
+    /// Ends the loan and keeps the value, unless it was taken back.
+    pub fn take(self) -> Option<T> {
+        self.0.empty_if_over();
+        let mut value = self.0.value.lock().unwrap_or_else(PoisonError::into_inner);
+        value.take()
+    }
+}
+
+trait TakeBack: Send {
+    fn take_back(&self);
+    fn is_over(&self) -> bool;
+}
+
+impl<T: Send> TakeBack for Arc<Inner<T>> {
+    fn take_back(&self) {
+        self.over.store(true, Ordering::SeqCst);
+        self.empty_if_over();
+    }
+
+    fn is_over(&self) -> bool {
+        // The lane has dropped its half.
+        Arc::strong_count(self) == 1
+    }
+}
+
+/// All that is lent out.
+#[derive(Default)]
+pub struct Loans(Vec<Box<dyn TakeBack>>);
+
+impl Loans {
+    pub fn lend<T: Send + 'static>(&mut self, value: T) -> Lent<T> {
+        self.0.retain(|l| !l.is_over());
+        let inner = Arc::new(Inner {
+            value: Mutex::new(Some(value)),
+            over: AtomicBool::new(false),
+        });
+        self.0.push(Box::new(inner.clone()));
+        Lent(inner)
+    }
+
+    pub fn take_back(&mut self) {
+        for loan in self.0.drain(..) {
+            loan.take_back();
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|l| l.is_over())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    struct Tells(std::sync::mpsc::Sender<()>);
+
+    impl Drop for Tells {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    #[test]
+    fn what_waits_in_a_queue_goes_at_once() {
+        let mut loans = Loans::default();
+        let (gone, told) = channel();
+        let lent = loans.lend(Tells(gone));
+        assert!(!loans.is_empty());
+        loans.take_back();
+        assert!(told.try_recv().is_ok());
+        assert!(lent.with(|_| ()).is_none());
+        assert!(lent.take().is_none());
+    }
+
+    #[test]
+    fn what_is_in_use_goes_right_after() {
+        let mut loans = Loans::default();
+        let (gone, told) = channel();
+        let lent = loans.lend(Tells(gone));
+        lent.with(|_| {
+            loans.take_back();
+            assert!(told.try_recv().is_err());
+        });
+        assert!(told.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_loan_ends_with_its_job() {
+        let mut loans = Loans::default();
+        let lent = loans.lend(1);
+        assert_eq!(lent.take(), Some(1));
+        assert!(loans.is_empty());
+    }
+}

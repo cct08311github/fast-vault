@@ -30,14 +30,13 @@ impl App {
 
     pub(super) fn open_other(&mut self, from: Other, password: Option<Zeroizing<String>>) {
         let Some(session) = &self.session else { return };
-        let session = Box::new(session.view());
+        let with = (session.view(), password);
         let job = FileJob::OpenOther {
-            session,
             from: match &from {
                 Other::Backup(copies, n) => From::Backup(copies.clone(), *n),
-                Other::File(path) => From::File(path.clone()),
+                Other::File(_, bytes) => From::File(bytes.clone()),
             },
-            password,
+            with: self.loans.lend(with),
         };
         if !matches!(&self.page, Page::Other { .. }) {
             self.go(Page::Other {
@@ -85,18 +84,29 @@ impl App {
         }
     }
 
-    /// The user picked a file or folder. The window has read the file.
-    pub fn picked(&mut self, what: Browse, path: PathBuf, bytes: Option<Zeroizing<Vec<u8>>>) {
+    /// The user picked a file or folder.
+    pub fn picked(&mut self, what: Browse, path: PathBuf) {
+        if what == Browse::Second {
+            self.set_second(Some(path));
+        } else {
+            self.busy = Some("正在讀取檔案…");
+            self.tell(Job::Outside(OutsideJob::Read(what, path)));
+        }
+        self.refresh();
+    }
+
+    /// The file the user picked has been read.
+    pub fn take_in(&mut self, what: Browse, path: PathBuf, bytes: Zeroizing<Vec<u8>>) {
         let name = path.file_name().unwrap_or_default();
         let name = name.to_string_lossy().into_owned();
         match what {
-            Browse::Second => self.set_second(Some(path)),
+            Browse::Second => {}
             Browse::Recovery => {
                 let code = self.secret(Slot::Password);
-                self.unlock(Key::CodeFor(path, code));
+                self.unlock(Key::CodeFor(Arc::new(bytes.to_vec()), code));
             }
             Browse::Attachment => {
-                let (Some(id), Some(bytes)) = (self.selected(), bytes) else {
+                let Some(id) = self.selected() else {
                     return;
                 };
                 let now = self.now.secs;
@@ -105,9 +115,9 @@ impl App {
                 });
             }
             Browse::Import => {
-                let Some(bytes) = bytes else { return };
                 if Locked::parse(&bytes).is_ok() {
-                    return self.open_other(Other::File(path), None);
+                    let bytes = Arc::new(bytes.to_vec());
+                    return self.open_other(Other::File(path, bytes), None);
                 }
                 let stem = path.file_stem().unwrap_or_default().to_string_lossy();
                 self.import(stem.into_owned(), bytes, None, false);
@@ -161,7 +171,7 @@ impl App {
                 self.page = Page::Import(page);
             }
             Page::Other {
-                from: Other::File(path),
+                from: Other::File(path, _),
                 vault: Some(other),
                 ..
             } => {

@@ -4,8 +4,8 @@ use super::*;
 
 impl App {
     pub fn done(&mut self, epoch: u32, done: Done) {
-        // A slow second location does not keep the program from ending.
-        if !matches!(done, Done::Second(_)) {
+        // Slow places elsewhere do not keep the program from ending.
+        if !matches!(done, Done::Second(_) | Done::Read(..) | Done::Printed(_)) {
             self.running = self.running.saturating_sub(1);
         }
         let current = epoch == self.epoch;
@@ -14,6 +14,8 @@ impl App {
                 self.state = state;
                 if current {
                     self.saved(&report);
+                } else if !matches!(report.outcome, Outcome::Saved | Outcome::SavedPendingSwap) {
+                    self.lost(&report);
                 }
                 self.after_files();
             }
@@ -38,16 +40,39 @@ impl App {
                     self.check_code();
                 }
             }
+            Done::Written(ok) => self.say(match ok {
+                true => "附件已存成檔案，它沒有加密",
+                false => "附件沒有寫入，請確認位置與空間",
+            }),
+            Done::Printed(ok) => self.say(match ok {
+                true => "已送到印表機",
+                false => "列印失敗",
+            }),
             // A session that comes too late is dropped, and its key with it.
             _ if !current => {}
+            // Only a lock takes back, and it goes with another epoch.
+            Done::Dropped => self.busy = None,
+            Done::Read(what, path, bytes) => {
+                self.busy = None;
+                match bytes {
+                    Some(bytes) => self.take_in(what, path, bytes),
+                    None => self.say("檔案讀不出來，或超過 64 MB"),
+                }
+            }
             Done::Looked(look) => self.looked(look),
             Done::Opened(opened) => self.opened(opened),
             Done::Entered(entered) => match entered {
-                Ok((session, password)) => {
+                Ok(on_disk) => {
+                    let Some(c) = self.entering.take() else {
+                        return;
+                    };
+                    let session = c.opened.into_session(on_disk, c.by_code);
                     self.busy = Some("正在讀取草稿…");
-                    self.job(Job::Draft(DraftJob::Load { session, password }));
+                    let work = self.loans.lend((session, c.password));
+                    self.job(Job::Draft(DraftJob::Load(work)));
                 }
                 Err(e) => {
+                    self.entering = None;
                     // Something changed on disk meanwhile: look again.
                     self.busy = None;
                     self.look(false);
@@ -80,8 +105,9 @@ impl App {
             }
             Done::NewCode(code) => {
                 self.busy = None;
+                let made = self.making.take().unwrap_or_default();
                 match code {
-                    Ok(code) => self.go(Page::Code(Some(code))),
+                    Ok(stored) => self.go(Page::Code(Some(Box::new(stored.with(made))))),
                     Err(Error::WrongPassword) => {
                         self.go_unless(|p| matches!(p, Page::Code(None)), Page::Code(None));
                         self.fault(Slot::Password, "主密碼不對");
@@ -98,18 +124,50 @@ impl App {
             Done::Forgot(left) => {
                 self.busy = None;
                 match left {
-                    Ok(0) => {
-                        self.go(Page::Password { forced: false });
-                        self.say("這個保險箱舊主密碼時期的備份與復原檔都刪除了");
-                    }
                     Err(Error::WrongPassword) => self.fault(Slot::Password, "主密碼不對"),
-                    Ok(n) => self.problem = Some(format!("還有 {n} 個舊檔案刪不掉，請稍後再試。")),
+                    Ok(left) => {
+                        self.go(Page::Password { forced: false });
+                        self.forgot(left);
+                    }
                     Err(e) => self.problem = Some(words::error(&e)),
                 }
             }
         }
         self.refresh();
         self.may_quit();
+    }
+
+    fn forgot(&mut self, left: vault_store::backup::Removed) {
+        let mut words = Vec::new();
+        if left.stuck > 0 {
+            words.push(format!("還有 {} 個舊檔案刪不掉，請稍後再試。", left.stuck));
+        }
+        if left.unknown > 0 {
+            words.push(format!(
+                "另有 {} 個檔案屬於這個保險箱沒有紀錄的主密碼，沒有刪除。它們可能是別的保險箱，也可能是舊主密碼還打得開的備份。確定用不到時，請到備份資料夾自己刪除：{}",
+                left.unknown,
+                self.layout.backups().display(),
+            ));
+        }
+        if words.is_empty() {
+            self.say("舊主密碼時期的備份與復原檔都刪除了");
+        } else {
+            self.problem = Some(words.join("\n"));
+        }
+    }
+
+    /// The last save before a lock did not work, and what it was for is no
+    /// longer on show.
+    fn lost(&mut self, report: &vault_store::files::Report) {
+        let why = match report.outcome {
+            Outcome::Failed(e) => words::error(&Error::Files(e)),
+            _ => "保險箱在別處被改過。".into(),
+        };
+        self.problem = Some(format!(
+            "鎖定前最後一次變更沒有存入。{why}編輯中的內容會留成草稿，其他變更請再做一次。"
+        ));
+        // Not before the user has seen it.
+        self.quitting = false;
     }
 
     pub(super) fn go_unless(&mut self, there: impl Fn(&Page) -> bool, page: Page) {
@@ -199,23 +257,22 @@ impl App {
         };
         if let Some(c) = candidate.take() {
             let copies = copies.clone();
-            self.notices = c.opened.notices;
-            self.wait(
-                "正在解鎖…",
-                FileJob::Enter {
-                    opened: c.opened,
-                    copies,
-                    by_code: c.by_code,
-                    password: c.password,
-                },
-            );
+            match c.opened.facts() {
+                Ok(facts) => {
+                    self.notices = c.opened.notices;
+                    self.entering = Some(c);
+                    let facts = Box::new(facts);
+                    self.wait("正在解鎖…", FileJob::Enter { facts, copies });
+                }
+                Err(e) => self.problem = Some(words::error(&e)),
+            }
         }
     }
 
     pub(super) fn unlocked(&mut self, session: Session) {
         self.busy = None;
         self.session = Some(session);
-        self.watch = Some(Watch::new(self.settings.limits(), self.now.ms));
+        self.watch = Watch::new(self.settings.limits(), self.now.ms);
         self.screen = Screen::Main;
         self.relist();
         self.go(Page::Entry);
@@ -256,8 +313,8 @@ impl App {
 
     pub(super) fn check_code(&mut self) {
         if let Some(session) = &self.session {
-            let view = Box::new(session.view());
-            self.file(FileJob::CheckCode(view));
+            let standing = session.standing();
+            self.file(FileJob::CheckCode(standing));
         }
     }
 
@@ -308,7 +365,10 @@ impl App {
             }
             Ok(After::NotSaved(e)) => {
                 let why = words::error(&Error::Files(e));
-                self.problem = Some(format!("沒有儲存，內容還在畫面上。{why}"));
+                self.problem = Some(match self.page {
+                    Page::Edit(_) => format!("沒有儲存，內容還在畫面上。{why}"),
+                    _ => format!("剛才的變更沒有存入，請再做一次。{why}"),
+                });
             }
             Ok(After::Reload) => {
                 // An edit goes the way of a lock: into a draft that is
@@ -342,9 +402,8 @@ impl App {
             }
             Then::Code(password) => {
                 self.go(Page::Code(None));
-                if in_place && let Some(session) = &self.session {
-                    let session = Box::new(session.view());
-                    self.wait("正在建立復原碼…", FileJob::NewCode { session, password });
+                if in_place {
+                    self.make_code(password);
                 }
             }
             Then::Draft(name) => {
@@ -352,6 +411,21 @@ impl App {
                 self.drafts_left();
             }
         }
+    }
+
+    pub(super) fn make_code(&mut self, password: Zeroizing<String>) {
+        let Some(session) = &self.session else { return };
+        let Ok(code) = vault_flow::recovery::generate(&mut self.rng) else {
+            return;
+        };
+        let standing = session.standing();
+        let work = self.loans.lend(CodeWork {
+            session: session.view(),
+            password,
+            code: code.clone(),
+        });
+        self.making = Some(code);
+        self.wait("正在建立復原碼…", FileJob::NewCode(standing, work));
     }
 
     pub(super) fn finish_draft(&mut self, name: &str) {

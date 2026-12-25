@@ -3,12 +3,14 @@
 use sha2::{Digest, Sha256};
 use vault_core::error::Error as VaultError;
 use vault_core::meta::Recovery;
+use vault_core::random::Random;
 use vault_core::vault::Vault;
 use vault_core::{recovery_code, sidefile};
 use vault_store::Hash;
 use zeroize::Zeroizing;
 
 use crate::desk::Copy;
+use crate::session::Standing;
 use crate::{Desk, Error, Result, Session, World};
 
 /// The last two groups with the hyphen between them.
@@ -41,45 +43,71 @@ impl NewCode {
     }
 }
 
-impl Desk<'_> {
-    /// Only while the main file is in place and in the present period;
-    /// otherwise the code might not fit what is on disk. Save first if
-    /// [`Error::NotInPlace`] comes back.
-    pub fn new_code(
-        &self,
-        session: &Session,
-        password: &str,
-        world: &mut World,
-    ) -> Result<NewCode> {
-        if !self.in_place(session) {
-            return Err(Error::NotInPlace);
+/// A recovery file on its way to the disk, encrypted with the code.
+pub struct CodeFile {
+    bytes: Zeroizing<Vec<u8>>,
+    recovery: Recovery,
+}
+
+/// One that is there.
+pub struct Stored {
+    file_name: String,
+    recovery: Recovery,
+}
+
+impl Stored {
+    pub fn with(self, code: Zeroizing<String>) -> NewCode {
+        NewCode {
+            code,
+            file_name: self.file_name,
+            recovery: self.recovery,
         }
-        let code = recovery_code::generate(world.rng)?;
-        let vault = session.vault();
-        let made =
-            vault.recovery_file(password, &code, world.physical_memory, world.now, world.rng);
+    }
+}
+
+/// A code for [`Session::code_file`].
+pub fn generate(rng: &mut dyn Random) -> Result<Zeroizing<String>> {
+    Ok(recovery_code::generate(rng)?)
+}
+
+impl Session {
+    pub fn code_file(&self, password: &str, code: &str, world: &mut World) -> Result<CodeFile> {
+        let vault = self.vault();
+        let made = vault.recovery_file(password, code, world.physical_memory, world.now, world.rng);
         let bytes = made.map_err(|e| match e {
             VaultError::WrongPassword => Error::WrongPassword,
             e => Error::Vault(e),
         })?;
-        let key_id = vault.key_id()?;
-        let path = self.files().write_recovery(&key_id, world.now, &bytes)?;
+        let recovery = Recovery {
+            key_id: vault.key_id()?,
+            sha256: Sha256::digest(&*bytes).into(),
+            created: world.now,
+        };
+        Ok(CodeFile { bytes, recovery })
+    }
+}
+
+impl Desk<'_> {
+    /// Only while the main file is in place and in the present period;
+    /// otherwise the code might not fit what is on disk. Save first if
+    /// [`Error::NotInPlace`] comes back.
+    pub fn store_code(&self, session: &Standing, file: CodeFile, now: i64) -> Result<Stored> {
+        if !self.in_place(session) {
+            return Err(Error::NotInPlace);
+        }
+        let key_id = &file.recovery.key_id;
+        let path = self.files().write_recovery(key_id, now, &file.bytes)?;
         let name = path.file_name().unwrap_or_default();
-        Ok(NewCode {
-            code,
+        Ok(Stored {
             file_name: name.to_string_lossy().into_owned(),
-            recovery: Recovery {
-                key_id,
-                sha256: Sha256::digest(&*bytes).into(),
-                created: world.now,
-            },
+            recovery: file.recovery,
         })
     }
 
     /// Whether the confirmed code still has its file, which is fetched from
     /// the second location if need be.
-    pub fn has_valid_code(&self, session: &Session, now: i64) -> bool {
-        let Some(r) = session.vault().recovery() else {
+    pub fn has_valid_code(&self, session: &Standing, now: i64) -> bool {
+        let Some(r) = &session.recovery else {
             return false;
         };
         self.in_place(session) && self.files().has_recovery(&r.key_id, &r.sha256, now)
@@ -88,41 +116,41 @@ impl Desk<'_> {
     /// Removes the files of earlier codes for the same password, once the
     /// confirmed one is recorded in the main file. To be called again when
     /// the second location has been brought up to date.
-    pub fn drop_earlier_codes(&self, session: &Session, now: i64) {
-        if let Some(r) = session.vault().recovery()
+    pub fn drop_earlier_codes(&self, session: &Standing, now: i64) {
+        if let Some(r) = &session.recovery
             && self.has_valid_code(session, now)
         {
             self.files().keep_one_recovery(&r.key_id, &r.sha256);
         }
     }
 
-    /// The master password behind a code, from the recovery files of the
-    /// periods of `copies`. Never to be shown.
-    pub fn password_by_code(
-        &self,
-        copies: &[Copy],
-        typed: &str,
-        world: &mut World,
-    ) -> Result<Zeroizing<String>> {
-        let code = recovery_code::parse(typed).map_err(|_| Error::RecoveryCode)?;
-        let mut tried: Vec<Hash> = Vec::new();
-        for copy in copies {
-            let Some(key_id) = copy.key_id() else {
-                continue;
-            };
-            for (_, bytes) in self.files().recoveries(&key_id) {
-                let hash = vault_store::hash(&bytes);
-                if tried.contains(&hash) {
-                    continue;
-                }
-                tried.push(hash);
-                if let Ok(password) = password_from(&bytes, &code, world) {
-                    return Ok(password);
-                }
-            }
-        }
-        Err(Error::WrongPassword)
+    /// The recovery files of the periods of `copies`, each once.
+    pub fn recovery_files(&self, copies: &[Copy]) -> Vec<Vec<u8>> {
+        let mut seen: Vec<Hash> = Vec::new();
+        let ids = copies.iter().filter_map(Copy::key_id);
+        let mut all: Vec<_> = ids.flat_map(|id| self.files().recoveries(&id)).collect();
+        all.retain(|(_, bytes)| {
+            let hash = vault_store::hash(bytes);
+            let new = !seen.contains(&hash);
+            seen.push(hash);
+            new
+        });
+        all.into_iter().map(|(_, bytes)| bytes).collect()
     }
+}
+
+/// The master password behind a code, from the first of these files it opens.
+/// Never to be shown.
+pub fn password_by_code(
+    files: &[Vec<u8>],
+    typed: &str,
+    world: &mut World,
+) -> Result<Zeroizing<String>> {
+    recovery_code::parse(typed).map_err(|_| Error::RecoveryCode)?;
+    let found = files
+        .iter()
+        .find_map(|f| password_from(f, typed, world).ok());
+    found.ok_or(Error::WrongPassword)
 }
 
 /// The same for one recovery file, such as one the user picked.

@@ -105,7 +105,11 @@ fn key(key: VIRTUAL_KEY, ctrl: bool) {
     // SAFETY: as above.
     unsafe { SetKeyboardState(&[0; 256]) }.unwrap();
     pump();
-    post(WM_KEYUP, usize::from(key.0));
+    // Without the bit that says so, it would count as pressed once more.
+    let up = LPARAM(0xc000_0001);
+    // SAFETY: no pointers are passed.
+    unsafe { PostMessageW(Some(focused()), WM_KEYUP, message.wParam, up) }.unwrap();
+    pump();
 }
 
 fn write(text: &str) {

@@ -5,6 +5,7 @@
 pub mod app;
 pub mod form;
 pub mod lanes;
+pub mod lent;
 pub mod menu;
 pub mod pages;
 pub mod settings;

@@ -43,7 +43,10 @@ use vault_store::files::Outcome;
 use zeroize::Zeroizing;
 
 use crate::form::{Form, Hit, Input, Inputs, Kind};
-use crate::lanes::{Done, DraftJob, FileJob, From, Job, Key, State};
+use crate::lanes::{
+    CodeWork, Done, DraftJob, FileJob, From, Job, Key, OutsideJob, PasswordWork, State,
+};
+use crate::lent::Loans;
 use crate::menu::{Menu, Pick};
 use crate::settings::Settings;
 use crate::words;
@@ -260,7 +263,7 @@ pub enum Page {
 #[derive(Clone)]
 pub enum Other {
     Backup(Arc<Vec<Copy>>, usize),
-    File(PathBuf),
+    File(PathBuf, Arc<Vec<u8>>),
 }
 
 /// What a save under way is for.
@@ -328,8 +331,16 @@ pub struct App {
     running: usize,
     retrying: bool,
     last_retry: u64,
-    watch: Option<Watch>,
+    watch: Watch,
     saving: Option<Saving>,
+    /// Keys and passwords the lanes have at the moment.
+    loans: Loans,
+    /// Fits, and is being made the current vault on disk.
+    entering: Option<Candidate>,
+    /// A recovery code whose file is being written.
+    making: Option<Zeroizing<String>>,
+    /// The user was told that copying this field takes a second press.
+    copy_as_is: Option<(Id, Field)>,
     clip_until: Option<u64>,
     quitting: bool,
     /// The search has the keyboard rather than the list.
@@ -393,6 +404,7 @@ impl App {
             at: At::Form,
             menu: None,
             toast: Toast::default(),
+            watch: Watch::new(settings.limits(), 0),
             settings,
             session: None,
             notices: Notices::default(),
@@ -413,8 +425,11 @@ impl App {
             running: 0,
             retrying: false,
             last_retry: 0,
-            watch: None,
             saving: None,
+            loans: Loans::default(),
+            entering: None,
+            making: None,
+            copy_as_is: None,
             clip_until: None,
             quitting: false,
             searching: false,
@@ -664,19 +679,35 @@ impl App {
     /// To be called before anything else on every event. True if it locked.
     pub fn begin(&mut self, now: Now) -> bool {
         self.now = now;
-        let due = self
-            .watch
-            .as_mut()
-            .is_some_and(|w| w.must_lock(now.ms, now.idle));
-        if due {
+        if !self.watch.must_lock(now.ms, now.idle) {
+            return false;
+        }
+        let secrets = self.holds_secrets();
+        if secrets {
             self.lock();
         }
-        due
+        self.watch = Watch::new(self.settings.limits(), now.ms);
+        secrets
+    }
+
+    /// Whether there is anything a lock would take away: the vault, a copy
+    /// waiting for a word from the user, or a password not yet sent off.
+    fn holds_secrets(&self) -> bool {
+        let gate = matches!(&self.screen, Screen::Gate { candidate, .. } if candidate.is_some());
+        let mut inputs = self.inputs.values();
+        gate || self.session.is_some()
+            || self.entering.is_some()
+            || !self.loans.is_empty()
+            || inputs.any(|i| i.kind == Kind::Secret && !i.text.is_empty())
     }
 
     /// Locked, with nothing left to do or to show.
     pub fn settled_down(&self) -> bool {
-        self.state.settled && self.drafts_written && !self.toast.is_open() && !self.is_waiting()
+        !self.holds_secrets()
+            && self.state.settled
+            && self.drafts_written
+            && !self.toast.is_open()
+            && !self.is_waiting()
     }
 
     /// Whether jobs or wants are to be taken.
@@ -715,9 +746,16 @@ impl App {
     /// Everything secret goes at once. What is being edited is kept as a
     /// draft, encrypted before the key goes.
     pub fn lock(&mut self) {
+        self.loans.take_back();
+        self.entering = None;
+        self.making = None;
+        self.copy_as_is = None;
         if self.session.is_none() && !matches!(self.screen, Screen::Gate { .. }) {
             // Making the first vault: only what was typed has to go.
             if matches!(self.screen, Screen::New) {
+                self.epoch += 1;
+                self.busy = None;
+                self.wants.push(Want::Wipe);
                 self.start_new();
             }
             return;
@@ -737,7 +775,6 @@ impl App {
             self.job(Job::Draft(DraftJob::Put { bytes, replaces }));
         }
         self.saving = None;
-        self.watch = None;
         self.wants.push(Want::ClearCopy);
         self.clip_until = None;
         self.wants.push(Want::Wipe);

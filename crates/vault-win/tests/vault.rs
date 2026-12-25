@@ -41,7 +41,8 @@ fn open(desk: &mut Desk) -> Session {
         Look::Ready(copies) | Look::Choose(copies) => copies,
     };
     let (_, opened) = desk.open_first(&copies, PASSWORD, world!()).unwrap();
-    desk.enter(opened, &copies, false, NOW).unwrap()
+    let on_disk = desk.enter(&opened.facts().unwrap(), &copies, NOW);
+    opened.into_session(on_disk.unwrap(), false)
 }
 
 fn count(session: &Session) -> u64 {

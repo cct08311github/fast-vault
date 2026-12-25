@@ -8,6 +8,7 @@ use common::{ONE, SECRET, Stage, TWO, layout};
 use fast_ui::input::Key;
 use fast_ui::theme::{DARK, LIGHT};
 use fast_vault::app::{Act, Alert, Browse, Field, Page, Screen, Slot, Want};
+use vault_store::disk::Disk;
 use vault_store::fake::FakeDisk;
 use zeroize::Zeroizing;
 
@@ -227,7 +228,7 @@ fn import_change_and_go_back() {
     let csv = "name,url,username,password\n甲,https://a.example,u1,p-Import-1\n乙,,u2,p-Import-2\n甲,https://a.example,u1,p-Import-1\n";
     let bytes = Zeroizing::new(csv.as_bytes().to_vec());
     s.app
-        .picked(Browse::Import, PathBuf::from("/x/瀏覽器.csv"), Some(bytes));
+        .take_in(Browse::Import, PathBuf::from("/x/瀏覽器.csv"), bytes);
     s.settle();
     s.sees("讀到 3 筆，會匯入 2 筆。");
     s.click(Act::ImportNow);
@@ -319,7 +320,7 @@ fn pictures() {
     let csv = "name,url,username,password,notes\n檔案伺服器,https://files.example,svc_backup,Pw-1-abc,備援主機在機房 B\n路由器,https://10.0.0.1,admin,Pw-2-abc,\n資料庫,,report_reader,Pw-3-abc,\n監控平台,https://mon.example,ops,Pw-4-abc,\n報表系統,https://bi.example,viewer,Pw-5-abc,\n郵件閘道,https://mail.example,postmaster,,\n報表系統,https://bi.example,viewer,Pw-5-abc,\n";
     let bytes = Zeroizing::new(csv.as_bytes().to_vec());
     s.app
-        .picked(Browse::Import, PathBuf::from("/x/瀏覽器.csv"), Some(bytes));
+        .take_in(Browse::Import, PathBuf::from("/x/瀏覽器.csv"), bytes);
     s.settle();
     shot(&mut s, "05-import");
     s.click(Act::ImportNow);
@@ -475,4 +476,101 @@ fn svg(shapes: &[fast_ui::paint::Shape]) -> String {
         };
     }
     out + "</svg>"
+}
+
+/// A waiting candidate or a typed password is as good as an open vault.
+#[test]
+fn whoever_leaves_before_the_last_word_is_locked_out_too() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let old = disk.read(&layout().main(), 1 << 20).unwrap();
+    s.add("a", "b", "c");
+    s.lock();
+    disk.put(&layout().main(), &old);
+    s.act(Act::Look);
+    s.unlock(ONE);
+    let waiting = |s: &Stage| {
+        matches!(
+            &s.app.screen,
+            Screen::Gate {
+                candidate: Some(_),
+                ..
+            }
+        )
+    };
+    assert!(waiting(&s), "{}", s.words());
+    s.now.idle = Some(3_600_000);
+    s.pass(5);
+    assert!(!waiting(&s));
+    s.now.idle = Some(0);
+    s.type_into(Slot::Password, ONE);
+    s.pass(3600);
+    assert_eq!(s.app.typed(Slot::Password), "");
+    assert!(s.app.session.is_none());
+}
+
+#[test]
+fn locking_while_the_first_vault_is_made_stops_it() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.fill(Slot::New, ONE);
+    s.fill(Slot::Again, ONE);
+    s.app.act(Act::Create);
+    s.work();
+    s.app.lock();
+    s.settle();
+    assert!(s.app.session.is_none());
+    assert!(matches!(s.app.screen, Screen::New));
+    // Once more, with the job still waiting for its turn.
+    s.fill(Slot::New, ONE);
+    s.fill(Slot::Again, ONE);
+    s.app.act(Act::Create);
+    s.app.lock();
+    s.settle();
+    assert!(s.app.session.is_none());
+    s.make_vault(ONE);
+}
+
+#[test]
+fn a_change_that_was_not_saved_before_a_lock_is_told() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "b", "c");
+    disk.set_full(true);
+    s.app.act(Act::ToBin);
+    s.app.quit();
+    s.settle();
+    s.sees("鎖定前最後一次變更沒有存入");
+    assert!(!s.app.is_quitting());
+    assert!(!s.wants.iter().any(|w| matches!(w, Want::Quit)));
+    disk.set_full(false);
+    s.unlock(ONE);
+    assert_eq!(s.app.lines.0.len(), 1);
+}
+
+#[test]
+fn what_refers_to_other_fields_is_copied_only_on_a_second_word() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let csv = "name,url,username,password\n甲,,u1,{REF:P@I:0123456789ABCDEF0123456789ABCDEF}\n";
+    let bytes = Zeroizing::new(csv.as_bytes().to_vec());
+    s.app
+        .take_in(Browse::Import, PathBuf::from("/x/a.csv"), bytes);
+    s.settle();
+    s.click(Act::ImportNow);
+    s.app.key(Key::Down, false);
+    let copies = |s: &Stage| {
+        s.wants
+            .iter()
+            .filter(|w| matches!(w, Want::Copy(_)))
+            .count()
+    };
+    s.act(Act::CopyField(Field::Secret));
+    assert_eq!(copies(&s), 0);
+    s.sees("代換語法");
+    s.act(Act::CopyField(Field::Secret));
+    assert_eq!(copies(&s), 1);
 }

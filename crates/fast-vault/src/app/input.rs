@@ -5,9 +5,7 @@ use super::*;
 impl App {
     /// The user did something in this window.
     pub fn used(&mut self) {
-        if let Some(watch) = &mut self.watch {
-            watch.used(self.now.ms);
-        }
+        self.watch.used(self.now.ms);
     }
 
     pub fn mouse(&mut self, event: &Event) {

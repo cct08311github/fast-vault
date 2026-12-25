@@ -2,8 +2,9 @@
 //! saving, changing the password, recovery codes and drafts (design 5 to 7).
 //!
 //! [`Desk`] works on files and never sees a key. [`Session`] holds the keys
-//! and never touches a file. What passes between them is ciphertext, so a
-//! vault can be locked at once while a slow disk is still being written to.
+//! and never touches a file. What passes between them is ciphertext and
+//! plain facts, so a vault can be locked at once while a slow disk is still
+//! being written to.
 #![forbid(unsafe_code)]
 
 pub mod desk;
@@ -12,9 +13,9 @@ pub mod recovery;
 pub mod session;
 pub mod watch;
 
-pub use desk::{Copy, Desk, Look, Opened, Place};
+pub use desk::{Copy, Desk, Entered, Facts, Look, Opened, Place};
 pub use drafts::DraftBox;
-pub use session::{After, Cipher, Session};
+pub use session::{After, Cipher, Session, Standing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

@@ -17,10 +17,10 @@ use zeroize::Zeroize;
 /// Windows encrypts memory in steps of 16 bytes, which this is a multiple of.
 const SIZE: usize = size_of::<Secret>();
 
-/// Windows would not encrypt a key.
+/// Windows would not encrypt a key, or not keep it out of the page file.
 static EXPOSED: AtomicBool = AtomicBool::new(false);
 
-/// Whether a key has been in the clear while nobody used it.
+/// Whether a key has been less protected than it should be.
 pub fn exposed() -> bool {
     EXPOSED.load(Ordering::Relaxed)
 }
@@ -44,7 +44,9 @@ impl Page {
         // Out of the page file if Windows allows it; encrypted it is safe
         // there as well, except while in use.
         // SAFETY: the page just made.
-        unsafe { VirtualLock(page.secret.as_ptr().cast(), SIZE) };
+        if unsafe { VirtualLock(page.secret.as_ptr().cast(), SIZE) } == 0 {
+            EXPOSED.store(true, Ordering::Relaxed);
+        }
         page.plain().copy_from_slice(secret);
         page.encrypt();
         Some(page)

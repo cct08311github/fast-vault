@@ -17,6 +17,7 @@ use windows::core::{HSTRING, Interface, Result, w};
 use zeroize::Zeroizing;
 
 use crate::app::Browse;
+use crate::lent::Lent;
 
 fn path(dialog: &IFileDialog, owner: HWND) -> Result<Option<PathBuf>> {
     // SAFETY: plain COM calls; the text is freed after it has been copied.
@@ -127,6 +128,10 @@ pub fn pasted(owner: HWND) -> Option<Zeroizing<String>> {
 /// A printer the user picked; `None` if none was.
 pub struct Printer(HDC);
 
+// SAFETY: a printer, unlike a window, may be drawn on by any thread, and this
+// value is used by one at a time.
+unsafe impl Send for Printer {}
+
 impl Drop for Printer {
     fn drop(&mut self) {
         // SAFETY: made for this value alone.
@@ -155,8 +160,9 @@ pub fn printer(owner: HWND) -> Option<Printer> {
 }
 
 impl Printer {
-    /// One page with the code between the lines about it.
-    pub fn print(&self, about: &[String], code: &str) -> bool {
+    /// One page with the code between the lines about it. False as well if a
+    /// lock came first.
+    pub fn print(&self, about: &[String], code: &Lent<Zeroizing<String>>) -> bool {
         let name = DOCINFOW {
             cbSize: size_of::<DOCINFOW>() as i32,
             lpszDocName: w!("FastVault"),
@@ -168,8 +174,8 @@ impl Printer {
                 return false;
             }
             let drawn = StartPage(self.0) > 0 && {
-                self.page(about, code);
-                EndPage(self.0) > 0
+                let there = code.with(|code| self.page(about, code)).is_some();
+                there && EndPage(self.0) > 0
             };
             if drawn {
                 return EndDoc(self.0) > 0;

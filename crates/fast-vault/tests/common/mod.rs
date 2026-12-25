@@ -8,7 +8,7 @@ use fast_ui::input::{Event, Key};
 use fast_ui::paint::{Font, Measure, Painter, Rect, Shape};
 use fast_ui::theme::{LIGHT, Theme};
 use fast_vault::app::{Act, App, Now, Page, Screen, Slot, Want};
-use fast_vault::lanes::{Done, DraftLane, FileLane, Job, second};
+use fast_vault::lanes::{Done, DraftLane, FileLane, Job, outside, second};
 use fast_vault::settings::Settings;
 use fast_vault::view::View;
 use vault_store::Store;
@@ -99,6 +99,7 @@ impl<'a> Stage<'a> {
                 Job::File(job) => self.files.run(job, self.now.secs),
                 Job::Draft(job) => self.drafts.run(job, self.now.secs),
                 Job::Second(layout) => Some(second(self.disk, layout, self.now.secs)),
+                Job::Outside(job) => Some(outside(job)),
             };
             self.answers.extend(done.map(|d| (epoch, d)));
         }
