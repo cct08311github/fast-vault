@@ -1,9 +1,6 @@
 use std::collections::BTreeMap;
 
-use vault_core::grant::{
-    Fingerprint, Grant, Host, Protocol, credential_version, digest, split_account, supplied,
-    version_key_id,
-};
+use vault_core::grant::{Fingerprint, Grant, Host, Protocol, digest, split_account, supplied};
 
 const SSH: &str = r#"{"id":"h1","protocol":"ssh","address":"Host.Example.Test","port":22,"fingerprint":{"key_type":"ssh-ed25519","sha256":"AbCd"}}"#;
 const RDP: &str =
@@ -187,16 +184,6 @@ fn hex(bytes: &[u8]) -> String {
 #[test]
 fn keyed_values() {
     let key = [7; 32];
-    assert_eq!(
-        hex(&credential_version(
-            &key,
-            &[1; 16],
-            "user01",
-            "test-Password-01"
-        )),
-        "691057337e50a78967cd684743e378ef"
-    );
-    assert_eq!(hex(&version_key_id(&key)), "99ec9be0b871b818");
     let grants = stored(&[("b", "bc"), ("a", "a")]);
     assert_eq!(
         hex(&digest(&key, &grants)),
@@ -207,9 +194,6 @@ fn keyed_values() {
 #[test]
 fn keyed_values_separate_their_fields() {
     let key = [7; 32];
-    let version = |user, password| credential_version(&key, &[1; 16], user, password);
-    assert_ne!(version("ab", "c"), version("a", "bc"));
-    assert_ne!(version("a", "c"), version("b", "c"));
     let one = stored(&[("a", "ab")]);
     assert_ne!(digest(&key, &one), digest(&key, &stored(&[("a", "a")])));
     assert_ne!(digest(&key, &one), digest(&key, &BTreeMap::new()));

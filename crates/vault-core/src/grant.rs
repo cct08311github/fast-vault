@@ -160,32 +160,6 @@ pub fn digest(version_key: &[u8; 32], grants: &BTreeMap<String, String>) -> [u8;
     finish(mac)
 }
 
-fn truncated<const N: usize>(full: [u8; 32]) -> [u8; N] {
-    let mut out = [0; N];
-    for (to, from) in out.iter_mut().zip(full) {
-        *to = from;
-    }
-    out
-}
-
-/// Changes when the user name or the password does (design 9.5).
-pub fn credential_version(
-    version_key: &[u8; 32],
-    entry: &[u8; 16],
-    username: &str,
-    password: &str,
-) -> [u8; 16] {
-    let mut mac = mac(version_key, "fastvault/v1/credential-version");
-    mac.update(entry);
-    framed(&mut mac, username);
-    framed(&mut mac, password);
-    truncated(finish(mac))
-}
-
-pub fn version_key_id(version_key: &[u8; 32]) -> [u8; 8] {
-    truncated(finish(mac(version_key, "fastvault/v1/version-key-id")))
-}
-
 /// `(domain, user)` from an entry's user name; `None` means do not supply.
 pub fn split_account(protocol: Protocol, username: &str) -> Option<(&str, &str)> {
     let (domain, user) = match username.split_once('\\') {
