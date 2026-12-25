@@ -196,8 +196,10 @@ fn keepassxc_and_we_take_turns() {
     check(&vault, &id);
 }
 
-/// The entries of both files have to be there, and what we keep about the vault
-/// has to be either the newer record or known to be old.
+/// The entries of both files have to be there. What we keep about the vault is
+/// taken from either file: KeePassXC compares the times at which it read them,
+/// in whole seconds. So both have to end well, the newer record counting as such
+/// and any other being told apart.
 #[test]
 #[ignore = "needs keepassxc-cli"]
 fn keepassxc_merges_our_vaults() {
@@ -241,44 +243,57 @@ fn keepassxc_merges_our_vaults() {
     theirs.keepassxc("add", &["theirs"], &format!("{PASSWORD}\n"));
     let theirs = theirs.read();
 
+    let newest = Notices::default();
+    let older = Notices {
+        older_than: Some(newer.revision),
+        ..newest
+    };
+    let another = Notices {
+        new_period: true,
+        another_vault: true,
+        ..newest
+    };
     let cases = [
         (
             "theirs into newer",
             &newer.bytes[..],
             &theirs[..],
             "theirs",
-            None,
+            [newest, newest],
         ),
-        ("old into newer", &newer.bytes, &old.bytes, "newer", None),
+        (
+            "old into newer",
+            &newer.bytes,
+            &old.bytes,
+            "newer",
+            [newest, older],
+        ),
         (
             "newer into old",
             &old.bytes,
             &newer.bytes,
             "newer",
-            Some(newer.revision),
+            [older, newest],
         ),
         (
             "foreign into newer",
             &newer.bytes,
             &foreign.bytes,
             "foreign",
-            None,
+            [newest, another],
         ),
     ];
-    for (name, to, from, title, older_than) in cases {
+    for (name, to, from, title, either) in cases {
         let to = File::new("merge-to.kdbx", to);
         let from = File::new("merge-from.kdbx", from);
         let from = from.0.to_str().unwrap();
         to.keepassxc("merge", &["-s", from], &format!("{PASSWORD}\n"));
         let (vault, notices) = unlock(&to.read(), PASSWORD, Some(&known));
-        let expected = Notices {
-            older_than,
-            ..Notices::default()
-        };
-        assert_eq!(notices, expected, "{name}");
+        assert!(either.contains(&notices), "{name}: {notices:?}");
         // The recovery code counts only where the newer record is still there.
         let code = vault.recovery().map(|r| r.sha256);
-        assert_eq!(code, older_than.is_none().then_some([7; 32]), "{name}");
+        let there = notices == newest;
+        assert_eq!(code, there.then_some([7; 32]), "{name}");
         check(&vault, &id);
         assert!(vault.entries().iter().any(|e| *e.title == title), "{name}");
         // It can be saved, and is the newest from then on.
