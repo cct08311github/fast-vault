@@ -29,6 +29,9 @@ pub enum Error {
     WeakPassword(vault_core::master_password::WeakPassword),
     /// Save once and wait until that is in place, then try again.
     NotInPlace,
+    /// Newer content is there but cannot be read just now. Try again, or have
+    /// the user decide to go on without it.
+    Unread,
     /// The typed recovery code is not what was printed.
     RecoveryCode,
 }

@@ -146,5 +146,26 @@ fn outside_the_vault_folder_it_works_as_well() {
     disk.create_new(&file, b"a").unwrap();
     disk.sync(&file).unwrap();
     assert_eq!(disk.read(&file, 10).unwrap(), b"a");
+    // Not tied to this user, whom another computer does not know.
+    assert!(rights(&file).contains("(I)"), "{}", rights(&file));
     disk.remove(&file).unwrap();
+}
+
+#[test]
+fn a_file_that_may_not_be_replaced_is_not_called_busy() {
+    let (_, root, disk) = place("read-only");
+    let (new, main) = (root.join("new"), root.join("main"));
+    disk.create_new(&new, b"new").unwrap();
+    disk.create_new(&main, b"old").unwrap();
+    let read_only = |yes| {
+        let mut about = fs::metadata(&main).unwrap().permissions();
+        about.set_readonly(yes);
+        fs::set_permissions(&main, about).unwrap();
+    };
+    read_only(true);
+    let refused = DiskError::Other(std::io::ErrorKind::PermissionDenied);
+    assert_eq!(disk.replace(&new, &main), Err(refused));
+    assert_eq!(disk.read(&main, 10).unwrap(), b"old");
+    read_only(false);
+    disk.replace(&new, &main).unwrap();
 }

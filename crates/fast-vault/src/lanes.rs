@@ -30,7 +30,10 @@ pub enum Key {
 
 /// For the lane that owns the vault file.
 pub enum FileJob {
-    Look,
+    Look {
+        /// Go on although newer content cannot be read.
+        without_unread: bool,
+    },
     /// Tries the key on one copy, or on each in turn.
     Open {
         copies: Arc<Vec<Copy>>,
@@ -68,7 +71,7 @@ pub enum FileJob {
         from: From,
         password: Option<Zeroizing<String>>,
     },
-    ForgetOld(Box<Session>),
+    ForgetOld(Box<Session>, Zeroizing<String>),
     SecondLocation(Option<PathBuf>),
     SecondDone,
     Settings(Settings),
@@ -108,6 +111,8 @@ pub struct State {
     pub settled: bool,
     pub backup_missing: bool,
     pub record_missing: bool,
+    /// Windows does not let the main file be replaced.
+    pub refused: bool,
     pub second_ok: Option<i64>,
 }
 
@@ -167,8 +172,8 @@ impl<'a> FileLane<'a> {
             rng: &mut rng,
         };
         Some(match job {
-            FileJob::Look => {
-                let look = self.desk.look();
+            FileJob::Look { without_unread } => {
+                let look = self.desk.look(without_unread);
                 Done::Looked(look.map(|l| (l, self.state())))
             }
             FileJob::Open { copies, pick, key } => {
@@ -193,11 +198,13 @@ impl<'a> FileLane<'a> {
                 let report = self.desk.save(&cipher, now);
                 self.state.backup_missing = report.warnings.backup_not_updated;
                 self.state.record_missing = report.warnings.state_not_written;
+                self.state.refused = report.warnings.refused;
                 Done::Saved(report, self.state())
             }
             FileJob::Retry => {
                 if let Ok((_, warnings)) = self.desk.retry() {
                     self.state.record_missing = warnings.state_not_written;
+                    self.state.refused = warnings.refused;
                 }
                 Done::Retried(self.state())
             }
@@ -239,7 +246,9 @@ impl<'a> FileLane<'a> {
                 from,
                 password,
             } => Done::Other(self.other(&session, from, password, world)),
-            FileJob::ForgetOld(session) => Done::Forgot(self.desk.forget_old_periods(&session)),
+            FileJob::ForgetOld(session, password) => {
+                Done::Forgot(self.desk.forget_old_periods(&session, &password, world))
+            }
             FileJob::SecondLocation(second) => {
                 self.desk.set_second(second);
                 return None;

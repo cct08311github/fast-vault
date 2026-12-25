@@ -112,6 +112,17 @@ impl<'a> Files<'a> {
         self.disk.read(path, MAX_FILE)
     }
 
+    /// Outlasts a program that only has a quick look at the file.
+    fn read_patiently(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
+        for _ in 0..5 {
+            match self.disk.read(path, max) {
+                Err(DiskError::Busy) => self.disk.wait(200),
+                read => return read,
+            }
+        }
+        self.disk.read(path, max)
+    }
+
     /// One of the files named by [`Store::startup`] or [`Files::backups`].
     pub fn read_copy(&self, path: &Path) -> Result<Vec<u8>, Error> {
         Ok(self.read(path)?)
@@ -135,10 +146,14 @@ impl<'a> Files<'a> {
                 return Err(Error::Verify);
             }
             self.disk.rename(tmp, path)?;
-            self.disk.sync(path).inspect_err(|_| {
-                let _ = self.disk.remove(path);
-            })?;
-            Ok(())
+            match self.disk.sync(path) {
+                // Somebody is looking at the finished file. The content was
+                // synced before, and Windows writes a move through.
+                Err(DiskError::Busy) => Ok(()),
+                synced => Ok(synced.inspect_err(|_| {
+                    let _ = self.disk.remove(path);
+                })?),
+            }
         })();
         if written.is_err() {
             let _ = self.disk.remove(tmp);

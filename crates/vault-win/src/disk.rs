@@ -1,5 +1,5 @@
-//! Files on Windows (design 7.1): private from the moment they exist, never
-//! reached through a link, and never replaced unless asked to.
+//! Files on Windows (design 7.1): private from the moment they exist, a file or
+//! folder of ours never being a link, and never replaced unless asked to.
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -15,9 +15,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_SHARING_VIOLATION, GENERIC_WRITE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
 use crate::rights::Descriptor;
@@ -29,8 +29,10 @@ const TRIES: u32 = 20;
 const PAUSE: u64 = 50;
 
 pub struct WinDisk {
-    /// The vault's own folder. Everything in it is made private; elsewhere,
-    /// such as on a memory stick, that is tried but cannot be insisted on.
+    /// The vault's own folder. Everything in it is made private. Elsewhere
+    /// files get the rights of their folder: this user's own rights would
+    /// lock a memory stick against the computer that replaces this one, and
+    /// a share against the account it is used with. All of it is encrypted.
     root: PathBuf,
 }
 
@@ -54,11 +56,25 @@ fn told(e: io::Error) -> DiskError {
 
 /// Moving over or away a file that somebody has open is reported as "access
 /// denied", just like missing rights.
-fn told_of_move(e: io::Error) -> DiskError {
+fn told_of_move(e: io::Error, paths: &[&Path]) -> DiskError {
     match is(&e, &[ERROR_ACCESS_DENIED]) {
+        true if paths.iter().any(|p| refused(p)) => {
+            DiskError::Other(io::ErrorKind::PermissionDenied)
+        }
         true => DiskError::Busy,
         false => told(e),
     }
+}
+
+/// Whether the file could not be moved away even with nobody using it.
+fn refused(path: &Path) -> bool {
+    let read_only = fs::symlink_metadata(path).is_ok_and(|m| m.permissions().readonly());
+    let opened = OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path);
+    read_only || opened.is_err_and(|e| is(&e, &[ERROR_ACCESS_DENIED]))
 }
 
 fn patiently(mut act: impl FnMut() -> io::Result<()>) -> io::Result<()> {
@@ -105,7 +121,7 @@ impl WinDisk {
         Self { root }
     }
 
-    fn create(&self, path: &Path, private: bool) -> io::Result<File> {
+    fn create(path: &Path, private: bool) -> io::Result<File> {
         let descriptor = private.then(|| Descriptor::private(false)).transpose()?;
         let attributes = descriptor.as_ref().map(Descriptor::attributes);
         let name = wide(path);
@@ -180,13 +196,7 @@ impl Disk for WinDisk {
 
     fn create_new(&self, path: &Path, bytes: &[u8]) -> Result<(), DiskError> {
         let ours = path.starts_with(&self.root);
-        let created = match self.create(path, true) {
-            Err(e) if !ours && !is(&e, &[ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]) => {
-                self.create(path, false)
-            }
-            created => created,
-        };
-        let written = created.map_err(told)?.write_all(bytes);
+        let written = Self::create(path, ours).map_err(told)?.write_all(bytes);
         written.map_err(|e| {
             let _ = fs::remove_file(path);
             told(e)
@@ -207,15 +217,15 @@ impl Disk for WinDisk {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), DiskError> {
-        patiently(|| move_file(from, to, 0)).map_err(told_of_move)
+        patiently(|| move_file(from, to, 0)).map_err(|e| told_of_move(e, &[from, to]))
     }
 
     fn replace(&self, from: &Path, to: &Path) -> Result<(), DiskError> {
-        move_file(from, to, MOVEFILE_REPLACE_EXISTING).map_err(told_of_move)
+        move_file(from, to, MOVEFILE_REPLACE_EXISTING).map_err(|e| told_of_move(e, &[from, to]))
     }
 
     fn remove(&self, path: &Path) -> Result<(), DiskError> {
-        fs::remove_file(path).map_err(told_of_move)
+        fs::remove_file(path).map_err(|e| told_of_move(e, &[path]))
     }
 
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError> {

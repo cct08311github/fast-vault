@@ -1002,3 +1002,46 @@ fn every_order_of_save_and_retry_with_a_failing_state_file() {
         assert!(pending_of(&s, &d).is_empty(), "{order:?}");
     }
 }
+
+#[test]
+fn a_main_file_that_cannot_even_be_read_keeps_the_new_content_waiting() {
+    let d = with_v1();
+    let mut s = store(&d);
+    d.set_closed(&main_path(), true);
+    let report = save(&mut s, V2, 2, Some((V1, 1)));
+    assert_eq!(report.outcome, Outcome::SavedPendingSwap);
+    assert_eq!(report.warnings, Warnings::default());
+    // Changed by the program that had it open: then the user is asked.
+    let elsewhere = d.get(&main_path()).unwrap();
+    d.put(&main_path(), b"edited by another program");
+    d.set_closed(&main_path(), false);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::NeedsChoice);
+    d.put(&main_path(), &elsewhere);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Done);
+    assert_eq!(main_of(&d).unwrap(), V2);
+}
+
+#[test]
+fn without_a_record_a_main_file_must_be_read_first() {
+    let d = with_v1();
+    d.delete(&layout().state());
+    d.set_closed(&main_path(), true);
+    let before = d.files();
+    let report = save(&mut store(&d), V2, 2, Some((V1, 1)));
+    assert_eq!(report.outcome, Outcome::Failed(DiskError::Busy.into()));
+    assert_eq!(d.files(), before);
+}
+
+#[test]
+fn a_main_file_that_may_not_be_replaced_is_no_ordinary_wait() {
+    let d = with_v1();
+    let mut s = store(&d);
+    d.set_read_only(&main_path(), true);
+    let report = save(&mut s, V2, 2, Some((V1, 1)));
+    assert_eq!(report.outcome, Outcome::SavedPendingSwap);
+    assert!(report.warnings.refused);
+    let (swap, warnings) = s.retry_swap().unwrap();
+    assert!(swap == Swap::Waiting && warnings.refused);
+    d.set_read_only(&main_path(), false);
+    assert_eq!(s.retry_swap().unwrap(), (Swap::Done, Warnings::default()));
+}

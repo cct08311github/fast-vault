@@ -54,6 +54,7 @@ fn unlock(bytes: &[u8], password: &str, known: Option<&Known>) -> (Vault, Notice
 
 /// What a clean unlock of these weak test parameters says.
 const FINE: Notices = Notices {
+    another_vault: false,
     new_period: false,
     older_than: None,
     grants_reset: false,
@@ -858,7 +859,7 @@ fn changes_name_what_would_go_and_come() {
     let all: Vec<_> = changes.iter().map(|c| (c.id, c.kind)).collect();
     use vault_core::vault::ChangeKind::{Added, Different, Gone};
     assert_eq!(all, [(c, Gone), (a, Different), (b, Added)]);
-    assert!(vault.same_entry(&backup, &same));
+    assert!(!all.iter().any(|(id, _)| *id == same));
 
     vault
         .change_password(&pw("two"), kdf(2), RAM, NOW, rng)
@@ -866,6 +867,87 @@ fn changes_name_what_would_go_and_come() {
     let locked = vault.open_other(&file, None, RAM, rng).err();
     assert_eq!(locked, Some(Error::WrongPassword));
     assert!(vault.open_other(&file, Some(&pw("one")), RAM, rng).is_ok());
+}
+
+#[test]
+fn another_file_with_the_same_salt_still_asks_for_its_password() {
+    let vault = create();
+    let rng = &mut SystemRandom;
+    let other = Vault::create(&pw("two"), kdf(1), RAM, NOW, rng).unwrap();
+    assert!(vault.kdf() == other.kdf());
+    let file = Locked::parse(&prepare(&other).bytes).unwrap();
+    let refused = vault.open_other(&file, None, RAM, rng).err();
+    assert_eq!(refused, Some(Error::WrongKeyOrDamaged));
+    assert!(vault.open_other(&file, Some(&pw("two")), RAM, rng).is_ok());
+}
+
+#[test]
+fn a_vault_knows_its_earlier_periods_and_no_others() {
+    let mut vault = create();
+    let first = vault.key_id().unwrap();
+    assert!(vault.past_periods().is_empty());
+    let rng = &mut SystemRandom;
+    vault
+        .change_password(&pw("two"), kdf(2), RAM, NOW, rng)
+        .unwrap();
+    let second = vault.key_id().unwrap();
+    vault
+        .change_password(&pw("three"), kdf(3), RAM, NOW, rng)
+        .unwrap();
+    let (vault, _) = unlock(&prepare(&vault).bytes, "three", None);
+    assert_eq!(vault.past_periods(), [first, second]);
+
+    // A new password from another program ends a period as well.
+    let third = vault.key_id().unwrap();
+    let bytes = elsewhere(&prepare(&vault).bytes, "three", "four", |_| {});
+    let (vault, notices) = unlock(&bytes, "four", None);
+    assert!(notices.new_period);
+    assert_eq!(vault.past_periods(), [first, second, third]);
+}
+
+#[test]
+fn a_revision_no_vault_can_have_does_not_count() {
+    let p = prepare(&create());
+    let known = known(&p);
+    let bytes = elsewhere(&p.bytes, "one", "one", |db| {
+        let items = custom_data(db).elements_mut();
+        let mut found = items.filter(|e| e.text_of("Key").as_deref() == Some("FastVault.Revision"));
+        let max = u64::MAX.to_string();
+        found.next().unwrap().set_text("Value", &max);
+    });
+    let (vault, _) = unlock(&bytes, "one", Some(&known));
+    assert_eq!(vault.revision(), p.revision);
+    assert_eq!(prepare(&vault).revision, p.revision + 1);
+}
+
+#[test]
+fn another_vault_in_its_place_is_pointed_out() {
+    let mine = known(&prepare(&create()));
+    let other = prepare(&create());
+    let (_, notices) = unlock(&other.bytes, "one", Some(&mine));
+    assert!(notices.another_vault);
+    assert!(!unlock(&other.bytes, "one", None).1.another_vault);
+    assert!(
+        !unlock(&other.bytes, "one", Some(&known(&other)))
+            .1
+            .another_vault
+    );
+}
+
+/// With one walk through the tree for every entry this takes minutes.
+#[test]
+fn many_entries_are_compared_and_restored_in_moments() {
+    let mut vault = create();
+    let csv = "Title,Username,Password\n".to_owned() + &"t,u,p\n".repeat(10_000);
+    let found = import::parse(csv.as_bytes(), None, &Columns::Auto, &[]).unwrap();
+    let rows: Vec<_> = found.rows.iter().collect();
+    let rng = &mut SystemRandom;
+    vault.import_rows(&rows, "many", NOW, rng).unwrap();
+    let other = vault.clone();
+    let start = std::time::Instant::now();
+    assert!(vault.changes_to(&other).is_empty());
+    vault.restore(&other, NOW).unwrap();
+    assert!(start.elapsed().as_secs() < 20);
 }
 
 #[test]

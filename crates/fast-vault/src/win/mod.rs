@@ -6,6 +6,7 @@ pub mod frame;
 mod lanes;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fast_ui::d2d::system_theme;
 use fast_ui::theme::{DARK, LIGHT, Theme};
@@ -26,11 +27,15 @@ use windows::core::{HSTRING, w};
 
 use crate::app::Now;
 
+/// A step of protecting this program failed.
+static EXPOSED: AtomicBool = AtomicBool::new(false);
+
 /// Runs until the window is closed.
 pub fn run() {
     // Lessens accidental reading only, so a step an old Windows does not
     // know is no reason not to start.
-    let _ = vault_win::process::protect();
+    let protected = vault_win::process::protect();
+    EXPOSED.store(protected.is_err(), Ordering::Relaxed);
     vault_core::guard::keep_keys_with(vault_win::memory::keep);
     if already_running() {
         return;
@@ -141,6 +146,7 @@ fn now() -> Now {
         idle: vault_win::idle::without_input(),
         secs: seconds(),
         zone: -i64::from(zone.Bias + extra) * 60,
+        exposed: EXPOSED.load(Ordering::Relaxed) || vault_win::memory::exposed(),
     }
 }
 

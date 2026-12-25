@@ -6,7 +6,7 @@ use fast_ui::widgets::{ButtonKind as B, CardKind};
 use vault_core::import::Encoding;
 use vault_core::meta::Id;
 use vault_core::vault::{ChangeKind, Vault};
-use vault_flow::{Copy, Place, Session};
+use vault_flow::{Copy, Error, Place, Session};
 
 use crate::app::{
     Act, Alert, App, Candidate, Editor, Field, ImportPage, Now, Other, Page, Screen, Slot, custom,
@@ -38,9 +38,18 @@ pub fn parts(app: &App) -> Vec<Part> {
     let mut parts = match (&app.screen, &app.page) {
         (Screen::Looking, _) => vec![title("FastVault"), dim("正在讀取保險箱…")],
         (Screen::Stuck(e), _) => vec![
-            title("保險箱的資料夾讀不到"),
+            title(match e {
+                Error::Unread => "較新的內容讀不到",
+                _ => "保險箱的資料夾讀不到",
+            }),
             text(words::error(e)),
-            P::Buttons(vec![act(Act::Look, "再試一次", B::Primary)]),
+            P::Buttons(match e {
+                Error::Unread => vec![
+                    act(Act::Look, "再試一次", B::Primary),
+                    act(Act::LookPast, "先開舊的那份", B::Normal),
+                ],
+                _ => vec![act(Act::Look, "再試一次", B::Primary)],
+            }),
         ],
         (Screen::New, _) => new_vault(),
         (
@@ -292,6 +301,15 @@ fn confirm(app: &App, c: &Candidate, copies: &[Copy]) -> Vec<Part> {
             "有一份較新的內容用的是另一個主密碼",
             "這個主密碼只打得開舊的這份。",
             "想得起新的主密碼，請返回再輸入一次。用舊的這份時，較新的內容會移進備份。",
+            Vec::new(),
+        ));
+    }
+    if c.opened.notices.another_vault {
+        parts.push(card(
+            CardKind::Warning,
+            "這不是這台電腦上次開啟的保險箱",
+            "檔案換成了另一個保險箱，雖然主密碼打得開。",
+            "如果不是你自己換的，請先返回，確認檔案從哪裡來。",
             Vec::new(),
         ));
     }
@@ -597,7 +615,7 @@ fn password(forced: bool) -> Vec<Part> {
         parts.push(card(
             CardKind::Warning,
             "懷疑主密碼外洩時",
-            "只換主密碼不夠：舊的備份與復原檔仍然能用舊的主密碼打開。換好之後可以把它們刪除。已經被複製走的檔案收不回來，重要的密碼要到各系統更換。",
+            "只換主密碼不夠：舊的備份與復原檔仍然能用舊的主密碼打開。換好之後可以在上面輸入目前的主密碼，再按下面的按鈕把它們刪除。已經被複製走的檔案收不回來，重要的密碼要到各系統更換。",
             "",
             vec![act(Act::ForgetOld, "刪除舊主密碼時期的備份與復原檔", B::Danger).icon(Icon::Trash)],
         ));
@@ -879,7 +897,10 @@ pub fn alerts(app: &App) -> Vec<(Alert, String)> {
     add(
         !settled && !app.state.record_missing && app.busy.is_none(),
         Alert::Waiting,
-        "已寫入，等待換上正式檔",
+        match app.state.refused {
+            true => "已寫入，但 Windows 不讓它換上正式檔",
+            false => "已寫入，等待換上正式檔",
+        },
     );
     add(app.state.backup_missing, Alert::Backup, "備份沒有更新");
     add(
@@ -903,6 +924,11 @@ pub fn alerts(app: &App) -> Vec<(Alert, String)> {
         app.notices.weak_kdf,
         Alert::WeakKdf,
         "加密強度偏低，換主密碼可以提高",
+    );
+    add(
+        app.now.exposed,
+        Alert::Exposed,
+        "Windows 沒有完全保護記憶體裡的金鑰",
     );
     all
 }

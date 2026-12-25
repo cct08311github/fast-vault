@@ -8,7 +8,7 @@ use vault_core::kdf::CompositeKey;
 use vault_core::meta;
 use vault_core::vault::{Known, Notices, Vault};
 use vault_store::backup::BackupKind;
-use vault_store::files::{Action, MainFile, Report, Save, Swap, Warnings};
+use vault_store::files::{Action, MainFile, Report, Save, Startup, Swap, Warnings};
 use vault_store::state::Version;
 use vault_store::{Files, Hash, KeyId, Store, files, hash};
 
@@ -79,11 +79,16 @@ pub struct Opened {
 
 pub struct Desk<'a> {
     store: Store<'a>,
+    /// The user goes on without waiting files that cannot be read.
+    without_unread: bool,
 }
 
 impl<'a> Desk<'a> {
     pub fn new(store: Store<'a>) -> Self {
-        Self { store }
+        Self {
+            store,
+            without_unread: false,
+        }
     }
 
     /// An independent handle for backups, drafts and the second location.
@@ -92,10 +97,13 @@ impl<'a> Desk<'a> {
     }
 
     /// Finishes what an earlier save left waiting, if that needs nobody, and
-    /// says what there is to open.
-    pub fn look(&mut self) -> Result<Look> {
+    /// says what there is to open. [`Error::Unread`] unless every waiting
+    /// file can be read or the user goes on without.
+    pub fn look(&mut self, without_unread: bool) -> Result<Look> {
+        self.without_unread = without_unread;
         self.store.retry_swap()?;
         let start = self.store.startup()?;
+        self.all_read(&start)?;
         let main = match start.main {
             MainFile::Missing | MainFile::Unreadable => None,
             // The waiting content can be opened without it.
@@ -124,6 +132,14 @@ impl<'a> Desk<'a> {
                 }
             }
         })
+    }
+
+    fn all_read(&self, start: &Startup) -> Result<()> {
+        let unread = start.pending.iter().any(|p| p.hash.is_none());
+        match unread && !self.without_unread {
+            true => Err(Error::Unread),
+            false => Ok(()),
+        }
     }
 
     fn copy(
@@ -220,6 +236,8 @@ impl<'a> Desk<'a> {
         by_code: bool,
         now: i64,
     ) -> Result<Session> {
+        let start = self.store.startup()?;
+        self.all_read(&start)?;
         let vault_id = opened.vault.vault_id()?;
         let key_id = opened.vault.key_id()?;
         let grants = Some(opened.vault.grants_digest()?);
@@ -240,8 +258,7 @@ impl<'a> Desk<'a> {
         let period = state
             .as_ref()
             .and_then(|s| s.pending_key_id.or(s.current_key_id));
-        let action = self.store.startup()?.action;
-        let recorded = !matches!(action, Action::Ask | Action::ChooseReplacement)
+        let recorded = !matches!(start.action, Action::Ask | Action::ChooseReplacement)
             && newest.is_some_and(|v| v.hash == version.hash)
             && period == Some(key_id)
             && state.as_ref().is_some_and(|s| s.grants == grants);
@@ -321,9 +338,16 @@ impl<'a> Desk<'a> {
         self.store.set_second(second);
     }
 
-    /// Removes the backups and recovery files of earlier passwords, after the
-    /// user asked for it. Returns how many could not be removed.
-    pub fn forget_old_periods(&self, session: &Session) -> Result<usize> {
+    /// Removes the backups and recovery files of this vault's earlier
+    /// passwords, after the user asked for it with the present one. Returns
+    /// how many could not be removed.
+    pub fn forget_old_periods(
+        &self,
+        session: &Session,
+        password: &str,
+        world: &World,
+    ) -> Result<usize> {
+        session.check_password(password, world)?;
         let key_id = session.vault().key_id()?;
         let has_backup = || {
             let backups = self.backups().unwrap_or_default();
@@ -333,6 +357,7 @@ impl<'a> Desk<'a> {
         if !self.in_place(session) || !has_backup() {
             return Err(Error::NotInPlace);
         }
-        Ok(self.store.remove_other_periods(&key_id)?)
+        let past = session.vault().past_periods();
+        Ok(self.store.remove_periods(&past, &key_id)?)
     }
 }

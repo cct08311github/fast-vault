@@ -36,7 +36,7 @@ fn layout(root: &Path) -> Layout {
 }
 
 fn open(desk: &mut Desk) -> Session {
-    let copies = match desk.look().unwrap() {
+    let copies = match desk.look(false).unwrap() {
         Look::New => panic!("the vault is gone"),
         Look::Ready(copies) | Look::Choose(copies) => copies,
     };
@@ -91,7 +91,7 @@ fn killing_the_program_while_it_saves_loses_nothing() {
     let _ = std::fs::remove_dir_all(&root);
     let disk = WinDisk::new(root.clone());
     let mut desk = Desk::new(Store::new(&disk, layout(&root)));
-    assert!(matches!(desk.look().unwrap(), Look::New));
+    assert!(matches!(desk.look(false).unwrap(), Look::New));
     let mut kdf = KdfParams::new_argon2id(3, &mut SystemRandom).unwrap();
     if let KdfParams::Argon2 { memory_bytes, .. } = &mut kdf {
         *memory_bytes = 64 << 10;

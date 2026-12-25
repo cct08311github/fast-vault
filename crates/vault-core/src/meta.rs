@@ -26,11 +26,14 @@ const VAULT_ID: &str = "FastVault.VaultId";
 const REVISION: &str = "FastVault.Revision";
 const VERSION_KEY: &str = "FastVault.VersionKey";
 const KEY_CHECK: &str = "FastVault.KeyCheck";
+const PAST_PERIODS: &str = "FastVault.PastPeriods";
 const RECOVERY: &str = "FastVault.Recovery";
 const GRANT: &str = "FastVault.Grant.";
 pub(crate) const PREFIX: &str = "FastVault.";
 /// KeePassXC compares this when it merges databases.
 const LAST_MODIFIED: &str = "_LAST_MODIFIED";
+/// No vault is saved this often. It leaves room to count on from there.
+const MAX_REVISION: u64 = 1 << 62;
 
 fn base64<const N: usize>(text: &str) -> Option<[u8; N]> {
     // Straight into place: the version key passes through here.
@@ -157,6 +160,25 @@ impl Database {
             .set(KEY_ID, Value::Bytes(id.to_vec()));
     }
 
+    /// The periods this vault had before the present one, oldest first.
+    pub(crate) fn past_periods(&self) -> Vec<Id> {
+        let text = self.get(PAST_PERIODS);
+        let ids = text.iter().flat_map(|t| t.split(' '));
+        ids.filter_map(base64).collect()
+    }
+
+    /// Starts a new period and remembers the one that ends, if there was one.
+    pub(crate) fn next_period(&mut self, id: &Id, now: i64) -> Result<()> {
+        let mut past = self.past_periods();
+        past.extend(self.key_id().filter(|old| !past.contains(old)));
+        self.set_key_id(id);
+        if past.is_empty() {
+            return Ok(());
+        }
+        let past: Vec<String> = past.iter().map(|id| Base64::encode_string(id)).collect();
+        self.put(PAST_PERIODS, &past.join(" "), now)
+    }
+
     pub(crate) fn vault_id(&self) -> Option<Id> {
         base64(&self.get(VAULT_ID)?)
     }
@@ -166,7 +188,8 @@ impl Database {
     }
 
     pub(crate) fn revision(&self) -> Option<u64> {
-        self.get(REVISION)?.parse().ok()
+        let revision = self.get(REVISION)?.parse().ok();
+        revision.filter(|r| *r <= MAX_REVISION)
     }
 
     pub(crate) fn set_revision(&mut self, revision: u64, now: i64) -> Result<()> {

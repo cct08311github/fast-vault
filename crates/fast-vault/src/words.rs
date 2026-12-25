@@ -17,6 +17,7 @@ pub fn error(e: &Error) -> String {
         Error::WrongPassword => "主密碼不對，或這份檔案已損壞。".into(),
         Error::WeakPassword(w) => weak(*w).into(),
         Error::NotInPlace => "最近的內容還沒換上正式檔，請等「已儲存」之後再試。".into(),
+        Error::Unread => "有一份較新的內容現在讀不出來，可能正被防毒或其他程式使用。請稍候再試；先開舊的那份，之後會多出兩份不同的內容要選。".into(),
         Error::RecoveryCode => "復原碼有誤，請照紙上再輸入一次。".into(),
     }
 }

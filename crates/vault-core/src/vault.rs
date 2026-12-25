@@ -34,6 +34,8 @@ pub struct Notices {
     /// Another program changed the password, or made the file: the recovery
     /// code no longer counts, and a save must come before making a new one.
     pub new_period: bool,
+    /// Not the vault last opened on this computer.
+    pub another_vault: bool,
     /// Older than the newest version seen here.
     pub older_than: Option<u64>,
     /// Grants were there but are not the ones last seen here; all removed.
@@ -163,8 +165,10 @@ impl Vault {
             ..Notices::default()
         };
 
+        let id = db.vault_id();
+        notices.another_vault = id.is_some() && known.is_some_and(|k| id != Some(k.vault_id));
         // Values of another vault, or none, make the record worthless.
-        let known = known.filter(|k| db.vault_id() == Some(k.vault_id));
+        let known = known.filter(|k| id == Some(k.vault_id));
         let seen = known.map_or(0, |k| k.max_revision);
         let grants_known = known.is_some_and(|k| {
             let grants = db.grants();
@@ -183,7 +187,7 @@ impl Vault {
             db.set_version_key(&*random_key(rng)?, now)?;
         }
         if notices.new_period {
-            db.set_key_id(&tree::new_id(rng)?);
+            db.next_period(&tree::new_id(rng)?, now)?;
             db.set_recovery(None, now)?;
         }
         db.set_key_check(&key, now)?;
@@ -217,7 +221,8 @@ impl Vault {
             return Err(Error::SelfCheck);
         }
         let mut vault = self.clone();
-        let revision = self.revision().max(self.seen) + 1;
+        let revision = self.revision().max(self.seen);
+        let revision = revision.checked_add(1).ok_or(Error::SelfCheck)?;
         vault.db.set_revision(revision, now)?;
         vault.db.touch_items(now)?;
         vault.seen = revision;
@@ -275,6 +280,11 @@ impl Vault {
         self.db.key_id().ok_or(Error::SelfCheck)
     }
 
+    /// Earlier password periods, whose backups are this vault's own.
+    pub fn past_periods(&self) -> Vec<Id> {
+        self.db.past_periods()
+    }
+
     pub fn revision(&self) -> u64 {
         self.db.revision().unwrap_or(0)
     }
@@ -301,7 +311,7 @@ impl Vault {
         self.writable()?;
         let key = kdf.derive(password, physical_memory)?;
         self.db.kdf = kdf;
-        self.db.set_key_id(&tree::new_id(rng)?);
+        self.db.next_period(&tree::new_id(rng)?, now)?;
         self.db.set_key_check(&key, now)?;
         self.db.set_recovery(None, now)?;
         self.db.password_changed(now)?;
@@ -371,12 +381,16 @@ impl Vault {
         physical_memory: u64,
         rng: &mut dyn Random,
     ) -> Result<Self> {
-        let key = match password {
-            _ if *file.kdf() == self.db.kdf => self.key.clone(),
-            Some(password) => file.kdf().derive(password, physical_memory)?,
-            None => return Err(Error::WrongPassword),
+        let present = (*file.kdf() == self.db.kdf).then(|| self.key.clone());
+        let opened = present.map(|key| (file.open(&key, rng), key));
+        let (db, key) = match (opened, password) {
+            (Some((Err(Error::WrongKeyOrDamaged), _)) | None, Some(password)) => {
+                let key = file.kdf().derive(password, physical_memory)?;
+                (file.open(&key, rng)?, key)
+            }
+            (Some((db, key)), _) => (db?, key),
+            (None, None) => return Err(Error::WrongPassword),
         };
-        let db = file.open(&key, rng)?;
         db.check_shape()?;
         let read_only = db.has_id_problem();
         Ok(Self {
@@ -390,44 +404,23 @@ impl Vault {
     /// How the contents differ, for the user to decide by (design 7.2).
     pub fn changes_to(&self, other: &Self) -> Vec<Change> {
         let (mine, theirs) = (self.entries(), other.entries());
-        let ids = |all: &[EntryInfo]| all.iter().map(|e| e.id).collect::<BTreeSet<_>>();
-        let (my_ids, their_ids) = (ids(&mine), ids(&theirs));
+        let (my_ids, their_ids) = (self.db.index(), other.db.index());
         let change = |e: &EntryInfo, kind| Change {
             id: e.id,
             title: e.title.clone(),
             kind,
         };
-        let gone = mine.iter().filter(|e| !their_ids.contains(&e.id));
+        let gone = mine.iter().filter(|e| !their_ids.contains_key(&e.id));
         let gone = gone.map(|e| change(e, ChangeKind::Gone));
         let other_ones = theirs.iter().filter_map(|e| {
-            if !my_ids.contains(&e.id) {
-                Some(change(e, ChangeKind::Added))
-            } else if !self.same_entry(other, &e.id) {
-                Some(change(e, ChangeKind::Different))
-            } else {
-                None
+            let (mine, theirs) = (my_ids.get(&e.id), their_ids.get(&e.id)?);
+            match mine {
+                None => Some(change(e, ChangeKind::Added)),
+                Some(mine) if self.db.same_entry(mine, &other.db, theirs) => None,
+                Some(_) => Some(change(e, ChangeKind::Different)),
             }
         });
         gone.chain(other_ones).collect()
-    }
-
-    /// Whether fields, attachments and place of an entry are the same.
-    pub fn same_entry(&self, other: &Self, id: &Id) -> bool {
-        let fields = |v: &Self| {
-            let names = v.field_names(id).into_iter();
-            names
-                .map(|(name, _)| (name.clone(), v.field(id, &name)))
-                .collect::<BTreeMap<_, _>>()
-        };
-        let files = |v: &Self| {
-            let names = v.attachment_names(id).into_iter();
-            names
-                .map(|name| (name.clone(), v.attachment(id, &name)))
-                .collect::<BTreeMap<_, _>>()
-        };
-        self.db.place(id) == other.db.place(id)
-            && fields(self) == fields(other)
-            && files(self) == files(other)
     }
 
     /// Takes over the contents of `other`, such as a backup, and nothing of
@@ -440,9 +433,13 @@ impl Vault {
         db.minor_version = db.minor_version.max(self.db.minor_version);
         db.take_settings(&self.db)?;
         db.take_own_items(&self.db)?;
-        let changed = |id: &Id| db.credentials(id) != self.db.credentials(id);
         let live = db.live_entries();
-        let keep: BTreeSet<Id> = live.into_iter().filter(|id| !changed(id)).collect();
+        let (mine, theirs) = (self.db.index(), db.index());
+        let same = |id: &Id| {
+            let both = mine.get(id).zip(theirs.get(id));
+            both.is_some_and(|(mine, theirs)| self.db.same_credentials(mine, &db, theirs))
+        };
+        let keep: BTreeSet<Id> = live.into_iter().filter(same).collect();
         db.retain_grants(|id| keep.contains(id))?;
         db.touch_items(now)?;
         self.db = db;

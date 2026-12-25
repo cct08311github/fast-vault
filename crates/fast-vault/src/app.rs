@@ -82,6 +82,8 @@ pub enum Field {
 pub enum Act {
     // Outside.
     Look,
+    /// Go on without the newer content that cannot be read.
+    LookPast,
     Create,
     Unlock,
     WithCode,
@@ -160,6 +162,8 @@ pub enum Alert {
     SecondOld,
     Backup,
     WeakKdf,
+    /// Our memory is less protected than it should be.
+    Exposed,
 }
 
 /// What only the window can do.
@@ -282,6 +286,8 @@ pub struct Now {
     /// Seconds since 1970, and what local time adds.
     pub secs: i64,
     pub zone: i64,
+    /// Windows did not do all it was asked to protect our memory.
+    pub exposed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -415,7 +421,7 @@ impl App {
             rng: SystemRandom,
             pointer: (0.0, 0.0),
         };
-        app.look();
+        app.look(false);
         app.open();
         app
     }
@@ -451,9 +457,9 @@ impl App {
         self.file(job);
     }
 
-    fn look(&mut self) {
+    fn look(&mut self, without_unread: bool) {
         self.screen = Screen::Looking;
-        self.file(FileJob::Look);
+        self.file(FileJob::Look { without_unread });
     }
 
     pub fn say(&mut self, words: &str) {
@@ -753,7 +759,7 @@ impl App {
         // Answers to earlier questions no longer count.
         self.epoch += 1;
         self.tell(Job::File(FileJob::Lock));
-        self.look();
+        self.look(false);
         self.open();
     }
 
@@ -819,7 +825,7 @@ fn within(groups: &[vault_core::tree::GroupInfo], mut group: Id, wanted: Id) -> 
 pub fn icon_for(alert: Alert) -> Icon {
     match alert {
         Alert::Drafts => Icon::File,
-        Alert::NoSecond | Alert::WeakKdf => Icon::Info,
+        Alert::NoSecond | Alert::WeakKdf | Alert::Exposed => Icon::Info,
         _ => Icon::Warning,
     }
 }

@@ -4,6 +4,7 @@
 //! The self check before a save and the comparison of contents need keys and
 //! belong to the caller.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::disk::DiskError;
@@ -51,6 +52,9 @@ pub enum Outcome {
 pub struct Warnings {
     pub backup_not_updated: bool,
     pub state_not_written: bool,
+    /// Windows refuses to replace the main file, which waiting will not
+    /// change: it is read-only, or its permissions were changed.
+    pub refused: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +128,8 @@ pub struct Copy {
 enum Swapped {
     Done,
     Waiting,
+    /// As `Waiting`, and no use trying again as things are.
+    Refused,
     Changed,
 }
 
@@ -175,7 +181,8 @@ impl Store<'_> {
         for item in self.list(&self.layout.root)? {
             if let Some(revision) = names::parse_pending(&item.name).filter(|_| !item.is_dir) {
                 let path = self.layout.root.join(&item.name);
-                let hash = self.read(&path).ok().map(|b| hash(&b));
+                let bytes = self.read_patiently(&path, MAX_FILE);
+                let hash = bytes.ok().map(|b| hash(&b));
                 found.push(Pending {
                     path,
                     revision,
@@ -236,14 +243,19 @@ impl Store<'_> {
 
         // 1. The main file must be the recorded one, waiting content or not.
         let old = self.state().filter(|s| s.vault_id == save.vault_id);
-        let main = match self.read(&self.layout.main()) {
-            Ok(bytes) => Some(bytes),
-            Err(DiskError::NotFound) => None,
+        let current = old.as_ref().and_then(|s| s.current);
+        let base_hash = save.base.map(|v| v.hash);
+        let (main, main_hash) = match self.read_patiently(&self.layout.main(), MAX_FILE) {
+            Ok(bytes) => {
+                let hash = hash(&bytes);
+                (Some(bytes), Some(hash))
+            }
+            Err(DiskError::NotFound) => (None, None),
+            // Taken to be the recorded one for now. Step 7 looks again before
+            // it touches the file, and does not without having read it.
+            Err(DiskError::Busy) if current.is_some() => (None, current.map(|v| v.hash)),
             Err(e) => return Err(e.into()),
         };
-        let main_hash = main.as_deref().map(hash);
-        let base_hash = save.base.map(|v| v.hash);
-        let current = old.as_ref().and_then(|s| s.current);
         let waiting = old.as_ref().and_then(|s| s.pending).map(|v| v.hash);
         // Moved into place but not recorded yet.
         let swapped = main_hash.is_some() && main_hash == waiting;
@@ -260,17 +272,21 @@ impl Store<'_> {
         };
         let original_key = old
             .as_ref()
-            .filter(|_| !swapped)
-            .and_then(|s| s.current_key_id)
+            .and_then(|s| match swapped {
+                true => s.pending_key_id,
+                false => s.current_key_id,
+            })
             .unwrap_or(save.main_key_id);
 
         // 3. Keep the current content if no backup has it.
-        if let Some(bytes) = &main
-            && !self.backed_up(&original_key, &hash(bytes))
+        if let Some(h) = &main_hash
+            && !self.backed_up(&original_key, h)
         {
             let revision = original.map_or(0, |v| v.revision);
-            let kept = self.backup(&original_key, revision, save.now, bytes);
-            warnings.backup_not_updated |= kept.is_err();
+            let kept = main
+                .as_deref()
+                .is_some_and(|b| self.backup(&original_key, revision, save.now, b).is_ok());
+            warnings.backup_not_updated |= !kept;
         }
 
         // 4. The new content, complete, beside the main file.
@@ -305,6 +321,10 @@ impl Store<'_> {
         let outcome = match self.swap(&path, new.hash, original.map(|v| v.hash)) {
             Swapped::Done => Outcome::Saved,
             Swapped::Waiting => Outcome::SavedPendingSwap,
+            Swapped::Refused => {
+                warnings.refused = true;
+                Outcome::SavedPendingSwap
+            }
             Swapped::Changed => Outcome::RecordsMismatch,
         };
         if outcome != Outcome::Saved {
@@ -348,7 +368,7 @@ impl Store<'_> {
                 MainFile::Present(h) if Some(h) != original => return Swapped::Changed,
                 MainFile::Present(_) | MainFile::Missing => {}
                 MainFile::Busy => continue,
-                MainFile::Unreadable => return Swapped::Waiting,
+                MainFile::Unreadable => return Swapped::Refused,
             }
             match self.disk.replace(pending, &main) {
                 Ok(()) => {
@@ -359,6 +379,7 @@ impl Store<'_> {
                     };
                 }
                 Err(DiskError::Busy) => {}
+                Err(DiskError::Other(ErrorKind::PermissionDenied)) => return Swapped::Refused,
                 // Possibly moved but not durably: leave the record as it is,
                 // so that the next start looks again.
                 Err(_) => return Swapped::Waiting,
@@ -432,6 +453,10 @@ impl Store<'_> {
             match self.swap(&file.path, new.hash, state.current.map(|v| v.hash)) {
                 Swapped::Done => {}
                 Swapped::Waiting => return Ok((Swap::Waiting, warnings)),
+                Swapped::Refused => {
+                    warnings.refused = true;
+                    return Ok((Swap::Waiting, warnings));
+                }
                 Swapped::Changed => return Ok((Swap::NeedsChoice, warnings)),
             }
         }
@@ -456,7 +481,7 @@ impl Store<'_> {
     ) -> Result<(Swap, Warnings), Error> {
         self.flush_state();
         let main_path = self.layout.main();
-        let main = match self.read(&main_path) {
+        let main = match self.read_patiently(&main_path, MAX_FILE) {
             Ok(bytes) => Some(bytes),
             Err(DiskError::NotFound) => None,
             Err(e) => return Err(e.into()),
@@ -542,6 +567,10 @@ impl Store<'_> {
                 Swap::Done
             }
             Swapped::Waiting => Swap::Waiting,
+            Swapped::Refused => {
+                warnings.refused = true;
+                Swap::Waiting
+            }
             Swapped::Changed => Swap::NeedsChoice,
         };
         Ok((swap, warnings))

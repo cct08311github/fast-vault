@@ -4,7 +4,7 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::{ONE, SECRET, Stage, TWO};
+use common::{ONE, SECRET, Stage, TWO, layout};
 use fast_ui::input::Key;
 use fast_ui::theme::{DARK, LIGHT};
 use fast_vault::app::{Act, Alert, Browse, Field, Page, Screen, Slot, Want};
@@ -161,6 +161,62 @@ fn the_recovery_code_leads_to_a_new_password() {
     s.unlock(TWO);
     s.app.key(Key::Down, false);
     assert_eq!(s.secret_of_selected(), SECRET);
+
+    // Giving up the old backups takes the present password.
+    let old = |disk: &FakeDisk| {
+        let files = disk.files().into_iter();
+        let old = files.filter(|p| p.to_str().unwrap().contains("recovery-"));
+        old.count()
+    };
+    assert_eq!(old(&disk), 2);
+    s.act(Act::NewPassword);
+    s.click(Act::ForgetOld);
+    s.fill(Slot::Password, ONE);
+    s.click(Act::ForgetOld);
+    s.sees("主密碼不對");
+    assert_eq!(old(&disk), 2);
+    s.fill(Slot::Password, TWO);
+    s.click(Act::ForgetOld);
+    assert_eq!(old(&disk), 1);
+}
+
+#[test]
+fn unread_newer_content_and_a_swapped_vault_are_not_passed_over() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let main = layout().main();
+    let of_another_day = disk.get(&main).unwrap();
+    disk.set_busy(&main, true);
+    s.add("a", "u", SECRET);
+    disk.set_busy(&main, false);
+    let files = disk.files().into_iter();
+    let mut waiting = files.filter(|p| p.to_str().unwrap().contains("vault.pending-"));
+    let waiting = waiting.next().unwrap();
+    disk.set_closed(&waiting, true);
+    let mut s = Stage::new(&disk);
+    s.sees("較新的內容讀不到");
+    s.click(Act::Look);
+    s.sees("較新的內容讀不到");
+    disk.set_closed(&waiting, false);
+    s.click(Act::Look);
+    s.unlock(ONE);
+    assert!(s.app.session.is_some());
+    drop(s);
+
+    let elsewhere = FakeDisk::new();
+    let mut s = Stage::new(&elsewhere);
+    s.make_vault(ONE);
+    drop(s);
+    elsewhere.put(&main, &of_another_day);
+    let mut s = Stage::new(&elsewhere);
+    if let Screen::Gate { choose: true, .. } = s.app.screen {
+        s.click(Act::Pick(0));
+    }
+    s.unlock(ONE);
+    s.sees("這不是這台電腦上次開啟的保險箱");
+    s.click(Act::Enter);
+    assert!(s.app.session.is_some());
 }
 
 #[test]

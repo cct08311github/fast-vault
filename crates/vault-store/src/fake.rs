@@ -88,6 +88,7 @@ struct Inner {
     /// Another program's write, made before the given operation.
     meddle: Option<(u64, PathBuf, Vec<u8>)>,
     busy: BTreeSet<PathBuf>,
+    closed: BTreeSet<PathBuf>,
     offline: Vec<PathBuf>,
     read_only: Vec<PathBuf>,
     fail_sync: bool,
@@ -211,6 +212,17 @@ impl FakeDisk {
         }
     }
 
+    /// Not even reading works while this is on.
+    pub fn set_closed(&self, path: &Path, closed: bool) {
+        self.set_busy(path, closed);
+        let mut d = self.lock();
+        if closed {
+            d.closed.insert(path.into());
+        } else {
+            d.closed.remove(path);
+        }
+    }
+
     pub fn set_offline(&self, root: &Path, offline: bool) {
         let mut d = self.lock();
         d.offline.retain(|p| p != root);
@@ -327,6 +339,9 @@ impl Disk for FakeDisk {
         let d = self.lock();
         d.reachable(path)?;
         let id = d.lookup(path)?;
+        if d.closed.contains(path) {
+            return Err(DiskError::Busy);
+        }
         let node = d.nodes.get(id).ok_or(DiskError::NotFound)?;
         if node.current.len() as u64 > max {
             return Err(DiskError::TooLarge);
@@ -364,6 +379,9 @@ impl Disk for FakeDisk {
         let mut d = self.lock();
         d.writable(path)?;
         let id = d.lookup(path)?;
+        if d.closed.contains(path) {
+            return Err(DiskError::Busy);
+        }
         let cut = d.step()?;
         if cut == Some(CrashMode::Partial) {
             return Err(dead());

@@ -50,7 +50,7 @@ impl App {
                 Err(e) => {
                     // Something changed on disk meanwhile: look again.
                     self.busy = None;
-                    self.look();
+                    self.look(false);
                     self.problem = Some(words::error(&e));
                 }
             },
@@ -98,7 +98,11 @@ impl App {
             Done::Forgot(left) => {
                 self.busy = None;
                 match left {
-                    Ok(0) => self.say("舊的備份與復原檔都刪除了"),
+                    Ok(0) => {
+                        self.go(Page::Password { forced: false });
+                        self.say("這個保險箱舊主密碼時期的備份與復原檔都刪除了");
+                    }
+                    Err(Error::WrongPassword) => self.fault(Slot::Password, "主密碼不對"),
                     Ok(n) => self.problem = Some(format!("還有 {n} 個舊檔案刪不掉，請稍後再試。")),
                     Err(e) => self.problem = Some(words::error(&e)),
                 }
@@ -156,6 +160,7 @@ impl App {
         match opened {
             Ok((opened, at, password)) => {
                 let plain = at == 0 && opened.notices.older_than.is_none();
+                let plain = plain && !opened.notices.another_vault;
                 let plain = plain && opened.place != Place::Backup;
                 *candidate = Some(Candidate {
                     opened,

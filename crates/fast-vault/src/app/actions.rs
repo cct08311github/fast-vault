@@ -43,8 +43,8 @@ impl App {
         }
         self.problem = None;
         match act {
-            Act::Look => {
-                self.look();
+            Act::Look | Act::LookPast => {
+                self.look(act == Act::LookPast);
                 self.open();
             }
             Act::Create => {
@@ -262,9 +262,12 @@ impl App {
             }
             Act::ImportNow => self.import_now(),
             Act::ForgetOld => {
-                if let Some(session) = &self.session {
+                let password = self.secret(Slot::Password);
+                if password.is_empty() {
+                    self.fault(Slot::Password, "刪除之前請輸入目前的主密碼");
+                } else if let Some(session) = &self.session {
                     let session = Box::new(session.view());
-                    self.wait("正在刪除舊的備份…", FileJob::ForgetOld(session));
+                    self.wait("正在刪除舊的備份…", FileJob::ForgetOld(session, password));
                 }
             }
             Act::PickSecond => self.wants.push(Want::Browse(Browse::Second)),
@@ -340,6 +343,9 @@ impl App {
             Alert::Drafts => self.go(Page::Drafts),
             Alert::NoCode => self.go(Page::Code(None)),
             Alert::NoSecond | Alert::SecondOld => self.go(Page::Settings),
+            Alert::Exposed => {
+                self.say("離開座位前請鎖定保險箱，並避免在這台電腦執行來路不明的程式")
+            }
             Alert::WeakKdf => self.go(Page::Password { forced: false }),
             Alert::Waiting | Alert::Record | Alert::Backup => {
                 self.last_retry = 0;

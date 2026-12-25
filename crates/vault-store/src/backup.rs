@@ -1,6 +1,7 @@
 //! Backups per master password period, their retention and the second location.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::disk::DiskError;
@@ -143,10 +144,14 @@ impl Files<'_> {
         }
     }
 
-    /// Removes the backups and recovery files of every other period, only on
-    /// the user's word. Returns how many could not be removed; an unreachable
-    /// second location is an error.
-    pub fn remove_other_periods(&self, keep: &KeyId) -> Result<usize, Error> {
+    /// Removes the backups and recovery files of these earlier periods, only
+    /// on the user's word. Other folders may belong to another vault with the
+    /// same second location. Returns how many could not be removed; an
+    /// unreachable second location is an error.
+    pub fn remove_periods(&self, past: &[KeyId], keep: &KeyId) -> Result<usize, Error> {
+        let folder = |id: &KeyId| self.layout.period(id).file_name().map(OsString::from);
+        let past: BTreeSet<_> = past.iter().filter_map(folder).collect();
+        let keep = folder(keep);
         let mut left = 0;
         let roots = std::iter::once(self.layout.backups()).chain(self.layout.second.clone());
         for root in roots {
@@ -154,10 +159,10 @@ impl Files<'_> {
                 // Missing is not the same as empty here.
                 self.disk.list(&root)?;
             }
-            let kept = self.layout.period(keep);
             for backup in self.backups(&root)? {
                 let period = backup.path.parent().and_then(Path::file_name);
-                if period != kept.file_name() && self.disk.remove(&backup.path).is_err() {
+                let old = period.is_some_and(|p| past.contains(p)) && period != keep.as_deref();
+                if old && self.disk.remove(&backup.path).is_err() {
                     left += 1;
                 }
             }

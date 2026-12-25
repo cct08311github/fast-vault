@@ -78,7 +78,7 @@ impl State {
 impl Files<'_> {
     /// `None` when the file is missing, unreadable or not understood.
     pub(crate) fn state_on_disk(&self) -> Option<State> {
-        let bytes = self.disk.read(&self.layout.state(), MAX_STATE).ok()?;
+        let bytes = self.read_patiently(&self.layout.state(), MAX_STATE).ok()?;
         let state: State = serde_json::from_slice(&bytes).ok()?;
         (state.version == VERSION).then_some(state)
     }

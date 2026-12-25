@@ -28,6 +28,13 @@ const STANDARD: [(&str, &str, bool); 5] = [
     ("Notes", "ProtectNotes", false),
 ];
 
+/// An entry and where it is.
+pub(crate) struct Placed<'a> {
+    entry: &'a Element,
+    group: Option<Id>,
+    in_bin: bool,
+}
+
 /// One line of the list. Passwords are opened one at a time instead.
 pub struct EntryInfo {
     pub id: Id,
@@ -93,6 +100,17 @@ fn open(value: &Element, sealer: &Sealer) -> Zeroizing<String> {
 
 fn modified(e: &Element) -> Option<i64> {
     clock::decode(&e.child("Times")?.text_of("LastModificationTime")?)
+}
+
+fn attached<'a>(
+    entry: &'a Element,
+    db: &'a Database,
+) -> impl Iterator<Item = (String, &'a Binary)> {
+    let all = entry.elements().filter(|e| is(e, "Binary"));
+    all.filter_map(|e| {
+        let number: usize = e.child("Value")?.attribute("Ref")?.parse().ok()?;
+        Some((e.text_of("Key")?, db.binaries.get(number)?))
+    })
 }
 
 /// Calls `f` for `group` and everything below, in document order. The flag
@@ -335,7 +353,46 @@ impl Database {
         found
     }
 
-    /// Opens one field.
+    /// All entries at once: finding them one by one takes a walk each.
+    pub(crate) fn index(&self) -> BTreeMap<Id, Placed<'_>> {
+        let mut all = BTreeMap::new();
+        self.visit(&mut |entry, group, in_bin| {
+            if let (true, Some(id)) = (is(entry, "Entry"), id_of(entry, "UUID")) {
+                let group = group.and_then(|g| id_of(g, "UUID"));
+                all.entry(id).or_insert(Placed {
+                    entry,
+                    group,
+                    in_bin,
+                });
+            }
+        });
+        all
+    }
+
+    /// Whether fields, attachments and place of an entry are the same.
+    pub(crate) fn same_entry(&self, mine: &Placed, other: &Self, theirs: &Placed) -> bool {
+        fn fields(e: &Element, sealer: &Sealer) -> BTreeMap<String, Zeroizing<String>> {
+            let strings = e.elements().filter(|e| is(e, "String"));
+            strings
+                .filter_map(|e| Some((e.text_of("Key")?, open(e.child("Value")?, sealer))))
+                .collect()
+        }
+        fn files(e: &Element, db: &Database) -> BTreeMap<String, Zeroizing<Vec<u8>>> {
+            let all = attached(e, db);
+            all.map(|(name, b)| (name, b.data(&db.sealer))).collect()
+        }
+        (mine.group, mine.in_bin) == (theirs.group, theirs.in_bin)
+            && fields(mine.entry, &self.sealer) == fields(theirs.entry, &other.sealer)
+            && files(mine.entry, self) == files(theirs.entry, other)
+    }
+
+    pub(crate) fn same_credentials(&self, mine: &Placed, other: &Self, theirs: &Placed) -> bool {
+        ["UserName", "Password"].iter().all(|name| {
+            let mine = field(mine.entry, name).map(|v| open(v, &self.sealer));
+            mine == field(theirs.entry, name).map(|v| open(v, &other.sealer))
+        })
+    }
+
     /// The group an entry is in, and whether that is in the recycle bin.
     pub(crate) fn place(&self, id: &Id) -> Option<(Option<Id>, bool)> {
         let mut found = None;
@@ -347,6 +404,7 @@ impl Database {
         found
     }
 
+    /// Opens one field.
     pub fn field(&self, entry: &Id, name: &str) -> Option<Zeroizing<String>> {
         field(self.entry(entry)?, name).map(|v| open(v, &self.sealer))
     }
@@ -434,11 +492,8 @@ impl Database {
     }
 
     fn attached(&self, id: &Id) -> impl Iterator<Item = (String, &Binary)> {
-        let all = self.entry(id).into_iter().flat_map(Element::elements);
-        all.filter(|e| is(e, "Binary")).filter_map(|e| {
-            let number: usize = e.child("Value")?.attribute("Ref")?.parse().ok()?;
-            Some((e.text_of("Key")?, self.binaries.get(number)?))
-        })
+        let entry = self.entry(id).into_iter();
+        entry.flat_map(|e| attached(e, self))
     }
 
     pub fn attachment_names(&self, id: &Id) -> Vec<String> {

@@ -80,6 +80,7 @@ impl<'a> Stage<'a> {
                 idle: Some(0),
                 secs: START,
                 zone: 8 * 3600,
+                exposed: false,
             },
             files: FileLane::new(disk, layout(), MEMORY),
             drafts: DraftLane::new(Store::new(disk, layout()).files(), MEMORY),

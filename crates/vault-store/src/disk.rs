@@ -1,7 +1,6 @@
 //! The file operations the store needs, so that tests can interrupt each one.
 
-use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +43,7 @@ pub trait Disk: Sync {
 /// For development and tests only. It keeps none of the promises about links
 /// and permissions, and its `rename` relies on there being one writer. The
 /// product uses `vault-win`, which implements [`Disk`] with `MoveFileExW`.
+#[cfg(any(test, feature = "test-util"))]
 pub struct RealDisk;
 
 impl From<io::Error> for DiskError {
@@ -61,19 +61,22 @@ impl From<io::Error> for DiskError {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
 fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        fs::File::open(parent)?.sync_all()?;
+        std::fs::File::open(parent)?.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-util"))]
 impl Disk for RealDisk {
     fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
-        let file = fs::File::open(path)?;
+        use std::io::Read;
+        let file = std::fs::File::open(path)?;
         let len = file.metadata()?.len();
         if len > max {
             return Err(DiskError::TooLarge);
@@ -88,7 +91,8 @@ impl Disk for RealDisk {
     }
 
     fn create_new(&self, path: &Path, bytes: &[u8]) -> Result<(), DiskError> {
-        let mut file = fs::OpenOptions::new()
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)?;
@@ -97,30 +101,33 @@ impl Disk for RealDisk {
 
     fn sync(&self, path: &Path) -> Result<(), DiskError> {
         // Windows can only flush a handle opened for writing.
-        fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .sync_all()?;
         Ok(sync_parent(path)?)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), DiskError> {
-        match fs::symlink_metadata(to) {
+        match std::fs::symlink_metadata(to) {
             Ok(_) => Err(DiskError::AlreadyExists),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(fs::rename(from, to)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(std::fs::rename(from, to)?),
             Err(e) => Err(e.into()),
         }
     }
 
     fn replace(&self, from: &Path, to: &Path) -> Result<(), DiskError> {
-        fs::rename(from, to)?;
+        std::fs::rename(from, to)?;
         Ok(sync_parent(to)?)
     }
 
     fn remove(&self, path: &Path) -> Result<(), DiskError> {
-        Ok(fs::remove_file(path)?)
+        Ok(std::fs::remove_file(path)?)
     }
 
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError> {
         let mut out = Vec::new();
-        for entry in fs::read_dir(dir)? {
+        for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             // Our own names are ASCII, so anything else is not ours.
             if let Ok(name) = entry.file_name().into_string() {
@@ -132,7 +139,7 @@ impl Disk for RealDisk {
     }
 
     fn create_dir(&self, path: &Path) -> Result<(), DiskError> {
-        Ok(fs::create_dir_all(path)?)
+        Ok(std::fs::create_dir_all(path)?)
     }
 
     fn wait(&self, millis: u64) {

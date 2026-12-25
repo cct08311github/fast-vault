@@ -2,6 +2,7 @@
 //! and encrypted by Windows while nobody uses it (design 6.2).
 
 use std::ptr::{NonNull, null};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use vault_core::guard::{Guard, Secret};
@@ -15,6 +16,14 @@ use zeroize::Zeroize;
 
 /// Windows encrypts memory in steps of 16 bytes, which this is a multiple of.
 const SIZE: usize = size_of::<Secret>();
+
+/// Windows would not encrypt a key.
+static EXPOSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a key has been in the clear while nobody used it.
+pub fn exposed() -> bool {
+    EXPOSED.load(Ordering::Relaxed)
+}
 
 struct Page {
     secret: NonNull<Secret>,
@@ -52,6 +61,9 @@ impl Page {
             let page = self.secret.as_ptr().cast();
             CryptProtectMemory(page, SIZE as u32, CRYPTPROTECTMEMORY_SAME_PROCESS) != 0
         };
+        if !self.encrypted {
+            EXPOSED.store(true, Ordering::Relaxed);
+        }
     }
 
     fn decrypt(&mut self) {
@@ -63,7 +75,7 @@ impl Page {
             };
         if !done {
             // What is there now is no key. Saving with it would destroy the vault.
-            std::process::abort();
+            crate::process::die();
         }
         self.encrypted = false;
     }
@@ -101,7 +113,7 @@ pub fn keep(secret: &Secret) -> Arc<dyn Guard> {
     match Page::new(secret) {
         Some(page) => Arc::new(Guarded(Mutex::new(page))),
         // Not even one page is left; nothing would work any more.
-        None => std::process::abort(),
+        None => crate::process::die(),
     }
 }
 

@@ -12,17 +12,19 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
 };
-use windows_sys::Win32::System::ErrorReporting::{WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags};
+use windows_sys::Win32::System::ErrorReporting::{
+    WER_FAULT_REPORTING_FLAG_NOHEAP, WerAddExcludedApplication, WerSetFlags,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
     SetDllDirectoryW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, ProcessImageLoadPolicy, SetProcessMitigationPolicy,
+    GetCurrentProcess, ProcessImageLoadPolicy, SetProcessMitigationPolicy, TerminateProcess,
 };
 
-use crate::ok;
 use crate::rights::{Descriptor, user};
+use crate::{ok, wide};
 
 /// Synchronize, query limited information and terminate.
 const FOR_OTHERS: &str = "0x101001";
@@ -37,6 +39,7 @@ pub fn protect() -> io::Result<()> {
     let steps = [
         load_only_from_safe_places(),
         no_crash_dumps(),
+        no_reports_about_us(),
         limit_access(),
     ];
     steps.into_iter().collect()
@@ -61,8 +64,34 @@ fn load_only_from_safe_places() -> io::Result<()> {
     })
 }
 
-/// A dump would hold the keys.
+/// Ends the program at once. The usual ways to give up go through Windows
+/// error reporting, which may write part of our memory to disk.
+pub fn die() -> ! {
+    // SAFETY: ends this very process, so nothing can go wrong after it.
+    unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+    std::process::abort()
+}
+
+/// Windows remembers this for the user. It keeps the name of our program only.
+fn no_reports_about_us() -> io::Result<()> {
+    let path = std::env::current_exe()?;
+    let name = path.file_name().ok_or(io::ErrorKind::NotFound)?;
+    let name = wide(std::path::Path::new(name));
+    // SAFETY: the name ends in zero and lives through the call.
+    match unsafe { WerAddExcludedApplication(name.as_ptr(), 0) } {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+/// A dump would hold what is in use at that moment. This leaves out dumps an
+/// administrator has set up for all programs.
 fn no_crash_dumps() -> io::Result<()> {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |about| {
+        before(about);
+        die();
+    }));
     // SAFETY: flags only.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     // SAFETY: flags only.
