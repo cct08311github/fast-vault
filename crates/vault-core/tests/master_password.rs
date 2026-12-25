@@ -91,11 +91,14 @@ fn what_cannot_be_seen_is_refused() {
         '\u{ad}',
         '\u{e0041}',
         '\t',
+        '\u{a0}',
+        '\u{2009}',
+        '\u{202f}',
     ] {
         let password = format!("kV9#qT2!{c}xLm7$wRz");
         assert_eq!(check_new(&password), Err(WeakPassword::Unseen), "{c:?}");
     }
-    assert_eq!(check_new("kV9# qT2! 鑰匙 xLm7$é"), Ok(()));
+    assert_eq!(check_new("kV9# qT2! 鑰匙\u{3000}xLm7$é"), Ok(()));
 }
 
 #[test]

@@ -273,17 +273,18 @@ impl KdfParams {
             if *m > MOST || m.saturating_mul(*t) > MOST * 12)
     }
 
-    /// Argon2 that takes no more memory and work than `other`.
+    /// Argon2 that takes no more memory, work and time than `other`.
     pub(crate) fn is_within(&self, other: &Self) -> bool {
         let cost = |k: &Self| match k {
             Self::Argon2 {
                 memory_bytes: m,
                 iterations: t,
+                parallelism: p,
                 ..
-            } => Some((*m, m.saturating_mul(*t))),
+            } => Some((*m, m.saturating_mul(*t), *p)),
             Self::AesKdf { .. } => None,
         };
-        matches!((cost(self), cost(other)), (Some(a), Some(b)) if a.0 <= b.0 && a.1 <= b.1)
+        matches!((cost(self), cost(other)), (Some(a), Some(b)) if a.0 <= b.0 && a.1 <= b.1 && a.2 >= b.2)
     }
 
     /// AES-KDF, or Argon2 below the floor the UI warns about.
