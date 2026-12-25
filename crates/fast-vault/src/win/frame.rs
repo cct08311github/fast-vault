@@ -21,7 +21,10 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{HDC, InvalidateRect, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    ValidateRect,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
 use windows::Win32::System::RemoteDesktop::{
@@ -765,11 +768,27 @@ pub fn create(root: PathBuf) -> Result<HWND> {
     };
     frame.restyle();
     FRAME.with(|f| *f.borrow_mut() = Some(frame));
+    // In the middle, and never larger than the screen has room for.
     let px = |v: f32| (v * scale) as i32;
+    let (mut w, mut h) = (px(1080.0), px(720.0));
+    let (mut x, mut y) = (0, 0);
+    let mut flags = SWP_NOMOVE | SWP_NOZORDER;
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
     // SAFETY: a window of this thread, and no borrow is held.
     unsafe {
-        let flags = SWP_NOMOVE | SWP_NOZORDER;
-        SetWindowPos(hwnd, None, 0, 0, px(1080.0), px(720.0), flags)?;
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let room = info.rcWork;
+            w = w.min(room.right - room.left);
+            h = h.min(room.bottom - room.top);
+            x = (room.left + room.right - w) / 2;
+            y = (room.top + room.bottom - h) / 2;
+            flags = SWP_NOZORDER;
+        }
+        SetWindowPos(hwnd, None, x, y, w, h, flags)?;
         SetTimer(Some(hwnd), TIMER, 1000, None);
     }
     follow(|_, _| ());

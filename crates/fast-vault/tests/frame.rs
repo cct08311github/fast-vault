@@ -20,6 +20,25 @@ struct Window {
     pictures: PathBuf,
 }
 
+/// Moves the mouse by nothing, as posted messages are no input to Windows: a
+/// computer nobody has touched for five minutes locks the vault at once.
+fn touch() {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: MOUSEEVENTF_MOVE,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: a structure of the stated size.
+    let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+    assert_eq!(sent, 1);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(vault_win::idle::without_input().is_some_and(|idle| idle < 10_000));
+}
+
 /// Handles messages until something is so.
 fn until(what: &str, so: impl Fn(&App) -> bool) {
     let start = Instant::now();
@@ -169,6 +188,7 @@ fn a_vault_from_its_making_to_the_next_start() {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetFocus(Some(hwnd));
     }
+    touch();
     until("the first look", |a| matches!(a.screen, Screen::New));
 
     // Secrets go to the window itself.
