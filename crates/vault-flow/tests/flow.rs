@@ -1,0 +1,825 @@
+//! The whole way from file to vault and back, on a disk that can fail.
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use vault_core::grant;
+use vault_core::kdbx::{Database, Locked};
+use vault_core::kdf::{Argon2Variant, Argon2Version, CompositeKey, KdfParams};
+use vault_core::meta::Id;
+use vault_core::random::SystemRandom;
+use vault_core::sidefile::{Draft, DraftField};
+use vault_core::tree::FieldEdit;
+use vault_core::vault::Vault;
+use vault_core::xml::Element;
+use vault_flow::session::CarriedOver;
+use vault_flow::{After, Copy, Desk, DraftBox, Error, Look, Opened, Place, Session, World};
+use vault_store::Store;
+use vault_store::fake::{Content, CrashMode, FakeDisk, Variant};
+use vault_store::files::{Outcome, Swap};
+use vault_store::names::Layout;
+
+const ONE: &str = "tulip7 Kanban glacier ox";
+const TWO: &str = "velvet9 Orbit pickle dune";
+const NOW: i64 = 1_798_117_227;
+
+fn layout() -> Layout {
+    Layout {
+        root: PathBuf::from("/r"),
+        second: Some(PathBuf::from("/second")),
+    }
+}
+
+fn main_path() -> PathBuf {
+    layout().main()
+}
+
+fn disk() -> FakeDisk {
+    let d = FakeDisk::new();
+    d.put(&PathBuf::from("/second/readme.txt"), b"x");
+    d
+}
+
+fn desk(d: &FakeDisk) -> Desk<'_> {
+    Desk::new(Store::new(d, layout()))
+}
+
+fn kdf(salt: u8) -> KdfParams {
+    KdfParams::Argon2 {
+        variant: Argon2Variant::Id,
+        version: Argon2Version::V13,
+        memory_bytes: 64 << 10,
+        iterations: 1,
+        parallelism: 1,
+        salt: vec![salt; 32],
+    }
+}
+
+fn world(rng: &mut SystemRandom) -> World<'_> {
+    World {
+        physical_memory: 8 << 30,
+        now: NOW,
+        rng,
+    }
+}
+
+macro_rules! w {
+    () => {
+        &mut world(&mut SystemRandom)
+    };
+}
+
+fn save(desk: &mut Desk, session: &mut Session, changed: &Vault) -> (Outcome, After) {
+    let (cipher, next) = session.begin_save(changed, w!()).unwrap();
+    let report = desk.save(&cipher, NOW);
+    let after = session.end_save(next, &report, w!()).unwrap();
+    (report.outcome, after)
+}
+
+fn saved(desk: &mut Desk, session: &mut Session, changed: &Vault) {
+    let (outcome, after) = save(desk, session, changed);
+    assert_eq!(outcome, Outcome::Saved);
+    assert!(matches!(after, After::Done(again) if again.is_empty()));
+}
+
+/// A saved vault with one entry.
+fn start(d: &FakeDisk) -> (Desk<'_>, Session, Id) {
+    let mut desk = desk(d);
+    assert!(matches!(desk.look().unwrap(), Look::New));
+    let mut session = Session::create(ONE, kdf(1), w!()).unwrap();
+    assert!(session.must_save());
+    let mut vault = session.vault().clone();
+    let group = vault.groups()[0].id;
+    let edits = [edit("Title", "a"), edit("Password", "x1")];
+    let id = vault
+        .add_entry(&group, &edits, NOW, &mut SystemRandom)
+        .unwrap();
+    saved(&mut desk, &mut session, &vault);
+    (desk, session, id)
+}
+
+fn edit<'a>(name: &'a str, value: &'a str) -> FieldEdit<'a> {
+    FieldEdit {
+        name,
+        value: Some(value),
+        protected: false,
+    }
+}
+
+fn with_password(session: &Session, id: &Id, password: &str) -> Vault {
+    let mut vault = session.vault().clone();
+    vault
+        .edit_entry(id, &[edit("Password", password)], NOW)
+        .unwrap();
+    vault
+}
+
+fn password(session: &Session, id: &Id) -> String {
+    session.vault().field(id, "Password").unwrap().to_string()
+}
+
+fn ready(desk: &mut Desk) -> Vec<Copy> {
+    match desk.look().unwrap() {
+        Look::Ready(copies) => copies,
+        Look::New => panic!("nothing found"),
+        Look::Choose(c) => panic!("asked to choose among {}", c.len()),
+    }
+}
+
+fn choose(desk: &mut Desk) -> Vec<Copy> {
+    match desk.look().unwrap() {
+        Look::Choose(copies) => copies,
+        _ => panic!("not asked to choose"),
+    }
+}
+
+fn unlock(desk: &mut Desk, password: &str) -> Session {
+    let copies = ready(desk);
+    let (n, opened) = desk.open_first(&copies, password, w!()).unwrap();
+    assert_eq!(n, 0);
+    desk.enter(opened, &copies, false, NOW).unwrap()
+}
+
+fn draft(session: &Session, entry: Id, password: &str) -> Draft {
+    let field = |name: &str, value: &str| DraftField {
+        name: name.into(),
+        value: value.to_string().into(),
+        protected: false,
+    };
+    Draft {
+        entry,
+        group: session.vault().groups()[0].id,
+        fields: vec![field("Title", "a"), field("Password", password)],
+    }
+}
+
+/// The main file as another program would save it.
+fn elsewhere(d: &FakeDisk, old: &str, new: &str, change: impl FnOnce(&mut Database)) {
+    let file = Locked::parse(&d.get(&main_path()).unwrap()).unwrap();
+    let key = |k: &KdfParams, p| {
+        let p = CompositeKey::from_password(p);
+        k.derive(&p, 8 << 30).unwrap()
+    };
+    let mut db = file.open(&key(file.kdf(), old), &mut SystemRandom).unwrap();
+    change(&mut db);
+    db.kdf = kdf(77);
+    let bytes = db.write(&key(&db.kdf, new), &mut SystemRandom).unwrap();
+    d.put(&main_path(), &bytes);
+}
+
+fn top(db: &mut Database) -> &mut Element {
+    let root = db.root.child_mut("Root").unwrap();
+    root.child_mut("Group").unwrap()
+}
+
+/// The state after a clean power cut.
+fn restart(d: &FakeDisk) -> FakeDisk {
+    let all = Variant {
+        names: u64::MAX,
+        content: Content::Durable,
+    };
+    d.reboot(all)
+}
+
+#[test]
+fn save_lock_and_unlock() {
+    let d = disk();
+    let (mut desk, mut session, id) = start(&d);
+    let changed = with_password(&session, &id, "x2");
+    saved(&mut desk, &mut session, &changed);
+    let changed = with_password(&session, &id, "x3");
+    saved(&mut desk, &mut session, &changed);
+    assert!(session.lock(None, w!()).unwrap().is_none());
+    desk.lock();
+    let copies = ready(&mut desk);
+    let wrong = desk.open_first(&copies, TWO, w!());
+    assert_eq!(wrong.err(), Some(Error::WrongPassword));
+    let session = unlock(&mut desk, ONE);
+    assert_eq!(password(&session, &id), "x3");
+    assert!(!session.must_save());
+}
+
+#[test]
+fn locking_during_a_save_still_finishes_it() {
+    let d = disk();
+    let (mut desk, mut session, id) = start(&d);
+    let changed = with_password(&session, &id, "x2");
+    let (cipher, next) = session.begin_save(&changed, w!()).unwrap();
+    assert_eq!(
+        session.begin_save(&changed, w!()).err(),
+        Some(Error::SaveInProgress)
+    );
+    // The edit is not reported yet, so it is kept as a draft as well.
+    let mut drafts = DraftBox::new(desk.files());
+    let bytes = session.lock(Some(&draft_of(&next_password("x2"), id)), w!());
+    let name = drafts.put(bytes.unwrap().unwrap(), None).unwrap();
+    drop(next);
+    assert_eq!(desk.save(&cipher, NOW).outcome, Outcome::Saved);
+    desk.lock();
+    drafts.finish(name);
+    drafts.tidy();
+    assert!(desk.files().drafts().unwrap().is_empty());
+    assert_eq!(password(&unlock(&mut desk, ONE), &id), "x2");
+}
+
+fn next_password(value: &str) -> Vec<DraftField> {
+    vec![DraftField {
+        name: "Password".into(),
+        value: value.to_string().into(),
+        protected: true,
+    }]
+}
+
+fn draft_of(fields: &[DraftField], entry: Id) -> Draft {
+    let copy = |f: &DraftField| DraftField {
+        name: f.name.clone(),
+        value: f.value.clone(),
+        protected: f.protected,
+    };
+    Draft {
+        entry,
+        group: [1; 16],
+        fields: fields.iter().map(copy).collect(),
+    }
+}
+
+#[test]
+fn a_file_changed_elsewhere_is_reloaded_and_the_edit_carried_over() {
+    let d = disk();
+    let (mut desk, mut session, id) = start(&d);
+    // Another entry was added there: ours is applied.
+    elsewhere(&d, ONE, ONE, |db| {
+        top(db).push(Element::with(
+            "Entry",
+            [Element::with_text("UUID", "BwcHBwcHBwcHBwcHBwcHBw==")],
+        ))
+    });
+    let changed = with_password(&session, &id, "x2");
+    let (outcome, after) = save(&mut desk, &mut session, &changed);
+    assert_eq!(outcome, Outcome::ChangedElsewhere);
+    assert!(matches!(after, After::Reload));
+    assert_eq!(password(&session, &id), "x1");
+    let mut newer = unlock(&mut desk, ONE);
+    let mut vault = newer.vault().clone();
+    let mine = draft(&session, id, "x2");
+    let how = session.carry_over(mine, &mut vault, "（衝突副本）", w!());
+    assert_eq!(how, Ok(CarriedOver::Applied));
+    saved(&mut desk, &mut newer, &vault);
+    assert_eq!(newer.vault().entries().len(), 2);
+
+    // The same entry was changed there: both stay.
+    elsewhere(&d, ONE, ONE, |db| {
+        let entry = top(db).elements_mut().find(|e| e.name == "Entry").unwrap();
+        let mut strings = entry.elements_mut().filter(|e| e.name == "String");
+        let title = strings.find(|e| e.text_of("Key").as_deref() == Some("Title"));
+        title.unwrap().set_text("Value", "theirs");
+    });
+    let session = newer;
+    let mut newer = unlock(&mut desk, ONE);
+    let mut vault = newer.vault().clone();
+    let mine = draft(&session, id, "x5");
+    let how = session.carry_over(mine, &mut vault, "（衝突副本）", w!());
+    assert_eq!(how, Ok(CarriedOver::AsCopy));
+    saved(&mut desk, &mut newer, &vault);
+    let titles = newer.vault().entries().into_iter();
+    let titles: Vec<String> = titles.map(|e| e.title.to_string()).collect();
+    assert!(titles.contains(&"theirs".into()) && titles.contains(&"a（衝突副本）".into()));
+    assert_eq!(password(&newer, &id), "x2");
+}
+
+#[test]
+fn a_grant_cleaned_on_unlock_stays_gone_and_the_others_stay() {
+    use base64ct::{Base64, Encoding};
+    let d = disk();
+    let (mut desk, mut session, a) = start(&d);
+    let mut vault = session.vault().clone();
+    let group = vault.groups()[0].id;
+    let b = vault
+        .add_entry(&group, &[edit("Title", "b")], NOW, &mut SystemRandom)
+        .unwrap();
+    saved(&mut desk, &mut session, &vault);
+    drop(session);
+    // As if both had been granted here.
+    let mut digest = [0; 32];
+    elsewhere(&d, ONE, ONE, |db| {
+        let meta = db.root.child_mut("Meta").unwrap();
+        let data = meta.child_mut("CustomData").unwrap();
+        let mut grants = BTreeMap::new();
+        for id in [a, b] {
+            let key = format!("FastVault.Grant.{}", Base64::encode_string(&id));
+            grants.insert(key.clone(), "test".to_owned());
+            let item = [
+                Element::with_text("Key", &key),
+                Element::with_text("Value", "test"),
+            ];
+            data.push(Element::with("Item", item));
+        }
+        let is_key = |e: &&Element| e.text_of("Key").as_deref() == Some("FastVault.VersionKey");
+        let item = data.elements().find(is_key).unwrap();
+        let mut key = [0; 32];
+        Base64::decode(item.text_of("Value").unwrap(), &mut key).unwrap();
+        digest = grant::digest(&key, &grants);
+    });
+    let path = layout().state();
+    let mut state: serde_json::Value = serde_json::from_slice(&d.get(&path).unwrap()).unwrap();
+    state["grants"] = serde_json::json!(digest);
+    let bytes = serde_json::to_vec(&state).unwrap();
+    d.put(&path, &bytes);
+    let mut desk = self::desk(&d);
+    let mut session = unlock(&mut desk, ONE);
+    assert_eq!(session.vault().grants().len(), 2);
+    assert!(!session.must_save());
+    let same = session.vault().clone();
+    saved(&mut desk, &mut session, &same);
+    drop(session);
+
+    // Recycled in another program.
+    const BIN: &str = "BwcHBwcHBwcHBwcHBwcHBw==";
+    let set_bin = |db: &mut Database, id: &str| {
+        let meta = db.root.child_mut("Meta").unwrap();
+        meta.set_text("RecycleBinUUID", id);
+    };
+    elsewhere(&d, ONE, ONE, |db| {
+        let id = Base64::encode_string(&a);
+        let is_a = |e: &Element| e.text_of("UUID").as_deref() == Some(&id);
+        let entry = top(db).elements().find(|e| is_a(e)).unwrap().clone();
+        top(db).remove_elements(is_a);
+        let bin = [Element::with_text("UUID", BIN), entry];
+        top(db).push(Element::with("Group", bin));
+        set_bin(db, BIN);
+    });
+    let mut session = unlock(&mut desk, ONE);
+    assert!(session.must_save());
+    let same = session.vault().clone();
+    saved(&mut desk, &mut session, &same);
+    drop(session);
+    // Taken out again there.
+    elsewhere(&d, ONE, ONE, |db| set_bin(db, "AAAAAAAAAAAAAAAAAAAAAA=="));
+    let session = unlock(&mut desk, ONE);
+    assert!(session.vault().entries().iter().all(|e| !e.in_bin));
+    assert_eq!(session.vault().grants().len(), 1);
+}
+
+/// Puts the main file in use by another program, saves `changed`.
+fn save_waiting(d: &FakeDisk, desk: &mut Desk, session: &mut Session, changed: &Vault) -> After {
+    d.set_busy(&main_path(), true);
+    let (outcome, after) = save(desk, session, changed);
+    d.set_busy(&main_path(), false);
+    assert_eq!(outcome, Outcome::SavedPendingSwap);
+    after
+}
+
+#[test]
+fn an_occupied_main_file_loses_nothing() {
+    let d = disk();
+    let (mut desk, mut session, id) = start(&d);
+    d.set_busy(&main_path(), true);
+    for n in 2..5 {
+        let changed = with_password(&session, &id, &format!("x{n}"));
+        let (cipher, next) = session.begin_save(&changed, w!()).unwrap();
+        let report = desk.save(&cipher, NOW);
+        assert_eq!(report.outcome, Outcome::SavedPendingSwap);
+        session.end_save(next, &report, w!()).unwrap();
+    }
+    drop(session);
+    desk.lock();
+    let d = restart(&d);
+    let mut desk = self::desk(&d);
+    d.set_busy(&main_path(), false);
+    let session = unlock(&mut desk, ONE);
+    assert_eq!(password(&session, &id), "x4");
+}
+
+#[test]
+fn a_waiting_password_change_opens_with_either_password() {
+    for newer in [true, false] {
+        let d = disk();
+        let (mut desk, mut session, id) = start(&d);
+        let changed = session
+            .with_new_password(Some(ONE), TWO, kdf(2), w!())
+            .unwrap();
+        save_waiting(&d, &mut desk, &mut session, &changed);
+        assert_eq!(
+            desk.new_code(&session, TWO, w!()).err(),
+            Some(Error::NotInPlace)
+        );
+        drop(session);
+        desk.lock();
+        let d = restart(&d);
+        let mut desk = self::desk(&d);
+        assert_eq!(desk.retry().unwrap().0, Swap::NeedsPassword);
+        let copies = ready(&mut desk);
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0].place, Place::Pending);
+        let with = if newer { TWO } else { ONE };
+        let (n, opened) = desk.open_first(&copies, with, w!()).unwrap();
+        assert_eq!(n, usize::from(!newer));
+        let mut session = desk.enter(opened, &copies, false, NOW).unwrap();
+        assert!(desk.settled());
+        assert_eq!(password(&session, &id), "x1");
+        let changed = with_password(&session, &id, "x2");
+        saved(&mut desk, &mut session, &changed);
+        assert_eq!(ready(&mut desk).len(), 1);
+        // What was not chosen is still among the backups.
+        let other = if newer { ONE } else { TWO };
+        let backups = desk.backups().unwrap();
+        assert!(desk.open_first(&backups, other, w!()).is_ok());
+    }
+}
+
+#[test]
+fn drafts_survive_locking_and_a_new_password() {
+    let d = disk();
+    let (mut desk, session, id) = start(&d);
+    let mut drafts = DraftBox::new(desk.files());
+    let mine = draft(&session, id, "from the draft");
+    let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
+    // The disk is full at first.
+    d.set_full(true);
+    assert!(drafts.put(bytes, None).is_none());
+    assert!(!drafts.retry());
+    d.set_full(false);
+    assert!(drafts.retry());
+    desk.lock();
+
+    let mut session = unlock(&mut desk, ONE);
+    assert_eq!(drafts.load(&mut session, ONE, w!()), Ok(vec![]));
+    assert_eq!(session.drafts().count(), 1);
+    let changed = session
+        .with_new_password(Some(ONE), TWO, kdf(2), w!())
+        .unwrap();
+    let After::Done(again) = save_waiting(&d, &mut desk, &mut session, &changed) else {
+        panic!("not saved");
+    };
+    assert_eq!(again.len(), 1);
+    for (old, bytes) in again {
+        assert!(drafts.put(bytes, Some(old)).is_some());
+    }
+    assert_eq!(desk.files().drafts().unwrap().len(), 2);
+    drop(session);
+
+    // After a restart either file leads to the draft, once.
+    for (with, waits) in [(TWO, false), (ONE, true)] {
+        let d = restart(&d);
+        let mut desk = self::desk(&d);
+        let mut drafts = DraftBox::new(desk.files());
+        let copies = ready(&mut desk);
+        let (_, opened) = desk.open_first(&copies, with, w!()).unwrap();
+        let mut session = desk.enter(opened, &copies, false, NOW).unwrap();
+        let other = drafts.load(&mut session, with, w!()).unwrap();
+        assert_eq!(other.len(), usize::from(waits));
+        let all: Vec<_> = session.drafts().map(|(n, d)| (n.to_owned(), d)).collect();
+        assert_eq!(all.len(), 1);
+        drafts.tidy();
+        assert_eq!(desk.files().drafts().unwrap().len(), 1 + other.len());
+        let (name, mine) = &all[0];
+        let mut changed = session.vault().clone();
+        changed.apply_draft(mine, NOW).unwrap();
+        saved(&mut desk, &mut session, &changed);
+        session.drop_draft(name);
+        drafts.finish(name.clone());
+        drafts.tidy();
+        assert_eq!(desk.files().drafts().unwrap().len(), other.len());
+        assert_eq!(password(&session, &id), "from the draft");
+    }
+}
+
+fn new_code(desk: &mut Desk, session: &mut Session, password: &str) -> String {
+    let code = desk.new_code(session, password, w!()).unwrap();
+    let end = code.code[code.code.len() - 9..].to_lowercase();
+    let wrong = code.confirm(session, "AAAA-AAAA", NOW);
+    assert_eq!(wrong.err(), Some(Error::RecoveryCode));
+    let vault = code.confirm(session, &end, NOW).unwrap();
+    saved(desk, session, &vault);
+    desk.files().sync_second(NOW).unwrap();
+    desk.drop_earlier_codes(session, NOW);
+    code.code.to_string()
+}
+
+#[test]
+fn the_recovery_code_leads_to_a_new_password() {
+    let d = disk();
+    let (mut desk, mut session, id) = start(&d);
+    assert!(!desk.has_valid_code(&session, NOW));
+    let first = new_code(&mut desk, &mut session, ONE);
+    let code = new_code(&mut desk, &mut session, ONE);
+    assert!(desk.has_valid_code(&session, NOW));
+    let mut drafts = DraftBox::new(desk.files());
+    let bytes = session.lock(Some(&draft(&unlock(&mut desk, ONE), id, "draft")), w!());
+    drafts.put(bytes.unwrap().unwrap(), None).unwrap();
+    desk.lock();
+
+    let copies = ready(&mut desk);
+    // The file of the first code was removed when the second was confirmed.
+    assert!(desk.password_by_code(&copies, &first, w!()).is_err());
+    // The local recovery file is gone; the second location still has it.
+    for path in d.files() {
+        if path.starts_with("/r") && path.to_str().unwrap().contains("recovery-") {
+            d.delete(&path);
+        }
+    }
+    let found = desk.password_by_code(&copies, &code, w!()).unwrap();
+    let (_, opened) = desk.open_first(&copies, &found, w!()).unwrap();
+    let mut session = desk.enter(opened, &copies, true, NOW).unwrap();
+    assert!(session.must_change_password());
+    assert_eq!(drafts.load(&mut session, &found, w!()), Ok(vec![]));
+    assert!(desk.has_valid_code(&session, NOW));
+    let changed = with_password(&session, &id, "x2");
+    assert_eq!(
+        session.begin_save(&changed, w!()).err(),
+        Some(Error::NewPasswordFirst)
+    );
+    let weak = session.with_new_password(None, "12345678", kdf(3), w!());
+    assert!(matches!(weak.err(), Some(Error::WeakPassword(_))));
+    let changed = session.with_new_password(None, TWO, kdf(3), w!()).unwrap();
+    let (outcome, after) = save(&mut desk, &mut session, &changed);
+    assert_eq!(outcome, Outcome::Saved);
+    assert!(matches!(after, After::Done(again) if again.len() == 1));
+    assert!(!session.must_change_password());
+    assert!(!desk.has_valid_code(&session, NOW));
+
+    // The old code opens the backups of its time, until those are given up.
+    let old = desk.backups().unwrap();
+    let found = desk.password_by_code(&old, &code, w!()).unwrap();
+    assert!(desk.open_first(&old, &found, w!()).is_ok());
+    assert_eq!(desk.forget_old_periods(&session), Ok(0));
+    let left = desk.backups().unwrap();
+    assert!(!left.is_empty());
+    assert!(desk.open_first(&left, ONE, w!()).is_err());
+    assert!(desk.password_by_code(&left, &code, w!()).is_err());
+}
+
+#[test]
+fn a_changed_password_elsewhere_voids_the_code_but_keeps_its_file() {
+    let d = disk();
+    let (mut desk, mut session, id) = start(&d);
+    let code = new_code(&mut desk, &mut session, ONE);
+    drop(session);
+    elsewhere(&d, ONE, TWO, |_| {});
+    let mut session = unlock(&mut desk, TWO);
+    assert!(!desk.has_valid_code(&session, NOW));
+    // One save first, so that the new recovery file gets a period of its own.
+    let refused = desk.new_code(&session, TWO, w!());
+    assert_eq!(refused.err(), Some(Error::NotInPlace));
+    let same = session.vault().clone();
+    saved(&mut desk, &mut session, &same);
+    let new = new_code(&mut desk, &mut session, TWO);
+    let copies = ready(&mut desk);
+    assert_eq!(*desk.password_by_code(&copies, &new, w!()).unwrap(), TWO);
+    let backups = desk.backups().unwrap();
+    let old = desk.password_by_code(&backups, &code, w!()).unwrap();
+    let (_, opened) = desk.open_first(&backups, &old, w!()).unwrap();
+    assert_eq!(*opened.vault.field(&id, "Password").unwrap(), "x1");
+}
+
+#[test]
+fn without_a_main_file_a_backup_takes_its_place() {
+    for damaged in [false, true] {
+        let d = disk();
+        let (mut desk, mut session, id) = start(&d);
+        let changed = with_password(&session, &id, "x2");
+        saved(&mut desk, &mut session, &changed);
+        drop(session);
+        if damaged {
+            d.put(&main_path(), b"not a vault");
+            let copies = ready(&mut desk);
+            assert!(copies[0].file.is_err());
+            desk.set_damaged_aside(NOW).unwrap();
+        } else {
+            d.delete(&main_path());
+        }
+        let copies = choose(&mut desk);
+        assert!(copies.iter().all(|c| c.place == Place::Backup));
+        let (n, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
+        assert_eq!(n, 0);
+        let mut session = desk.enter(opened, &copies, false, NOW).unwrap();
+        assert!(session.must_save());
+        let same = session.vault().clone();
+        saved(&mut desk, &mut session, &same);
+        drop(session);
+        assert_eq!(password(&unlock(&mut desk, ONE), &id), "x2");
+    }
+}
+
+#[test]
+fn a_forgotten_new_password_leaves_the_old_period() {
+    let d = disk();
+    let (mut desk, mut session, id) = start(&d);
+    let changed = session
+        .with_new_password(Some(ONE), TWO, kdf(2), w!())
+        .unwrap();
+    saved_with_new_key(&mut desk, &mut session, &changed);
+    let changed = with_password(&session, &id, "newer");
+    saved(&mut desk, &mut session, &changed);
+    drop(session);
+    let mut seen = ready(&mut desk);
+    seen.extend(desk.backups().unwrap());
+    let (n, opened) = desk.open_first(&seen, ONE, w!()).unwrap();
+    assert_eq!(seen[n].place, Place::Backup);
+    let mut session = desk.enter(opened, &seen, false, NOW).unwrap();
+    let same = session.vault().clone();
+    saved(&mut desk, &mut session, &same);
+    assert_eq!(password(&unlock(&mut desk, ONE), &id), "x1");
+    let backups = desk.backups().unwrap();
+    let (_, opened) = desk.open_first(&backups, TWO, w!()).unwrap();
+    assert_eq!(*opened.vault.field(&id, "Password").unwrap(), "newer");
+}
+
+fn saved_with_new_key(desk: &mut Desk, session: &mut Session, changed: &Vault) {
+    let (outcome, after) = save(desk, session, changed);
+    assert_eq!(outcome, Outcome::Saved);
+    assert!(matches!(after, After::Done(_)));
+}
+
+#[test]
+fn an_older_file_is_pointed_out() {
+    let d = disk();
+    let (mut desk, mut session, id) = start(&d);
+    let old = d.get(&main_path()).unwrap();
+    let changed = with_password(&session, &id, "x2");
+    saved(&mut desk, &mut session, &changed);
+    drop(session);
+    d.put(&main_path(), &old);
+    let copies = ready(&mut desk);
+    let (_, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
+    assert_eq!(opened.notices.older_than, Some(2));
+    let mut session = desk.enter(opened, &copies, false, NOW).unwrap();
+    let changed = with_password(&session, &id, "x3");
+    saved(&mut desk, &mut session, &changed);
+    assert_eq!(session.vault().revision(), 3);
+}
+
+/// Every state a power cut at any moment of `act` can leave behind.
+fn cut_everywhere(prepare: impl Fn(&FakeDisk), act: impl Fn(&FakeDisk), check: impl Fn(&FakeDisk)) {
+    let base = disk();
+    prepare(&base);
+    let mut cuts = 0;
+    for n in 1.. {
+        let mut went_through = false;
+        for mode in [CrashMode::Before, CrashMode::Partial, CrashMode::After] {
+            let d = restart(&base);
+            d.crash_at(n, mode);
+            act(&d);
+            went_through |= !d.crashed();
+            for v in d.variants() {
+                check(&d.reboot(v));
+                cuts += 1;
+            }
+        }
+        if went_through {
+            break;
+        }
+    }
+    assert!(cuts > 100, "{cuts}");
+}
+
+/// Opens whatever is there with one of the passwords, choosing the newest if
+/// asked, and proves that it can be saved again.
+fn open_any(d: &FakeDisk, passwords: &[&str]) -> (Session, bool) {
+    let mut desk = desk(d);
+    let (copies, asked) = match desk.look().unwrap() {
+        Look::New => panic!("the vault is gone"),
+        Look::Ready(c) => (c, false),
+        Look::Choose(c) => (c, true),
+    };
+    let mut found: Option<Opened> = None;
+    for password in passwords {
+        for copy in &copies {
+            if let Ok(o) = desk.open(copy, password, w!()) {
+                let newer = |f: &Opened| f.vault.revision() < o.vault.revision();
+                if found.as_ref().is_none_or(newer) {
+                    found = Some(o);
+                }
+            }
+        }
+    }
+    let found = found.expect("no password opens anything");
+    let mut session = desk.enter(found, &copies, false, NOW).unwrap();
+    let same = session.vault().clone();
+    let (outcome, _) = save(&mut desk, &mut session, &same);
+    assert_eq!(outcome, Outcome::Saved);
+    (session, asked)
+}
+
+fn first_id(session: &Session) -> Id {
+    session.vault().entries()[0].id
+}
+
+#[test]
+fn a_power_cut_while_saving_leaves_old_or_new() {
+    let reported = std::cell::Cell::new(false);
+    cut_everywhere(
+        |d| drop(start(d)),
+        |d| {
+            reported.set(false);
+            let mut desk = desk(d);
+            let Ok(Look::Ready(copies)) = desk.look() else {
+                return;
+            };
+            let (_, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
+            let Ok(mut session) = desk.enter(opened, &copies, false, NOW) else {
+                return;
+            };
+            let changed = with_password(&session, &first_id(&session), "x2");
+            let after = save(&mut desk, &mut session, &changed).1;
+            reported.set(matches!(after, After::Done(_)));
+        },
+        |d| {
+            let (session, _) = open_any(d, &[ONE]);
+            let now = password(&session, &first_id(&session));
+            assert!(now == "x2" || (now == "x1" && !reported.get()), "{now}");
+        },
+    );
+}
+
+#[test]
+fn a_power_cut_while_changing_the_password_leaves_one_that_works() {
+    cut_everywhere(
+        |d| {
+            let (desk, session, id) = start(d);
+            let mine = draft(&session, id, "draft");
+            let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
+            DraftBox::new(desk.files()).put(bytes, None).unwrap();
+        },
+        |d| {
+            let mut desk = desk(d);
+            let mut drafts = DraftBox::new(desk.files());
+            let Ok(Look::Ready(copies)) = desk.look() else {
+                return;
+            };
+            let (_, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
+            let Ok(mut session) = desk.enter(opened, &copies, false, NOW) else {
+                return;
+            };
+            if drafts.load(&mut session, ONE, w!()).is_err() {
+                return;
+            }
+            let new = session.with_new_password(Some(ONE), TWO, kdf(2), w!());
+            if let (_, After::Done(again)) = save(&mut desk, &mut session, &new.unwrap()) {
+                for (old, bytes) in again {
+                    drafts.put(bytes, Some(old));
+                }
+                if desk.settled() {
+                    drafts.tidy();
+                }
+            }
+        },
+        |d| {
+            let (session, _) = open_any(d, &[ONE, TWO]);
+            assert_eq!(password(&session, &first_id(&session)), "x1");
+            // The draft opens with one of the two as well.
+            let mut session = session;
+            let desk = desk(d);
+            let opens = [ONE, TWO].iter().any(|p| {
+                let mut drafts = DraftBox::new(desk.files());
+                drafts.load(&mut session, p, w!()).unwrap();
+                session
+                    .drafts()
+                    .any(|(_, d)| d.fields.iter().any(|f| *f.value == "draft"))
+            });
+            assert!(opens);
+        },
+    );
+}
+
+#[test]
+fn a_power_cut_while_making_a_code_never_shows_a_dead_one() {
+    let codes = std::cell::RefCell::new(String::new());
+    let codes = &codes;
+    cut_everywhere(
+        |d| {
+            let (mut desk, mut session, _) = start(d);
+            new_code(&mut desk, &mut session, ONE);
+        },
+        |d| {
+            codes.borrow_mut().clear();
+            let mut desk = desk(d);
+            let Ok(Look::Ready(copies)) = desk.look() else {
+                return;
+            };
+            let (_, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
+            let Ok(mut session) = desk.enter(opened, &copies, false, NOW) else {
+                return;
+            };
+            let Ok(code) = desk.new_code(&session, ONE, w!()) else {
+                return;
+            };
+            *codes.borrow_mut() = code.code.to_string();
+            let end = &code.code[code.code.len() - 9..];
+            let vault = code.confirm(&session, end, NOW).unwrap();
+            if save(&mut desk, &mut session, &vault).0 == Outcome::Saved {
+                desk.drop_earlier_codes(&session, NOW);
+            }
+        },
+        |d| {
+            let (session, _) = open_any(d, &[ONE]);
+            let mut desk = desk(d);
+            let copies = ready(&mut desk);
+            // The paper in hand works as soon as it exists.
+            let code = codes.borrow();
+            if !code.is_empty() {
+                assert_eq!(*desk.password_by_code(&copies, &code, w!()).unwrap(), ONE);
+            }
+            assert!(desk.has_valid_code(&session, NOW));
+        },
+    );
+}

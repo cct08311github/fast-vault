@@ -1,0 +1,126 @@
+//! Unfinished edits: written when the vault locks, offered when it opens.
+
+use vault_core::kdbx::Locked;
+use vault_core::kdf::CompositeKey;
+use vault_core::meta;
+use vault_store::{Files, KeyId};
+use zeroize::Zeroizing;
+
+use crate::{Result, Session, World};
+
+/// Draft files on their way in and out. Works beside the [`crate::Desk`], so
+/// that a draft never waits for a slow save.
+pub struct DraftBox<'a> {
+    files: Files<'a>,
+    /// Not on disk yet, with the older file each one replaces.
+    unwritten: Vec<(Zeroizing<Vec<u8>>, Option<String>)>,
+    /// To be removed once the main file holds what they led to.
+    done: Vec<String>,
+}
+
+/// A draft the password did not open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherDraft {
+    pub name: String,
+    /// The password period it needs, if the header is readable.
+    pub key_id: Option<KeyId>,
+}
+
+impl<'a> DraftBox<'a> {
+    pub fn new(files: Files<'a>) -> Self {
+        Self {
+            files,
+            unwritten: Vec::new(),
+            done: Vec::new(),
+        }
+    }
+
+    /// Writes a draft and returns its name, or keeps the bytes for
+    /// [`DraftBox::retry`]. The file it replaces goes only after that.
+    pub fn put(&mut self, bytes: Zeroizing<Vec<u8>>, replaces: Option<String>) -> Option<String> {
+        match self.files.store_draft(bytes.to_vec()) {
+            Ok(name) => {
+                self.done.extend(replaces);
+                Some(name)
+            }
+            Err(_) => {
+                self.unwritten.push((bytes, replaces));
+                None
+            }
+        }
+    }
+
+    /// Tries again what could not be written: every ten seconds, and before
+    /// sleep, sign-out and exit. True if nothing is left.
+    pub fn retry(&mut self) -> bool {
+        for (bytes, replaces) in std::mem::take(&mut self.unwritten) {
+            self.put(bytes, replaces);
+        }
+        self.unwritten.is_empty()
+    }
+
+    /// The draft was applied and saved, or the user discarded it.
+    pub fn finish(&mut self, name: String) {
+        self.done.push(name);
+    }
+
+    /// Removes finished drafts. Only while nothing waits to be put in place
+    /// ([`crate::Desk::settled`]), because until then the old content may
+    /// still be chosen.
+    pub fn tidy(&mut self) {
+        self.done.retain(|name| {
+            use vault_store::{Error, disk::DiskError};
+            let gone = self.files.remove_draft(name);
+            !matches!(gone, Ok(()) | Err(Error::Disk(DiskError::NotFound)))
+        });
+    }
+
+    /// Opens the drafts on disk while the password is still at hand. They
+    /// stay with the session, encrypted in memory; those it cannot open are
+    /// returned.
+    pub fn load(
+        &mut self,
+        session: &mut Session,
+        password: &str,
+        world: &mut World,
+    ) -> Result<Vec<OtherDraft>> {
+        let password = CompositeKey::from_password(password);
+        let key_id = session.vault().key_id()?;
+        let (mut open, mut other) = (Vec::new(), Vec::new());
+        for name in self.files.drafts()? {
+            if self.done.contains(&name) {
+                continue;
+            }
+            let bytes = self.files.read_draft(&name).unwrap_or_default();
+            let vault = session.vault();
+            match vault.open_draft(&bytes, Some(&password), world.physical_memory, world.rng) {
+                Ok(draft) => open.push((name, draft)),
+                Err(_) => {
+                    let file = Locked::parse(&bytes).ok();
+                    let key_id = file.and_then(|f| meta::key_id(f.public_data()));
+                    other.push(OtherDraft { name, key_id });
+                }
+            }
+        }
+        // Written again after a change of password that has gone through.
+        let current = open.iter().filter(|(_, d)| d.key_id == Some(key_id));
+        let replaced: Vec<String> = current.filter_map(|(_, d)| d.replaces.clone()).collect();
+        open.retain(|(name, _)| !replaced.contains(name));
+        other.retain(|d| !replaced.contains(&d.name));
+        self.done.extend(replaced);
+        session.drafts = open;
+        Ok(other)
+    }
+}
+
+impl Session {
+    /// Names of the drafts it has opened, with the entry each one changes.
+    pub fn drafts(&self) -> impl Iterator<Item = (&str, vault_core::sidefile::Draft)> {
+        self.drafts.iter().map(|(n, d)| (n.as_str(), d.draft()))
+    }
+
+    /// Forgets a draft that was applied or discarded.
+    pub fn drop_draft(&mut self, name: &str) {
+        self.drafts.retain(|(n, _)| n != name);
+    }
+}

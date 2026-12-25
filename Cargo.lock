@@ -1026,6 +1026,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vault-flow"
+version = "0.1.0"
+dependencies = [
+ "base64ct",
+ "serde_json",
+ "sha2",
+ "vault-core",
+ "vault-store",
+ "zeroize",
+]
+
+[[package]]
 name = "vault-store"
 version = "0.1.0"
 dependencies = [

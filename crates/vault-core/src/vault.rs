@@ -258,6 +258,15 @@ impl Vault {
         &self.key
     }
 
+    /// Same key, salt and parameters as `other`.
+    pub fn has_key_of(&self, other: &Self) -> bool {
+        self.db.kdf == other.db.kdf && self.key.same(&other.key)
+    }
+
+    pub fn vault_id(&self) -> Result<Id> {
+        self.db.vault_id().ok_or(Error::SelfCheck)
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
