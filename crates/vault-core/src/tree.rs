@@ -336,6 +336,17 @@ impl Database {
     }
 
     /// Opens one field.
+    /// The group an entry is in, and whether that is in the recycle bin.
+    pub(crate) fn place(&self, id: &Id) -> Option<(Option<Id>, bool)> {
+        let mut found = None;
+        self.visit(&mut |e, group, in_bin| {
+            if is(e, "Entry") && id_of(e, "UUID") == Some(*id) {
+                found = Some((group.and_then(|g| id_of(g, "UUID")), in_bin));
+            }
+        });
+        found
+    }
+
     pub fn field(&self, entry: &Id, name: &str) -> Option<Zeroizing<String>> {
         field(self.entry(entry)?, name).map(|v| open(v, &self.sealer))
     }

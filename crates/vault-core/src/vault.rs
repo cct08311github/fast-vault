@@ -55,6 +55,19 @@ pub struct Vault {
     read_only: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Gone,
+    Added,
+    Different,
+}
+
+pub struct Change {
+    pub id: Id,
+    pub title: Zeroizing<String>,
+    pub kind: ChangeKind,
+}
+
 /// A finished save, read back and compared.
 pub struct Prepared {
     pub bytes: Zeroizing<Vec<u8>>,
@@ -223,7 +236,8 @@ impl Vault {
         })
     }
 
-    fn grants_digest(&self) -> Result<[u8; 32]> {
+    /// The check value of the grants, for the `state` file.
+    pub fn grants_digest(&self) -> Result<[u8; 32]> {
         let version_key = self.db.version_key().ok_or(Error::SelfCheck)?;
         let grants = self.db.grants().ok_or(Error::SelfCheck)?;
         Ok(grant::digest(&version_key, &grants))
@@ -337,6 +351,74 @@ impl Vault {
 
     pub fn public_data(&self) -> Option<&VariantDict> {
         self.db.public_data.as_ref()
+    }
+
+    /// Opens another file to look at or to take from, such as a backup. One
+    /// that was written with the present key needs no password.
+    pub fn open_other(
+        &self,
+        file: &Locked,
+        password: Option<&CompositeKey>,
+        physical_memory: u64,
+        rng: &mut dyn Random,
+    ) -> Result<Self> {
+        let key = match password {
+            _ if *file.kdf() == self.db.kdf => self.key.clone(),
+            Some(password) => file.kdf().derive(password, physical_memory)?,
+            None => return Err(Error::WrongPassword),
+        };
+        let db = file.open(&key, rng)?;
+        db.check_shape()?;
+        let read_only = db.has_id_problem();
+        Ok(Self {
+            db,
+            key,
+            seen: 0,
+            read_only,
+        })
+    }
+
+    /// How the contents differ, for the user to decide by (design 7.2).
+    pub fn changes_to(&self, other: &Self) -> Vec<Change> {
+        let (mine, theirs) = (self.entries(), other.entries());
+        let ids = |all: &[EntryInfo]| all.iter().map(|e| e.id).collect::<BTreeSet<_>>();
+        let (my_ids, their_ids) = (ids(&mine), ids(&theirs));
+        let change = |e: &EntryInfo, kind| Change {
+            id: e.id,
+            title: e.title.clone(),
+            kind,
+        };
+        let gone = mine.iter().filter(|e| !their_ids.contains(&e.id));
+        let gone = gone.map(|e| change(e, ChangeKind::Gone));
+        let other_ones = theirs.iter().filter_map(|e| {
+            if !my_ids.contains(&e.id) {
+                Some(change(e, ChangeKind::Added))
+            } else if !self.same_entry(other, &e.id) {
+                Some(change(e, ChangeKind::Different))
+            } else {
+                None
+            }
+        });
+        gone.chain(other_ones).collect()
+    }
+
+    /// Whether fields, attachments and place of an entry are the same.
+    pub fn same_entry(&self, other: &Self, id: &Id) -> bool {
+        let fields = |v: &Self| {
+            let names = v.field_names(id).into_iter();
+            names
+                .map(|(name, _)| (name.clone(), v.field(id, &name)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let files = |v: &Self| {
+            let names = v.attachment_names(id).into_iter();
+            names
+                .map(|name| (name.clone(), v.attachment(id, &name)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        self.db.place(id) == other.db.place(id)
+            && fields(self) == fields(other)
+            && files(self) == files(other)
     }
 
     /// Takes over the contents of `other`, such as a backup, and nothing of

@@ -11,6 +11,7 @@ use crate::random::Random;
 use crate::seal::Sealer;
 use crate::tree::{FieldEdit, new_id};
 use crate::vault::{Vault, skeleton};
+use crate::xml::is_xml_char;
 
 const REPLACES: &str = "FastVault.Replaces";
 
@@ -62,7 +63,9 @@ impl Vault {
         if let Some(name) = replaces {
             db.put(REPLACES, name, now)?;
         }
-        let edits: Vec<FieldEdit> = draft.fields.iter().map(DraftField::edit).collect();
+        // Locking must not lose an edit over a character no file can hold.
+        let fields: Vec<DraftField> = draft.fields.iter().map(DraftField::storable).collect();
+        let edits: Vec<FieldEdit> = fields.iter().map(DraftField::edit).collect();
         db.add_entry(&draft.group, &draft.entry, &edits, now)?;
         let bytes = db.write(self.key(), rng)?;
         let again = Locked::parse(&bytes)?.open(self.key(), rng)?;
@@ -91,25 +94,12 @@ impl Vault {
         let [entry] = &db.entries()[..] else {
             return Err(Error::Damaged("draft"));
         };
-        let field = |(name, protected): (String, bool)| {
-            let value = db.field(&entry.id, &name)?;
-            Some(DraftField {
-                name,
-                value,
-                protected,
-            })
-        };
         Ok(OpenDraft {
-            draft: Draft {
-                entry: entry.id,
-                group: entry.group,
-                fields: db
-                    .field_names(&entry.id)
-                    .into_iter()
-                    .filter_map(field)
-                    .collect(),
-            },
+            entry: entry.id,
+            group: entry.group,
+            key_id: db.key_id(),
             replaces: db.get(REPLACES).map(|s| s.to_string()),
+            db,
         })
     }
 
@@ -150,6 +140,15 @@ pub struct DraftField {
 }
 
 impl DraftField {
+    fn storable(&self) -> Self {
+        let keep = |text: &str| text.chars().filter(|c| is_xml_char(*c)).collect();
+        Self {
+            name: keep(&self.name),
+            value: Zeroizing::new(keep(&self.value)),
+            protected: self.protected,
+        }
+    }
+
     fn edit(&self) -> FieldEdit<'_> {
         FieldEdit {
             name: &self.name,
@@ -159,10 +158,34 @@ impl DraftField {
     }
 }
 
+/// A decrypted draft, sealed in memory like the vault itself.
 pub struct OpenDraft {
-    pub draft: Draft,
+    db: Database,
+    pub entry: Id,
+    pub group: Id,
+    /// The period it was written in.
+    pub key_id: Option<Id>,
     /// The older draft file this one makes unnecessary.
     pub replaces: Option<String>,
+}
+
+impl OpenDraft {
+    pub fn draft(&self) -> Draft {
+        let names = self.db.field_names(&self.entry).into_iter();
+        let field = |(name, protected): (String, bool)| {
+            let value = self.db.field(&self.entry, &name)?;
+            Some(DraftField {
+                name,
+                value,
+                protected,
+            })
+        };
+        Draft {
+            entry: self.entry,
+            group: self.group,
+            fields: names.filter_map(field).collect(),
+        }
+    }
 }
 
 fn field<'a>(name: &'a str, value: &'a str) -> FieldEdit<'a> {

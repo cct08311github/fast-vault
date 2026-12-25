@@ -628,14 +628,14 @@ fn a_draft_comes_back_after_locking() {
     let (mut vault, _) = unlock(&saved.bytes, "one", Some(&known(&saved)));
     let open = vault.open_draft(&bytes, None, RAM, rng).unwrap();
     assert_eq!(open.replaces, None);
-    vault.apply_draft(&open.draft, NOW).unwrap();
+    vault.apply_draft(&open.draft(), NOW).unwrap();
     assert_eq!(password(&vault, &id), "x2");
     assert_eq!(*vault.field(&id, "Notes").unwrap(), "");
     assert_eq!(vault.entries().len(), 1);
 
     // Its entry is gone: added again, in the same group.
     vault.delete(&id, NOW).unwrap();
-    vault.apply_draft(&open.draft, NOW).unwrap();
+    vault.apply_draft(&open.draft(), NOW).unwrap();
     assert_eq!(password(&vault, &id), "x2");
 
     // After a new password it needs the old one, and is then replaced.
@@ -651,11 +651,11 @@ fn a_draft_comes_back_after_locking() {
         with(Some("two"), &bytes).err(),
         Some(Error::WrongKeyOrDamaged)
     );
-    let old = with(Some("one"), &bytes).unwrap().draft;
+    let old = with(Some("one"), &bytes).unwrap().draft();
     let new = vault.draft_file(&old, Some("old.kdbx"), NOW, rng).unwrap();
     let again = with(None, &new).unwrap();
     assert_eq!(again.replaces.as_deref(), Some("old.kdbx"));
-    let fields = again.draft.fields;
+    let fields = again.draft().fields;
     let password = fields.iter().find(|f| f.name == "Password").unwrap();
     assert_eq!(*password.value, "x2");
 }
@@ -839,4 +839,46 @@ fn attachments_can_be_added_replaced_and_removed() {
     vault.delete(&a, NOW).unwrap();
     let db = raw(&prepare(&vault).bytes, "one");
     assert!(db.binaries.is_empty());
+}
+
+#[test]
+fn changes_name_what_would_go_and_come() {
+    let mut vault = create();
+    let a = add(&mut vault, "a", "x1");
+    let b = add(&mut vault, "b", "x2");
+    let same = add(&mut vault, "same", "x3");
+    let old = prepare(&vault);
+    vault.edit_entry(&a, &[set("Password", "x9")], NOW).unwrap();
+    vault.delete(&b, NOW).unwrap();
+    let c = add(&mut vault, "c", "x4");
+    let file = Locked::parse(&old.bytes).unwrap();
+    let rng = &mut SystemRandom;
+    let backup = vault.open_other(&file, None, RAM, rng).unwrap();
+    let changes = vault.changes_to(&backup);
+    let all: Vec<_> = changes.iter().map(|c| (c.id, c.kind)).collect();
+    use vault_core::vault::ChangeKind::{Added, Different, Gone};
+    assert_eq!(all, [(c, Gone), (a, Different), (b, Added)]);
+    assert!(vault.same_entry(&backup, &same));
+
+    vault
+        .change_password(&pw("two"), kdf(2), RAM, NOW, rng)
+        .unwrap();
+    let locked = vault.open_other(&file, None, RAM, rng).err();
+    assert_eq!(locked, Some(Error::WrongPassword));
+    assert!(vault.open_other(&file, Some(&pw("one")), RAM, rng).is_ok());
+}
+
+#[test]
+fn a_draft_with_an_impossible_character_is_still_kept() {
+    let vault = create();
+    let id = Vault::new_id(&mut SystemRandom).unwrap();
+    let mine = draft(&vault, id, &[("Title", "a\u{1}b"), ("Password", "x2")]);
+    let bytes = vault
+        .draft_file(&mine, None, NOW, &mut SystemRandom)
+        .unwrap();
+    let open = vault
+        .open_draft(&bytes, None, RAM, &mut SystemRandom)
+        .unwrap();
+    let draft = open.draft();
+    assert!(draft.fields.iter().any(|f| *f.value == "ab"));
 }

@@ -108,6 +108,11 @@ impl<'a> Files<'a> {
         self.disk.read(path, MAX_FILE)
     }
 
+    /// One of the files named by [`Store::startup`] or [`Files::backups`].
+    pub fn read_copy(&self, path: &Path) -> Result<Vec<u8>, Error> {
+        Ok(self.read(path)?)
+    }
+
     /// A folder that was never created is empty.
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError> {
         match self.disk.list(dir) {

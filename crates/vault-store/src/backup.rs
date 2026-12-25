@@ -92,6 +92,79 @@ impl Files<'_> {
         self.put_in_period(key_id, &names::recovery_name(now)?, bytes)
     }
 
+    /// The recovery files of one period, the local ones first. Places that
+    /// cannot be reached are left out.
+    pub fn recoveries(&self, key_id: &KeyId) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        for dir in self.period_everywhere(key_id) {
+            for item in self.list(&dir).unwrap_or_default() {
+                let path = dir.join(&item.name);
+                if !item.is_dir
+                    && names::is_recovery(&item.name)
+                    && let Ok(bytes) = self.read(&path)
+                {
+                    found.push((path, bytes));
+                }
+            }
+        }
+        found
+    }
+
+    fn period_everywhere(&self, key_id: &KeyId) -> Vec<PathBuf> {
+        let local = self.layout.period(key_id);
+        let name = local.file_name().map(PathBuf::from).unwrap_or_default();
+        let second = self.layout.second.iter().map(|s| s.join(&name));
+        std::iter::once(local.clone()).chain(second).collect()
+    }
+
+    /// Whether this recovery file is there, fetching it from the second
+    /// location if only that has it.
+    pub fn has_recovery(&self, key_id: &KeyId, wanted: &Hash, now: i64) -> bool {
+        let local = self.layout.period(key_id);
+        let found = self.recoveries(key_id).into_iter();
+        let mut found = found.filter(|(_, bytes)| hash(bytes) == *wanted);
+        let Some((path, bytes)) = found.next() else {
+            return false;
+        };
+        path.starts_with(&local) || self.write_recovery(key_id, now, &bytes).is_ok()
+    }
+
+    /// Removes the other recovery files of the period, in each place that
+    /// holds a good copy of the one to keep.
+    pub fn keep_one_recovery(&self, key_id: &KeyId, wanted: &Hash) {
+        let all = self.recoveries(key_id);
+        for dir in self.period_everywhere(key_id) {
+            let here = || all.iter().filter(|(path, _)| path.starts_with(&dir));
+            if here().any(|(_, bytes)| hash(bytes) == *wanted) {
+                for (path, _) in here().filter(|(_, bytes)| hash(bytes) != *wanted) {
+                    let _ = self.disk.remove(path);
+                }
+            }
+        }
+    }
+
+    /// Removes the backups and recovery files of every other period, only on
+    /// the user's word. Returns how many could not be removed; an unreachable
+    /// second location is an error.
+    pub fn remove_other_periods(&self, keep: &KeyId) -> Result<usize, Error> {
+        let mut left = 0;
+        let roots = std::iter::once(self.layout.backups()).chain(self.layout.second.clone());
+        for root in roots {
+            if self.layout.second.as_ref() == Some(&root) {
+                // Missing is not the same as empty here.
+                self.disk.list(&root)?;
+            }
+            let kept = self.layout.period(keep);
+            for backup in self.backups(&root)? {
+                let period = backup.path.parent().and_then(Path::file_name);
+                if period != kept.file_name() && self.disk.remove(&backup.path).is_err() {
+                    left += 1;
+                }
+            }
+        }
+        Ok(left)
+    }
+
     /// Our files in the period folders under `root`.
     pub fn backups(&self, root: &Path) -> Result<Vec<Backup>, Error> {
         let mut found = Vec::new();
