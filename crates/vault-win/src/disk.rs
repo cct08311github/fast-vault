@@ -12,7 +12,7 @@ use std::time::Duration;
 use vault_store::disk::{DirItem, Disk, DiskError};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_LOCK_VIOLATION,
-    ERROR_SHARING_VIOLATION, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, GENERIC_WRITE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL,
@@ -42,7 +42,12 @@ fn is(e: &io::Error, codes: &[u32]) -> bool {
 }
 
 fn occupied(e: &io::Error) -> bool {
-    is(e, &[ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION])
+    let codes = [
+        ERROR_SHARING_VIOLATION,
+        ERROR_LOCK_VIOLATION,
+        ERROR_USER_MAPPED_FILE,
+    ];
+    is(e, &codes)
 }
 
 fn told(e: io::Error) -> DiskError {
@@ -96,17 +101,22 @@ fn no_link(about: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens the file itself, not what a link of that name leads to. Others may
-/// read or move it meanwhile, but not write.
-fn open(path: &Path, write: bool) -> io::Result<(File, Metadata)> {
-    let file = OpenOptions::new()
-        .read(!write)
+/// Opens a file; others may read or move it meanwhile, but not write. One of
+/// `ours` may be no link. Elsewhere it may: that is also how a folder that is
+/// kept in the cloud marks its files.
+fn open(path: &Path, write: bool, ours: bool) -> io::Result<(File, Metadata)> {
+    let mut how = OpenOptions::new();
+    how.read(!write)
         .write(write)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    if ours {
+        how.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = how.open(path)?;
     let about = file.metadata()?;
-    no_link(&about)?;
+    if ours {
+        no_link(&about)?;
+    }
     Ok((file, about))
 }
 
@@ -119,6 +129,10 @@ fn move_file(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
 impl WinDisk {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    fn is_ours(&self, path: &Path) -> bool {
+        path.starts_with(&self.root)
     }
 
     fn create(path: &Path, private: bool) -> io::Result<File> {
@@ -154,7 +168,7 @@ impl WinDisk {
     }
 
     fn make_dir(&self, path: &Path) -> io::Result<()> {
-        if !path.starts_with(&self.root) {
+        if !self.is_ours(path) {
             return fs::create_dir_all(path);
         }
         if let Some(parent) = path.parent() {
@@ -180,7 +194,7 @@ impl WinDisk {
 
 impl Disk for WinDisk {
     fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
-        let (file, about) = open(path, false).map_err(told)?;
+        let (file, about) = open(path, false, self.is_ours(path)).map_err(told)?;
         if about.len() > max {
             return Err(DiskError::TooLarge);
         }
@@ -195,8 +209,9 @@ impl Disk for WinDisk {
     }
 
     fn create_new(&self, path: &Path, bytes: &[u8]) -> Result<(), DiskError> {
-        let ours = path.starts_with(&self.root);
-        let written = Self::create(path, ours).map_err(told)?.write_all(bytes);
+        let written = Self::create(path, self.is_ours(path))
+            .map_err(told)?
+            .write_all(bytes);
         written.map_err(|e| {
             let _ = fs::remove_file(path);
             told(e)
@@ -208,7 +223,7 @@ impl Disk for WinDisk {
         patiently(|| {
             // Only opening is worth another try: a failed flush may have lost
             // what it was to write, and a second one would not say so.
-            let (file, _) = open(path, true)?;
+            let (file, _) = open(path, true, self.is_ours(path))?;
             synced = file.sync_all();
             Ok(())
         })
@@ -229,7 +244,7 @@ impl Disk for WinDisk {
     }
 
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError> {
-        if dir.starts_with(&self.root) {
+        if self.is_ours(dir) {
             let about = fs::symlink_metadata(dir).map_err(told)?;
             no_link(&about).map_err(told)?;
         }

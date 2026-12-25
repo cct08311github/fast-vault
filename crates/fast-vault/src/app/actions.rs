@@ -43,6 +43,20 @@ impl App {
         if self.busy.is_some() && act != Act::Lock || self.quitting && act != Act::DropDrafts {
             return;
         }
+        // Until there is a new password nothing else is allowed.
+        let forced = matches!(self.page, Page::Password { forced: true });
+        let allowed = matches!(
+            act,
+            Act::NewPassword
+                | Act::SuggestPassword
+                | Act::Lock
+                | Act::Cancel
+                | Act::Back
+                | Act::DropDrafts
+        );
+        if self.session.is_some() && forced && !allowed {
+            return;
+        }
         self.problem = None;
         match act {
             Act::Look | Act::LookPast => {
@@ -80,7 +94,7 @@ impl App {
                 if self.typed(Slot::Password).is_empty() {
                     return self.fault(Slot::Password, "請先輸入復原碼，再選復原檔");
                 }
-                self.wants.push(Want::Browse(Browse::Recovery));
+                self.browse(Browse::Recovery);
             }
             Act::Copies => match &self.screen {
                 Screen::Gate { copies, .. } => {
@@ -111,7 +125,12 @@ impl App {
             }
             Act::Edit => {
                 if let Some(id) = self.selected() {
-                    self.edit_entry(id);
+                    let vault = self.vault();
+                    if vault.is_some_and(|v| v.entries().iter().any(|e| e.id == id && e.in_bin)) {
+                        self.say("這個項目在回收筒裡，請先移回清單再編輯");
+                    } else {
+                        self.edit_entry(id);
+                    }
                 }
             }
             Act::CopyField(field) => self.copy(field),
@@ -138,15 +157,14 @@ impl App {
                 } = self.page
                 {
                     let now = self.now.secs;
-                    self.change("已還原成那一版", |v, _| {
+                    self.change(Then::Leave("已還原成那一版"), |v, _| {
                         v.restore_version(&entry, n, now)
                     });
-                    self.go(Page::Entry);
                 }
             }
             Act::Attach => {
                 if let Some(id) = self.selected() {
-                    self.wants.push(Want::Browse(Browse::Attachment(id)));
+                    self.browse(Browse::Attachment(id));
                 }
             }
             Act::SaveAttachment(n) => {
@@ -160,23 +178,28 @@ impl App {
             Act::RemoveAttachment(n) => {
                 if let Some(id) = self.selected() {
                     let now = self.now.secs;
-                    self.change("附件已移除，舊版本裡還有", |vault, _| {
-                        let names = vault.attachment_names(&id);
-                        let name = names.get(n).ok_or(VaultError::NotFound)?;
-                        vault.remove_attachment(&id, name, now)
-                    });
+                    self.change(
+                        Then::Said("附件已移除，舊版本裡還有"),
+                        |vault, _| {
+                            let names = vault.attachment_names(&id);
+                            let name = names.get(n).ok_or(VaultError::NotFound)?;
+                            vault.remove_attachment(&id, name, now)
+                        },
+                    );
                 }
             }
             Act::ToBin => {
                 if let Some(id) = self.selected() {
                     let now = self.now.secs;
-                    self.change("已移到回收筒", |v, rng| v.recycle(&id, now, rng));
+                    self.change(Then::Said("已移到回收筒"), |v, rng| {
+                        v.recycle(&id, now, rng)
+                    });
                 }
             }
             Act::FromBin => {
                 if let Some(id) = self.selected() {
                     let now = self.now.secs;
-                    self.change("已移回", |vault, _| {
+                    self.change(Then::Said("已移回"), |vault, _| {
                         let groups = vault.groups();
                         let top = groups.first().ok_or(VaultError::NotFound)?.id;
                         vault.move_to(&id, &top, now)
@@ -186,9 +209,10 @@ impl App {
             Act::DeleteForever => {
                 if let Some(id) = self.selected() {
                     let now = self.now.secs;
-                    self.change("已永久刪除，較早的備份裡還有", |v, _| {
-                        v.delete(&id, now)
-                    });
+                    self.change(
+                        Then::Said("已永久刪除，較早的備份裡還有"),
+                        |v, _| v.delete(&id, now),
+                    );
                 }
             }
             Act::Save => match &self.page {
@@ -214,9 +238,8 @@ impl App {
                 };
                 match code.confirm(session, self.typed(Slot::CodeEnd), self.now.secs) {
                     Ok(vault) => {
-                        self.go(Page::Entry);
                         self.code_ok = None;
-                        self.save(vault, Then::Said("復原碼已生效"));
+                        self.save(vault, Then::Leave("復原碼已生效"));
                     }
                     Err(_) => self.fault(Slot::CodeEnd, "和畫面上的不一樣，請照紙上再輸入一次"),
                 }
@@ -254,8 +277,17 @@ impl App {
                     self.open_other(from, None);
                 }
             }
+            Act::OpenOther => {
+                let password = self.secret(Slot::Password);
+                if password.is_empty() {
+                    return self.fault(Slot::Password, "請先輸入");
+                }
+                if let Page::Other { from, .. } = &self.page {
+                    self.open_other(from.clone(), Some(password));
+                }
+            }
             Act::Restore => self.restore(),
-            Act::ImportFile => self.wants.push(Want::Browse(Browse::Import)),
+            Act::ImportFile => self.browse(Browse::Import),
             Act::ImportEncoding(encoding) => {
                 if let Page::Import(page) = &self.page {
                     let columns = page.columns.clone();
@@ -294,7 +326,7 @@ impl App {
                     self.wait("正在刪除舊的備份…", FileJob::ForgetOld(work));
                 }
             }
-            Act::PickSecond => self.wants.push(Want::Browse(Browse::Second)),
+            Act::PickSecond => self.browse(Browse::Second),
             Act::NoSecond => self.set_second(None),
             Act::Idle(up) => self.adjust(|s| s.step_idle(up)),
             Act::Unused(up) => self.adjust(|s| s.step_unused(up)),
@@ -318,8 +350,9 @@ impl App {
                 self.go(Page::Password { forced: true });
             }
             Act::Repair => {
-                self.change("已修復，可以編輯了", |v, rng| v.repair(rng));
-                self.notices.read_only = false;
+                self.change(Then::Said("已修復，可以編輯了"), |v, rng| {
+                    v.repair(rng)
+                });
             }
             Act::RenameGroup => {
                 if let Page::Group(id) = self.page {
@@ -327,24 +360,26 @@ impl App {
                     if name.trim().is_empty() {
                         return self.fault(Slot::GroupName, "請輸入名稱");
                     }
-                    self.change("群組已改名", |v, _| {
+                    self.change(Then::Leave("群組已改名"), |v, _| {
                         v.rename_group(&id, name.trim(), now)
                     });
-                    self.go(Page::Entry);
                 }
             }
             Act::BinGroup => {
                 if let Page::Group(id) = self.page {
                     let now = self.now.secs;
                     self.group = None;
-                    self.change("群組與裡面的項目都移到回收筒了", |v, rng| {
-                        v.recycle(&id, now, rng)
-                    });
-                    self.go(Page::Entry);
+                    let then = Then::Leave("群組與裡面的項目都移到回收筒了");
+                    self.change(then, |v, rng| v.recycle(&id, now, rng));
                 }
             }
         }
         self.refresh();
+    }
+
+    fn browse(&mut self, what: Browse) {
+        self.asked = Some(self.epoch);
+        self.wants.push(Want::Browse(what));
     }
 
     pub(super) fn keep_settings(&mut self) {
@@ -404,17 +439,18 @@ impl App {
     }
 
     pub(super) fn restore(&mut self) {
-        let Page::Other {
-            vault: Some(other), ..
-        } = std::mem::replace(&mut self.page, Page::Entry)
-        else {
-            return;
-        };
         let now = self.now.secs;
-        self.change("已還原成那份備份的內容", |v, _| {
-            v.restore(&other, now)
-        });
-        self.go(Page::Entry);
+        let page = std::mem::replace(&mut self.page, Page::Entry);
+        if let Page::Other {
+            vault: Some(other), ..
+        } = &page
+        {
+            self.change(Then::Leave("已還原成那份備份的內容"), |v, _| {
+                v.restore(other, now)
+            });
+        }
+        // It stays until the save is done.
+        self.page = page;
     }
 
     /// Of the drafts shown, opened ones first.
@@ -463,7 +499,6 @@ impl App {
             is_new,
             group: draft.group,
             custom: custom(names.collect()),
-            removed: Vec::new(),
             draft: Some(name),
         };
         self.edit(editor, draft.fields);
@@ -484,7 +519,6 @@ impl App {
             };
             return self.fault(Slot::CustomName, words);
         }
-        editor.removed.retain(|r| *r != name);
         let n = editor.custom.len();
         // What gets a field of its own is mostly a PIN or a key.
         editor.custom.push((name.clone(), true));
@@ -504,8 +538,7 @@ impl App {
         if n >= editor.custom.len() {
             return;
         }
-        let (name, _) = editor.custom.remove(n);
-        editor.removed.push(name);
+        editor.custom.remove(n);
         let left = editor.custom.len();
         self.inputs.remove(&Slot::Custom(n));
         for at in n..left {
@@ -517,22 +550,39 @@ impl App {
 
     /// A field of the selected entry, or of the version on show.
     pub fn value(&self, field: Field) -> Option<Zeroizing<String>> {
-        let id = self.selected()?;
         let vault = self.vault()?;
+        let (id, version) = self.shown()?;
         let name = match field {
             Field::User => "UserName".into(),
             Field::Secret => "Password".into(),
             Field::Url => "URL".into(),
             Field::Notes => "Notes".into(),
-            Field::Custom(n) => custom(vault.field_names(&id)).into_iter().nth(n)?.0,
+            Field::Custom(n) => self.custom_fields().into_iter().nth(n)?.0,
         };
-        match self.page {
-            Page::History {
-                entry,
-                shown: Some(n),
-            } => vault.version_field(&entry, n, &name),
-            _ => vault.field(&id, &name),
+        match version {
+            Some(n) => vault.version_field(&id, n, &name),
+            None => vault.field(&id, &name),
         }
+    }
+
+    /// The entry on show, and which of its earlier versions if it is one.
+    fn shown(&self) -> Option<(Id, Option<usize>)> {
+        match self.page {
+            Page::History { entry, shown } => Some((entry, shown)),
+            _ => Some((self.selected()?, None)),
+        }
+    }
+
+    /// The names of the user's own fields of what is on show, as
+    /// [`Field::Custom`] counts them, and whether each is protected.
+    pub fn custom_fields(&self) -> Vec<(String, bool)> {
+        let (Some(vault), Some((id, version))) = (self.vault(), self.shown()) else {
+            return Vec::new();
+        };
+        custom(match version {
+            Some(n) => vault.version_names(&id, n),
+            None => vault.field_names(&id),
+        })
     }
 
     pub(super) fn copy(&mut self, field: Field) {
@@ -551,6 +601,7 @@ impl App {
         self.copy_as_is = None;
         self.wants.push(Want::Copy(value));
         let secret = matches!(field, Field::Secret | Field::Custom(_));
+        self.clip_before = self.clip_until;
         self.clip_until = secret.then(|| self.now.ms + self.settings.clip * 1000);
         if secret {
             let words = format!("已複製，{} 秒後從剪貼簿清除", self.settings.clip);
@@ -586,7 +637,8 @@ impl App {
         if clearing {
             self.say("剪貼簿清除失敗，密碼可能還在剪貼簿裡");
         } else {
-            self.clip_until = None;
+            // The one before may still be there, and has to go in time.
+            self.clip_until = self.clip_before;
             self.say("剪貼簿正被其他程式使用，沒有複製");
         }
     }

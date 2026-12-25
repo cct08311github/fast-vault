@@ -1,7 +1,7 @@
 //! Copying a password and taking it back (design 8).
 
 use std::io;
-use std::ptr::{copy_nonoverlapping, write_bytes};
+use std::ptr::copy_nonoverlapping;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
@@ -12,7 +12,7 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{ok, wide};
 
@@ -85,7 +85,7 @@ fn give(_open: &Open, format: u32, bytes: &[u8]) -> io::Result<()> {
             let error = io::Error::last_os_error();
             let place = GlobalLock(block).cast::<u8>();
             if !place.is_null() {
-                write_bytes(place, 0, bytes.len());
+                std::slice::from_raw_parts_mut(place, bytes.len()).zeroize();
                 GlobalUnlock(block);
             }
             GlobalFree(block);
@@ -109,15 +109,19 @@ pub fn copy(owner: HWND, text: &str) -> io::Result<Copied> {
     for unit in text.encode_utf16().chain([0]) {
         bytes.extend_from_slice(&unit.to_ne_bytes());
     }
+    // Before anything is thrown away.
+    let exclude = format(EXCLUDE)?;
+    let not_for = [format(NOT_FOR[0])?, format(NOT_FOR[1])?];
+    let ours = format(OURS)?;
     let open = Open::new(owner)?;
     // SAFETY: the clipboard is open.
     ok(unsafe { EmptyClipboard() })?;
     let given = (|| {
-        give(&open, format(EXCLUDE)?, &[0; 4])?;
-        for name in NOT_FOR {
-            give(&open, format(name)?, &0u32.to_ne_bytes())?;
+        give(&open, exclude, &[0; 4])?;
+        for format in not_for {
+            give(&open, format, &0u32.to_ne_bytes())?;
         }
-        give(&open, format(OURS)?, &mark)?;
+        give(&open, ours, &mark)?;
         give(&open, CF_UNICODETEXT, &bytes)
     })();
     if given.is_err() {

@@ -32,7 +32,6 @@ use vault_core::kdbx::Locked;
 use vault_core::meta::Id;
 use vault_core::random::{Random, SystemRandom};
 use vault_core::sidefile::{Draft, DraftField};
-use vault_core::tree::FieldEdit;
 use vault_core::vault::{Change, Notices, Vault};
 use vault_flow::drafts::OtherDraft;
 use vault_flow::recovery::NewCode;
@@ -131,6 +130,7 @@ pub enum Act {
     NewPassword,
     SuggestPassword,
     Backup(usize),
+    OpenOther,
     Restore,
     ImportFile,
     ImportEncoding(Option<Encoding>),
@@ -226,7 +226,6 @@ pub struct Editor {
     pub group: Id,
     /// Name, and whether it is protected.
     pub custom: Vec<(String, bool)>,
-    removed: Vec<String>,
     /// The draft this comes from.
     draft: Option<String>,
 }
@@ -276,6 +275,13 @@ pub enum Other {
 enum Then {
     Nothing,
     Said(&'static str),
+    /// Closes the page as well.
+    Leave(&'static str),
+    /// Shows the new group, or puts the entry being edited into it.
+    Group {
+        id: Id,
+        into: bool,
+    },
     Close,
     /// A recovery code for the new password.
     Code(Zeroizing<String>),
@@ -338,6 +344,7 @@ pub struct App {
     epoch: u32,
     running: usize,
     retrying: bool,
+    retrying_drafts: bool,
     last_retry: u64,
     watch: Watch,
     saving: Option<Saving>,
@@ -350,6 +357,10 @@ pub struct App {
     /// The user was told that copying this field takes a second press.
     copy_as_is: Option<(Id, Field)>,
     clip_until: Option<u64>,
+    /// The same before the last copy, which may fail.
+    clip_before: Option<u64>,
+    /// When a window for picking a file was asked for.
+    asked: Option<u32>,
     quitting: bool,
     /// The search has the keyboard rather than the list.
     pub searching: bool,
@@ -433,6 +444,7 @@ impl App {
             epoch: 0,
             running: 0,
             retrying: false,
+            retrying_drafts: false,
             last_retry: 0,
             saving: None,
             loans: Loans::default(),
@@ -440,6 +452,8 @@ impl App {
             making: None,
             copy_as_is: None,
             clip_until: None,
+            clip_before: None,
+            asked: None,
             quitting: false,
             searching: false,
             rng: SystemRandom,
@@ -539,6 +553,7 @@ impl App {
 
     fn focus(&mut self, slot: Slot) {
         self.at = At::Form;
+        self.searching = false;
         self.list.focus = Focus::None;
         self.form.focus_input(slot);
     }
@@ -732,13 +747,16 @@ impl App {
         }
         let changed = self.toast.tick(Instant::now());
         let open = !self.state.settled || !self.drafts_written;
-        if open && !self.retrying && self.now.ms.saturating_sub(self.last_retry) >= 10_000 {
+        if open && self.now.ms.saturating_sub(self.last_retry) >= 10_000 {
             self.last_retry = self.now.ms;
-            if !matches!(self.screen, Screen::New | Screen::Looking) {
+            // One that hangs must not collect more.
+            let can = !matches!(self.screen, Screen::New | Screen::Looking);
+            if !self.state.settled && can && !self.retrying {
                 self.retrying = true;
                 self.file(FileJob::Retry);
             }
-            if !self.drafts_written {
+            if !self.drafts_written && !self.retrying_drafts {
+                self.retrying_drafts = true;
                 self.job(Job::Draft(DraftJob::Retry));
             }
         }
@@ -787,6 +805,8 @@ impl App {
         self.saving = None;
         self.wants.push(Want::ClearCopy);
         self.clip_until = None;
+        self.clip_before = None;
+        self.searching = false;
         self.wants.push(Want::Wipe);
         self.inputs.clear();
         self.put(
@@ -812,8 +832,10 @@ impl App {
 
     /// Lock, finish what is under way, and go.
     pub fn quit(&mut self) {
-        self.lock();
-        self.quitting = true;
+        if !self.quitting {
+            self.lock();
+            self.quitting = true;
+        }
         self.may_quit();
     }
 

@@ -27,7 +27,10 @@ impl App {
                     self.after_files();
                 }
             }
-            Done::DraftsWritten(all) => self.drafts_written = all,
+            Done::DraftsWritten(all) => {
+                self.retrying_drafts = false;
+                self.drafts_written = all;
+            }
             Done::Settings(ok) => {
                 if !ok {
                     self.say("設定沒有寫入磁碟，下次啟動會是原本的設定");
@@ -69,6 +72,7 @@ impl App {
                     let Some(c) = self.entering.take() else {
                         return;
                     };
+                    self.notices = c.opened.notices;
                     let session = c.opened.into_session(on_disk, c.by_code);
                     self.busy = Some("正在讀取草稿…");
                     let work = self.loans.lend((session, c.password));
@@ -262,12 +266,14 @@ impl App {
             let copies = copies.clone();
             match c.opened.facts() {
                 Ok(facts) => {
-                    self.notices = c.opened.notices;
                     self.entering = Some(c);
                     let facts = Box::new(facts);
                     self.wait("正在解鎖…", FileJob::Enter { facts, copies });
                 }
-                Err(e) => self.problem = Some(words::error(&e)),
+                Err(e) => {
+                    self.look(false);
+                    self.problem = Some(words::error(&e));
+                }
             }
         }
     }
@@ -363,6 +369,7 @@ impl App {
         let after = session.end_save(saving.next, report, world!(self));
         match after {
             Ok(After::Done(again)) => {
+                self.notices.read_only &= session.vault().is_read_only();
                 for (old, bytes) in again {
                     let replaces = Some(old);
                     self.job(Job::Draft(DraftJob::Put { bytes, replaces }));
@@ -371,7 +378,8 @@ impl App {
                 let words = match report.outcome {
                     Outcome::SavedPendingSwap => "已寫入，等待換上正式檔",
                     _ => match saving.then {
-                        Then::Said(words) => words,
+                        Then::Said(words) | Then::Leave(words) => words,
+                        Then::Group { .. } => "群組已建立",
                         _ => "已儲存",
                     },
                 };
@@ -401,6 +409,17 @@ impl App {
     pub(super) fn then(&mut self, then: Then, in_place: bool) {
         match then {
             Then::Nothing | Then::Said(_) => {}
+            Then::Leave(_) => self.go(Page::Entry),
+            Then::Group { id, into } => {
+                match &mut self.page {
+                    Page::Edit(editor) if into => editor.group = id,
+                    _ => {
+                        self.group = Some(id);
+                        self.relist();
+                    }
+                }
+                self.refresh();
+            }
             Then::Close => {
                 let entry = match &self.page {
                     Page::Edit(editor) => Some((editor.entry, editor.draft.clone())),

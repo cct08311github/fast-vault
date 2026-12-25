@@ -148,6 +148,12 @@ fn outside_the_vault_folder_it_works_as_well() {
     assert_eq!(disk.read(&file, 10).unwrap(), b"a");
     // Not tied to this user, whom another computer does not know.
     assert!(rights(&file).contains("(I)"), "{}", rights(&file));
+    // Folders that are kept in the cloud mark their files like links.
+    let link = dir.join("b");
+    symlink_file(&file, &link).unwrap();
+    assert_eq!(disk.read(&link, 10).unwrap(), b"a");
+    disk.sync(&link).unwrap();
+    disk.remove(&link).unwrap();
     disk.remove(&file).unwrap();
 }
 

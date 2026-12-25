@@ -617,6 +617,11 @@ impl Vault {
         self.db.version_field(id, n, name)
     }
 
+    /// As [`Vault::field_names`], of an earlier version.
+    pub fn version_names(&self, id: &Id, n: usize) -> Vec<(String, bool)> {
+        self.db.version_names(id, n)
+    }
+
     pub fn restore_version(&mut self, id: &Id, n: usize, now: i64) -> Result<()> {
         self.writable()?;
         self.db.restore_version(id, n, now)

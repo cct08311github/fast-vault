@@ -13,16 +13,13 @@ impl App {
             Ok(mut backups) => {
                 // Those on disk have to stay named, so that the choice can
                 // move them into the backups.
-                let Screen::Gate { copies, .. } =
-                    std::mem::replace(&mut self.screen, Screen::Looking)
-                else {
+                let Screen::Gate { copies, .. } = &self.screen else {
                     return;
                 };
-                if let Ok(mut all) = Arc::try_unwrap(copies) {
-                    all.retain(|c| c.place != Place::Backup && c.head.is_ok());
-                    all.append(&mut backups);
-                    self.gate(Arc::new(all), true, None, false);
-                }
+                let mut all = Vec::clone(copies);
+                all.retain(|c| c.place != Place::Backup && c.head.is_ok());
+                all.append(&mut backups);
+                self.gate(Arc::new(all), true, None, false);
             }
             Err(e) => self.problem = Some(words::error(&e)),
         }
@@ -30,6 +27,8 @@ impl App {
 
     pub(super) fn open_other(&mut self, from: Other, password: Option<Zeroizing<String>>) {
         let Some(session) = &self.session else { return };
+        // Another file, not another try with the one on show.
+        let new = password.is_none();
         let with = (session.view(), password);
         let job = FileJob::OpenOther {
             from: match &from {
@@ -38,7 +37,7 @@ impl App {
             },
             with: self.loans.lend(with),
         };
-        if !matches!(&self.page, Page::Other { .. }) {
+        if new {
             self.go(Page::Other {
                 from,
                 vault: None,
@@ -86,13 +85,18 @@ impl App {
 
     /// The user picked a file or folder.
     pub fn picked(&mut self, what: Browse, path: PathBuf) {
+        // It may have locked while the window for picking was open.
+        if self.asked != Some(self.epoch)
+            || self.busy.is_some()
+            || self.quitting
+            || self.vault().is_none() != (what == Browse::Recovery)
+        {
+            return;
+        }
+        self.asked = None;
         if what == Browse::Second {
             self.set_second(Some(path));
         } else {
-            // It may have locked while the window for picking was open.
-            if self.busy.is_some() || self.vault().is_none() != (what == Browse::Recovery) {
-                return;
-            }
             self.busy = Some("正在讀取檔案…");
             self.tell(Job::Outside(OutsideJob::Read(what, path)));
         }
@@ -111,7 +115,7 @@ impl App {
             }
             Browse::Attachment(id) => {
                 let now = self.now.secs;
-                self.change("附件已加入", |vault, _| {
+                self.change(Then::Said("附件已加入"), |vault, _| {
                     vault.attach(&id, &name, &bytes, now)
                 });
             }
@@ -172,21 +176,21 @@ impl App {
     pub(super) fn import_now(&mut self) {
         let now = self.now.secs;
         let day = words::day(now + self.now.zone);
-        match std::mem::replace(&mut self.page, Page::Entry) {
+        let page = std::mem::replace(&mut self.page, Page::Entry);
+        match &page {
             Page::Import(page) => {
                 if let Ok(import) = &page.parsed {
                     let rows: Vec<_> = page.wanted(import).collect();
                     let name = format!("匯入 {day} {}", page.name);
-                    let count = rows.len();
-                    let done = self.change(
-                        "匯入完成。請刪除原本的明文檔",
-                        |vault, rng| vault.import_rows(&rows, &name, now, rng).map(|_| ()),
-                    );
-                    if done && count > 0 {
-                        return self.go(Page::Entry);
+                    if rows.is_empty() {
+                        self.problem = Some("沒有可以匯入的資料。".into());
+                    } else {
+                        let then = Then::Leave("匯入完成。請刪除原本的明文檔");
+                        self.change(then, |vault, rng| {
+                            vault.import_rows(&rows, &name, now, rng).map(|_| ())
+                        });
                     }
                 }
-                self.page = Page::Import(page);
             }
             Page::Other {
                 from: Other::File(path, _),
@@ -195,16 +199,21 @@ impl App {
             } => {
                 let stem = path.file_stem().unwrap_or_default().to_string_lossy();
                 let name = format!("匯入 {day} {stem}");
-                self.change("匯入完成", |vault, rng| {
-                    vault.import_vault(&other, &name, now, rng).map(|_| ())
+                self.change(Then::Leave("匯入完成"), |vault, rng| {
+                    vault.import_vault(other, &name, now, rng).map(|_| ())
                 });
-                self.go(Page::Entry);
             }
-            page => self.page = page,
+            _ => {}
         }
+        // It stays until the save is done.
+        self.page = page;
     }
 
     pub(super) fn set_second(&mut self, second: Option<PathBuf>) {
+        if second.as_ref().is_some_and(|p| p.to_str().is_none()) {
+            // The settings are a text file.
+            return self.say("這個資料夾的名稱含有無法記錄的字元，請換一個");
+        }
         self.settings.second.clone_from(&second);
         self.layout.second.clone_from(&second);
         self.keep_settings();
@@ -215,24 +224,19 @@ impl App {
         }
     }
 
-    /// Changes a copy of the vault and saves it. False if that did not work.
+    /// Changes a copy of the vault and saves it. What follows from that only
+    /// happens once it is saved.
     pub(super) fn change(
         &mut self,
-        said: &'static str,
+        then: Then,
         f: impl FnOnce(&mut Vault, &mut dyn Random) -> vault_core::error::Result<()>,
-    ) -> bool {
+    ) {
         let Some(mut vault) = self.vault().cloned() else {
-            return false;
+            return;
         };
         match f(&mut vault, &mut self.rng) {
-            Ok(()) => {
-                self.save(vault, Then::Said(said));
-                self.saving.is_some()
-            }
-            Err(e) => {
-                self.problem = Some(words::error(&Error::Vault(e)));
-                false
-            }
+            Ok(()) => self.save(vault, then),
+            Err(e) => self.problem = Some(words::error(&Error::Vault(e))),
         }
     }
 }

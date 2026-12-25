@@ -28,6 +28,7 @@ pub enum Place {
 }
 
 /// A copy of the vault on disk, still locked.
+#[derive(Clone)]
 pub struct Copy {
     pub path: PathBuf,
     pub place: Place,
@@ -42,6 +43,7 @@ pub struct Copy {
     file: Option<Arc<Locked>>,
 }
 
+#[derive(Clone)]
 pub struct Head {
     key_id: Option<KeyId>,
     pub kdf: KdfParams,

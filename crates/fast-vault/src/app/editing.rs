@@ -54,7 +54,6 @@ impl App {
             is_new: false,
             group: group.group,
             custom: custom(names),
-            removed: Vec::new(),
             draft: None,
         };
         self.edit(editor, fields);
@@ -76,7 +75,6 @@ impl App {
             is_new: true,
             group,
             custom: Vec::new(),
-            removed: Vec::new(),
             draft: None,
         };
         self.edit(editor, Vec::new());
@@ -113,7 +111,7 @@ impl App {
                     .iter()
                     .any(|f| !f.value.is_empty());
         }
-        !editor.removed.is_empty() || !vault.has_draft(&self.draft(editor))
+        !vault.has_draft(&self.draft(editor))
     }
 
     pub(super) fn save_edit(&mut self) {
@@ -131,36 +129,7 @@ impl App {
             return;
         };
         let now = self.now.secs;
-        let there = vault.entries().iter().any(|e| e.id == editor.entry);
-        let result = if there {
-            let mut edits: Vec<FieldEdit> = draft
-                .fields
-                .iter()
-                .map(|f| FieldEdit {
-                    name: &f.name,
-                    value: Some(&f.value),
-                    protected: f.protected,
-                })
-                .collect();
-            edits.extend(editor.removed.iter().map(|name| FieldEdit {
-                name,
-                value: None,
-                protected: false,
-            }));
-            let moved = vault
-                .entries()
-                .iter()
-                .any(|e| e.id == editor.entry && e.group != editor.group);
-            vault
-                .edit_entry(&editor.entry, &edits, now)
-                .and_then(|()| match moved {
-                    true => vault.move_to(&editor.entry, &editor.group, now),
-                    false => Ok(()),
-                })
-        } else {
-            vault.apply_draft(&draft, now)
-        };
-        match result {
+        match vault.apply_draft(&draft, now) {
             Ok(()) => self.save(vault, Then::Close),
             Err(VaultError::Placeholder) => self.fault(
                 Slot::Secret,

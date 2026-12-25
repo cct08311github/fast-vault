@@ -29,6 +29,7 @@ impl App {
         let held = self.form.held();
         if matches!(event, Event::Down(..) | Event::DoubleClick(..)) {
             self.at = At::Form;
+            self.searching = false;
             self.list.focus = Focus::None;
         }
         let hit = self.form.event(event, &mut self.inputs);
@@ -67,6 +68,7 @@ impl App {
         }
         if over {
             self.at = At::List;
+            self.searching = false;
             self.list.focus = Focus::Pointer;
             self.form.blur();
         }
@@ -96,16 +98,21 @@ impl App {
     /// Whether the page may be left for another entry. What is typed is not
     /// thrown away by a click beside it.
     pub(super) fn leave_page(&mut self) -> bool {
-        let stay = match &self.page {
-            Page::Edit(editor) => self.changed(editor),
-            Page::Password { forced } => *forced,
-            Page::Code(code) => code.is_some(),
-            _ => false,
-        } || self.busy.is_some();
+        let stay = self.must_stay();
         if stay {
             self.say("請先完成或取消目前的頁面");
         }
         !stay
+    }
+
+    fn must_stay(&self) -> bool {
+        self.busy.is_some()
+            || match &self.page {
+                Page::Edit(editor) => self.changed(editor),
+                Page::Password { forced } => *forced,
+                Page::Code(code) => code.is_some(),
+                _ => false,
+            }
     }
 
     pub fn search(&mut self) {
@@ -146,6 +153,9 @@ impl App {
             _ => {}
         }
         if self.at == At::List {
+            if !matches!(self.page, Page::Entry) && !self.leave_page() {
+                return;
+            }
             if key == K::Enter && self.selected().is_some() {
                 return self.act(Act::Edit);
             }
@@ -189,10 +199,7 @@ impl App {
             (Screen::Main, Page::Code(None)) => Act::NewCode,
             (Screen::Main, Page::Code(Some(_))) => Act::ConfirmCode,
             (Screen::Main, Page::Group(_)) => Act::RenameGroup,
-            (Screen::Main, Page::Other { from, .. }) => {
-                let (from, password) = (from.clone(), self.secret(Slot::Password));
-                return self.open_other(from, Some(password));
-            }
+            (Screen::Main, Page::Other { .. }) => Act::OpenOther,
             _ => return,
         };
         self.act(act);
@@ -201,6 +208,12 @@ impl App {
     /// Search, list, page and round again.
     pub(super) fn tab(&mut self, back: bool) {
         if !matches!(self.screen, Screen::Main) {
+            if !self.form.tab(back) {
+                self.form.enter(back);
+            }
+            return;
+        }
+        if self.at == At::Form && self.must_stay() {
             if !self.form.tab(back) {
                 self.form.enter(back);
             }
@@ -320,8 +333,19 @@ impl App {
         self.used();
         if let Some(input) = self.secret_slot().and_then(|s| self.inputs.get_mut(&s)) {
             input.error = None;
-            // One line, as copied from a page or a table.
-            input.text.push(text.trim_matches(['\r', '\n', '\t']));
+            // One line, as copied from a page or a table. What cannot be typed
+            // would not be seen here, and nobody could type it again.
+            let text = text.trim_matches(['\r', '\n', '\t']);
+            let mut parts = text.split(char::is_control);
+            input.text.push(parts.next().unwrap_or_default());
+            let mut more = false;
+            for part in parts {
+                more = true;
+                input.text.push(part);
+            }
+            if more {
+                self.say("貼上的內容有換行或其他看不見的字元，已經去掉");
+            }
             self.refresh();
         }
     }
@@ -359,9 +383,11 @@ impl App {
                 }
             }
             Pick::Show(group) => {
-                self.group = group;
-                self.relist();
-                self.show_selected();
+                if self.leave_page() {
+                    self.group = group;
+                    self.relist();
+                    self.show_selected();
+                }
             }
             Pick::Into(group) => {
                 if let Page::Edit(editor) = &mut self.page {
@@ -400,18 +426,14 @@ impl App {
 
     /// A group of its own is saved at once; the edit goes on in it.
     pub(super) fn new_group(&mut self, name: &str, into: bool) {
-        let now = self.now.secs;
-        let mut made = None;
-        let done = self.change("群組已建立", |vault, rng| {
-            let top = vault.groups().first().ok_or(VaultError::NotFound)?.id;
-            made = Some(vault.add_group(&top, name, now, rng)?);
-            Ok(())
-        });
-        if let (true, Some(id)) = (done, made) {
-            match &mut self.page {
-                Page::Edit(editor) if into => editor.group = id,
-                _ => self.group = Some(id),
-            }
+        let Some(mut vault) = self.vault().cloned() else {
+            return;
+        };
+        let top = vault.groups().first().map(|g| g.id);
+        let made = top.ok_or(VaultError::NotFound);
+        match made.and_then(|top| vault.add_group(&top, name, self.now.secs, &mut self.rng)) {
+            Ok(id) => self.save(vault, Then::Group { id, into }),
+            Err(e) => self.problem = Some(words::error(&Error::Vault(e))),
         }
         self.refresh();
     }

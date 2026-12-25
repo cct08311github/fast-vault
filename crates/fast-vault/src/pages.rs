@@ -10,8 +10,7 @@ use vault_core::vault::{ChangeKind, Vault};
 use vault_flow::{Copy, Error, Place, Session};
 
 use crate::app::{
-    Act, Alert, App, Candidate, Editor, Field, ImportPage, Now, Other, Page, Screen, Slot, custom,
-    icon_for,
+    Act, Alert, App, Candidate, Editor, Field, ImportPage, Now, Other, Page, Screen, Slot, icon_for,
 };
 use crate::form::{Part as P, Shown, Tone, act, card};
 use crate::words;
@@ -366,7 +365,7 @@ fn shown(app: &App, field: Field, secret: bool) -> Option<Shown> {
 }
 
 /// The fields of the selected entry, or of an earlier version of it.
-fn fields(app: &App, vault: &Vault, id: &Id) -> Vec<Part> {
+fn fields(app: &App) -> Vec<Part> {
     let mut parts = Vec::new();
     let copy = |field| act(Act::CopyField(field), "複製", B::Normal);
     let hold = |field| act(Act::ShowField(field), "按住顯示", B::Normal);
@@ -388,7 +387,7 @@ fn fields(app: &App, vault: &Vault, id: &Id) -> Vec<Part> {
         web.insert(0, act(Act::OpenUrl, "開啟", B::Normal));
     }
     add("網址", Field::Url, false, web);
-    for (n, (name, protected)) in custom(vault.field_names(id)).iter().enumerate() {
+    for (n, (name, protected)) in app.custom_fields().iter().enumerate() {
         let field = Field::Custom(n);
         let mut buttons = vec![copy(field)];
         if *protected {
@@ -442,7 +441,7 @@ fn entry(app: &App) -> Vec<Part> {
         ]));
     }
     parts.push(P::Gap(12.0));
-    parts.extend(fields(app, vault, &id));
+    parts.extend(fields(app));
     for (n, name) in vault.attachment_names(&id).into_iter().enumerate() {
         let mut buttons = vec![act(Act::SaveAttachment(n), "另存", B::Normal)];
         if !e.in_bin {
@@ -526,7 +525,7 @@ fn history(app: &App, entry: &Id, version: Option<usize>) -> Vec<Part> {
     };
     let name = vault.version_field(entry, n, "Title").unwrap_or_default();
     let mut parts = vec![title(name.as_str()), dim(format!("{} 的版本", when(n)))];
-    parts.extend(fields(app, vault, entry));
+    parts.extend(fields(app));
     parts.push(dim(
         "還原後，現在的內容會變成最新的一個舊版本，可以再換回來。",
     ));
@@ -693,9 +692,12 @@ fn other(
             Other::File(_, file) => Some(file.kdf()),
         };
         parts.extend(kdf.and_then(costly));
-        parts.push(text("請輸入這份檔案當時的主密碼，再按 Enter。"));
+        parts.push(text("請輸入這份檔案當時的主密碼。"));
         parts.push(P::Input(Slot::Password));
-        parts.push(P::Buttons(vec![act(Act::Back, "返回", B::Normal)]));
+        parts.push(P::Buttons(vec![
+            act(Act::OpenOther, "開啟", B::Primary),
+            act(Act::Back, "返回", B::Normal),
+        ]));
         return parts;
     }
     let Some(vault) = vault else {

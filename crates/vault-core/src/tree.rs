@@ -214,6 +214,14 @@ fn renumber(e: &mut Element, to: &BTreeMap<usize, usize>) {
     e.elements_mut().for_each(|c| renumber(c, to));
 }
 
+/// The fields of an entry, and whether each is protected.
+fn names(entry: &Element) -> Vec<(String, bool)> {
+    let strings = entry.elements().filter(|e| is(e, "String"));
+    strings
+        .filter_map(|e| Some((e.text_of("Key")?, e.child("Value")?.sealed.is_some())))
+        .collect()
+}
+
 impl Database {
     /// The top group. Checked once, when a file is opened.
     fn top(&self) -> Result<&Element> {
@@ -398,11 +406,7 @@ impl Database {
 
     /// Names of all fields, with whether each is protected.
     pub fn field_names(&self, entry: &Id) -> Vec<(String, bool)> {
-        let strings = self.entry(entry).into_iter().flat_map(Element::elements);
-        strings
-            .filter(|e| is(e, "String"))
-            .filter_map(|e| Some((e.text_of("Key")?, e.child("Value")?.sealed.is_some())))
-            .collect()
+        self.entry(entry).map(names).unwrap_or_default()
     }
 
     fn protects(&self, name: &str) -> Option<bool> {
@@ -559,6 +563,11 @@ impl Database {
 
     pub fn version_field(&self, id: &Id, n: usize, name: &str) -> Option<Zeroizing<String>> {
         field(self.versions(id).nth(n)?, name).map(|v| open(v, &self.sealer))
+    }
+
+    /// The fields an earlier version has, and whether each is protected.
+    pub fn version_names(&self, id: &Id, n: usize) -> Vec<(String, bool)> {
+        self.versions(id).nth(n).map(names).unwrap_or_default()
     }
 
     /// Brings back an earlier version, attachments included. A grant given to

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use common::{ONE, SECRET, Stage, TWO, layout};
 use fast_ui::input::Key;
 use fast_ui::theme::{DARK, LIGHT};
-use fast_vault::app::{Act, Alert, Browse, Field, Page, Screen, Slot, Want};
+use fast_vault::app::{Act, Alert, At, Browse, Field, Page, Screen, Slot, Want};
 use vault_store::disk::Disk;
 use vault_store::fake::FakeDisk;
 use zeroize::Zeroizing;
@@ -639,4 +639,180 @@ fn the_user_says_which_column_is_what() {
     s.type_into(Slot::Search, "路由器");
     s.key(Key::Down);
     assert_eq!(s.secret_of_selected(), "Pw-1-abc");
+}
+
+#[test]
+fn no_key_leads_past_the_new_password() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    let code = s.make_vault(ONE);
+    s.add("a", "u1", "Pw-1");
+    s.add("b", "u2", "Pw-2");
+    s.lock();
+    s.click(Act::WithCode);
+    s.fill(Slot::Password, &code);
+    s.click(Act::Unlock);
+    s.wants.clear();
+    for shift in [true, false] {
+        for _ in 0..12 {
+            s.app.key(Key::Tab, shift);
+            assert_eq!(s.app.at, At::Form);
+            for letter in "BUCEN".chars() {
+                s.app.chord(letter, false);
+            }
+        }
+    }
+    for act in [
+        Act::Edit,
+        Act::NewEntry,
+        Act::ImportFile,
+        Act::PickSecond,
+        Act::Copies,
+        Act::Menu,
+        Act::CopyField(Field::Secret),
+    ] {
+        s.act(act);
+    }
+    s.settle();
+    assert!(s.wants.is_empty() && s.app.menu.is_none());
+    assert!(matches!(s.app.page, Page::Password { forced: true }));
+}
+
+#[test]
+fn tab_does_not_lead_out_of_an_unfinished_edit() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u1", "Pw-1");
+    s.add("b", "u2", "Pw-2");
+    s.act(Act::Edit);
+    s.fill(Slot::User, "changed");
+    for _ in 0..40 {
+        s.key(Key::Tab);
+        assert_eq!(s.app.at, At::Form);
+    }
+    assert_eq!(s.app.typed(Slot::User), "changed");
+}
+
+#[test]
+fn a_page_stays_until_its_change_is_saved() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    // The code is on paper; confirming it can be tried again.
+    s.act(Act::NewCode);
+    s.app.act(Act::Warning(Alert::NoCode));
+    s.settle();
+    s.type_into(Slot::Password, ONE);
+    s.click(Act::NewCode);
+    let Page::Code(Some(code)) = &s.app.page else {
+        panic!("{}", s.words());
+    };
+    let end = code.code[code.code.len() - 9..].to_owned();
+    s.fill(Slot::CodeEnd, &end);
+    disk.set_full(true);
+    s.click(Act::ConfirmCode);
+    s.sees("沒有存入");
+    assert!(matches!(s.app.page, Page::Code(Some(_))));
+    disk.set_full(false);
+    s.click(Act::ConfirmCode);
+    assert!(matches!(s.app.page, Page::Entry));
+    assert_eq!(s.app.code_ok, Some(true));
+
+    // An import that did not work neither closes nor says to delete the file.
+    let csv = "name,username,password\n甲,u1,p-1\n";
+    let bytes = Zeroizing::new(csv.as_bytes().to_vec());
+    s.app.take_in(Browse::Import, "/x/a.csv".into(), bytes);
+    s.settle();
+    disk.set_full(true);
+    s.click(Act::ImportNow);
+    s.sees("沒有存入");
+    assert!(matches!(s.app.page, Page::Import(_)));
+    disk.set_full(false);
+    s.click(Act::ImportNow);
+    assert_eq!(s.app.lines.0.len(), 1);
+
+    // The entry being edited does not end up in a group that is not there.
+    s.app.key(Key::Down, false);
+    s.act(Act::Edit);
+    s.fill(Slot::User, "changed");
+    disk.set_full(true);
+    s.click(Act::EditGroup);
+    s.type_into(Slot::Menu, "伺服器");
+    s.key(Key::Enter);
+    s.sees("沒有儲存");
+    disk.set_full(false);
+    s.click(Act::Save);
+    assert!(matches!(s.app.page, Page::Entry), "{}", s.words());
+}
+
+#[test]
+fn nothing_picked_before_a_lock_counts_after_it() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::PickSecond);
+    s.lock();
+    s.app.picked(Browse::Second, "/usb".into());
+    assert!(s.app.layout.second.is_none());
+    s.unlock(ONE);
+    s.app.picked(Browse::Second, "/usb".into());
+    assert!(s.app.layout.second.is_none());
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, "/usb".into());
+    assert!(s.app.layout.second.is_some());
+}
+
+#[test]
+fn a_copy_that_fails_leaves_the_last_one_its_time() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u", "Pw-1");
+    s.act(Act::CopyField(Field::Secret));
+    let until = s.app.clip_until();
+    assert!(until.is_some());
+    s.pass(5);
+    for field in [Field::User, Field::Secret] {
+        s.act(Act::CopyField(field));
+        s.app.clipboard_failed(false);
+        assert_eq!(s.app.clip_until(), until);
+    }
+}
+
+#[test]
+fn an_earlier_version_shows_its_own_fields() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "x");
+    for (n, (name, value)) in [("PIN", "0420"), ("PUK", "9999")].into_iter().enumerate() {
+        s.fill(Slot::CustomName, name);
+        s.click(Act::AddCustom);
+        s.type_into(Slot::Custom(n), value);
+    }
+    s.click(Act::Save);
+    // Taken away, but locked before it was saved.
+    s.act(Act::Edit);
+    s.act(Act::RemoveCustom(0));
+    s.lock();
+    s.unlock(ONE);
+    s.click(Act::DraftApply(0));
+    s.click(Act::Save);
+    let value = |s: &Stage, n| s.app.value(Field::Custom(n)).map(|v| v.to_string());
+    assert_eq!(value(&s, 0).as_deref(), Some("9999"));
+    assert_eq!(value(&s, 1), None);
+    s.act(Act::History);
+    s.act(Act::Version(0));
+    assert_eq!(value(&s, 0).as_deref(), Some("0420"));
+    assert_eq!(value(&s, 1).as_deref(), Some("9999"));
+}
+
+#[test]
+fn what_cannot_be_typed_is_not_pasted() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.app.paste("\tone\r\ntwo\u{7}\n");
+    assert_eq!(s.app.typed(Slot::New), "onetwo");
 }

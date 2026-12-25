@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use vault_core::guard::{Guard, Secret};
 use windows_sys::Win32::Security::Cryptography::{
-    CRYPTPROTECTMEMORY_SAME_PROCESS, CryptProtectMemory, CryptUnprotectMemory,
+    CRYPTPROTECTMEMORY_BLOCK_SIZE, CRYPTPROTECTMEMORY_SAME_PROCESS, CryptProtectMemory,
+    CryptUnprotectMemory,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualLock,
@@ -16,6 +17,7 @@ use zeroize::Zeroize;
 
 /// Windows encrypts memory in steps of 16 bytes, which this is a multiple of.
 const SIZE: usize = size_of::<Secret>();
+const _: () = assert!(SIZE > 0 && SIZE.is_multiple_of(CRYPTPROTECTMEMORY_BLOCK_SIZE as usize));
 
 /// Windows would not encrypt a key, or not keep it out of the page file.
 static EXPOSED: AtomicBool = AtomicBool::new(false);
@@ -48,7 +50,10 @@ impl Page {
             EXPOSED.store(true, Ordering::Relaxed);
         }
         page.plain().copy_from_slice(secret);
-        page.encrypt();
+        if !page.encrypt() {
+            // It stays readable, but it has to be the right one.
+            page.plain().copy_from_slice(secret);
+        }
         Some(page)
     }
 
@@ -57,7 +62,7 @@ impl Page {
         unsafe { self.secret.as_mut() }
     }
 
-    fn encrypt(&mut self) {
+    fn encrypt(&mut self) -> bool {
         // SAFETY: the page is at least this long.
         self.encrypted = unsafe {
             let page = self.secret.as_ptr().cast();
@@ -66,6 +71,7 @@ impl Page {
         if !self.encrypted {
             EXPOSED.store(true, Ordering::Relaxed);
         }
+        self.encrypted
     }
 
     fn decrypt(&mut self) {
@@ -94,17 +100,23 @@ impl Drop for Page {
 struct Guarded(Mutex<Page>);
 
 /// Encrypts again even if the work in between panics.
-struct InUse<'a>(MutexGuard<'a, Page>);
+struct InUse<'a>(MutexGuard<'a, Page>, bool);
 
 impl Drop for InUse<'_> {
     fn drop(&mut self) {
-        self.0.encrypt();
+        // Nobody says what is there after a failure, so the key is not used
+        // again. If it never worked, it was not tried either.
+        if self.1 && !self.0.encrypt() {
+            crate::process::die();
+        }
     }
 }
 
 impl Guard for Guarded {
     fn with(&self, f: &mut dyn FnMut(&Secret)) {
-        let mut page = InUse(self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        let page = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let encrypted = page.encrypted;
+        let mut page = InUse(page, encrypted);
         page.0.decrypt();
         f(page.0.plain());
     }

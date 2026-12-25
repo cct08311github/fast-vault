@@ -54,6 +54,8 @@ impl Settings {
 
     pub fn read(text: &str) -> Self {
         let mut s = Self::default();
+        // An editor may have put its mark in front.
+        let text = text.trim_start_matches('\u{feff}');
         for (name, value) in text.lines().filter_map(|l| l.split_once('=')) {
             let known = |all: &[u64]| value.parse().ok().filter(|v| all.contains(v));
             match name {

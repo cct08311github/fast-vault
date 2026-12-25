@@ -10,7 +10,8 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+    EXCEPTION_POINTERS, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+    SetUnhandledExceptionFilter,
 };
 use windows_sys::Win32::System::ErrorReporting::{
     WER_FAULT_REPORTING_FLAG_NOHEAP, WerAddExcludedApplication, WerSetFlags,
@@ -49,21 +50,22 @@ pub fn protect() -> io::Result<()> {
 
 fn load_only_from_safe_places() -> io::Result<()> {
     // SAFETY: flags only.
-    ok(unsafe {
+    let folders = ok(unsafe {
         SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
-    })?;
+    });
     // Takes the current folder out of the older search order as well.
     let nowhere = [0u16];
     // SAFETY: an empty text that ends in zero.
-    ok(unsafe { SetDllDirectoryW(nowhere.as_ptr()) })?;
+    let current = ok(unsafe { SetDllDirectoryW(nowhere.as_ptr()) });
     // SAFETY: this policy is one 32-bit field of flags.
-    ok(unsafe {
+    let images = ok(unsafe {
         SetProcessMitigationPolicy(
             ProcessImageLoadPolicy,
             (&raw const IMAGES).cast(),
             size_of::<u32>(),
         )
-    })
+    });
+    folders.and(current).and(images)
 }
 
 /// How much may be kept out of the page file goes by the first number. The
@@ -93,14 +95,25 @@ fn no_reports_about_us() -> io::Result<()> {
     }
 }
 
+/// For errors that are not Rust's, such as in the extensions a file window
+/// loads. It is not asked when Windows itself ends the program at once.
+unsafe extern "system" fn end_quietly(_: *const EXCEPTION_POINTERS) -> i32 {
+    die()
+}
+
 /// A dump would hold what is in use at that moment. This leaves out dumps an
 /// administrator has set up for all programs.
 fn no_crash_dumps() -> io::Result<()> {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |about| {
-        before(about);
+        // The words may quote what was being worked on.
+        if cfg!(debug_assertions) {
+            before(about);
+        }
         die();
     }));
+    // SAFETY: the function ends the program and touches nothing.
+    unsafe { SetUnhandledExceptionFilter(Some(end_quietly)) };
     // SAFETY: flags only.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     // SAFETY: flags only.
