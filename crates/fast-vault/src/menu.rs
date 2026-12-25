@@ -63,6 +63,7 @@ impl Items for Fitting {
 }
 
 pub struct Menu {
+    pub hint: &'static str,
     panel: CommandList,
     all: Vec<Item>,
     fitting: Fitting,
@@ -150,8 +151,9 @@ impl Menu {
         Self::new(all, "找群組，或輸入新群組的名稱", Some(into))
     }
 
-    fn new(all: Vec<Item>, hint: &str, makes_group: Option<bool>) -> Self {
+    fn new(all: Vec<Item>, hint: &'static str, makes_group: Option<bool>) -> Self {
         let mut menu = Self {
+            hint,
             panel: CommandList::with_input("沒有符合的", hint),
             all,
             fitting: Fitting(Vec::new()),

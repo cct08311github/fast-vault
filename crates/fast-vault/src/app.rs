@@ -127,6 +127,8 @@ pub enum Act {
     Repair,
     RenameGroup,
     BinGroup,
+    /// End although a draft could not be written.
+    DropDrafts,
 }
 
 /// Something the user should do something about, shown below the list.
@@ -148,12 +150,11 @@ pub enum Want {
     Copy(Zeroizing<String>),
     ClearCopy,
     Browse(Browse),
-    /// Ask where to, and write it.
-    SaveFile(String, Zeroizing<Vec<u8>>),
+    /// Ask where to, and then for [`App::attachment`] of this name.
+    SaveFile(Id, String),
     OpenUrl(String),
-    Print(Vec<String>, Zeroizing<String>),
-    /// To be written down for the next start.
-    Settings,
+    /// Ask for a printer, and then for [`App::paper`].
+    Print,
     /// Forget all drawn text and empty the edit controls.
     Wipe,
     Quit,
@@ -311,6 +312,7 @@ pub struct App {
     /// The search has the keyboard rather than the list.
     pub searching: bool,
     rng: SystemRandom,
+    pointer: (f32, f32),
 }
 
 /// One line of the list for each entry that fits the search.
@@ -404,6 +406,7 @@ impl App {
             quitting: false,
             searching: false,
             rng: SystemRandom,
+            pointer: (0.0, 0.0),
         };
         app.look();
         app.open();
@@ -446,7 +449,7 @@ impl App {
         self.file(FileJob::Look);
     }
 
-    fn say(&mut self, words: &str) {
+    pub fn say(&mut self, words: &str) {
         self.toast.show(words, None, Instant::now());
     }
 
@@ -658,13 +661,23 @@ impl App {
         due
     }
 
-    /// Every five seconds or less.
-    pub fn tick(&mut self) {
+    /// Locked, with nothing left to do or to show.
+    pub fn settled_down(&self) -> bool {
+        self.state.settled && self.drafts_written && !self.toast.is_open() && !self.is_waiting()
+    }
+
+    /// Whether jobs or wants are to be taken.
+    pub fn is_waiting(&self) -> bool {
+        !self.jobs.is_empty() || !self.wants.is_empty()
+    }
+
+    /// Every second. True if there is something new to show.
+    pub fn tick(&mut self) -> bool {
         if self.clip_until.is_some_and(|at| self.now.ms >= at) {
             self.clip_until = None;
             self.wants.push(Want::ClearCopy);
         }
-        self.toast.tick(Instant::now());
+        let changed = self.toast.tick(Instant::now());
         let open = !self.state.settled || !self.drafts_written;
         if open && !self.retrying && self.now.ms.saturating_sub(self.last_retry) >= 10_000 {
             self.last_retry = self.now.ms;
@@ -676,6 +689,7 @@ impl App {
                 self.job(Job::Draft(DraftJob::Retry));
             }
         }
+        changed
     }
 
     /// When the clipboard is to be cleared.
@@ -744,7 +758,7 @@ impl App {
     }
 
     fn may_quit(&mut self) {
-        if self.quitting && self.running == 0 {
+        if self.quitting && self.running == 0 && self.drafts_written {
             self.wants.push(Want::Quit);
         }
     }
@@ -756,7 +770,10 @@ impl App {
     // ----- Answers -----
 
     pub fn done(&mut self, epoch: u32, done: Done) {
-        self.running = self.running.saturating_sub(1);
+        // A slow second location does not keep the program from ending.
+        if !matches!(done, Done::Second(_)) {
+            self.running = self.running.saturating_sub(1);
+        }
         let current = epoch == self.epoch;
         match done {
             Done::Saved(report, state) => {
@@ -775,6 +792,11 @@ impl App {
                 }
             }
             Done::DraftsWritten(all) => self.drafts_written = all,
+            Done::Settings(ok) => {
+                if !ok {
+                    self.say("設定沒有寫入磁碟，下次啟動會是原本的設定");
+                }
+            }
             Done::Second(ok) => {
                 self.second_failed = !ok;
                 if ok {
@@ -986,7 +1008,7 @@ impl App {
         self.tell(Job::Draft(DraftJob::Tidy));
         self.check_code();
         if self.layout.second.is_some() {
-            self.job(Job::Second(self.layout.clone()));
+            self.tell(Job::Second(self.layout.clone()));
         }
     }
 
@@ -1474,7 +1496,7 @@ impl App {
     fn set_second(&mut self, second: Option<PathBuf>) {
         self.settings.second.clone_from(&second);
         self.layout.second.clone_from(&second);
-        self.wants.push(Want::Settings);
+        self.keep_settings();
         self.second_failed = false;
         self.tell(Job::File(FileJob::SecondLocation(second)));
         if self.state.settled {
@@ -1540,7 +1562,7 @@ impl App {
 
     pub fn act(&mut self, act: Act) {
         // One thing at a time; only locking always works.
-        if self.busy.is_some() && act != Act::Lock {
+        if self.busy.is_some() && act != Act::Lock || self.quitting && act != Act::DropDrafts {
             return;
         }
         self.problem = None;
@@ -1604,6 +1626,10 @@ impl App {
             Act::Groups => self.menu = Some(Menu::groups(self, false)),
             Act::Menu => self.menu = Some(Menu::commands(self)),
             Act::Lock => return self.lock(),
+            Act::DropDrafts => {
+                self.drafts_written = true;
+                self.may_quit();
+            }
             Act::Edit => {
                 if let Some(id) = self.selected() {
                     self.edit_entry(id);
@@ -1643,9 +1669,8 @@ impl App {
             Act::SaveAttachment(n) => {
                 if let (Some(id), Some(vault)) = (self.selected(), self.vault())
                     && let Some(name) = vault.attachment_names(&id).get(n)
-                    && let Some(bytes) = vault.attachment(&id, name)
                 {
-                    let want = Want::SaveFile(name.clone(), bytes);
+                    let want = Want::SaveFile(id, name.clone());
                     self.wants.push(want);
                 }
             }
@@ -1699,11 +1724,7 @@ impl App {
                 self.wait("正在建立復原碼…", FileJob::NewCode { session, password });
             }
             Act::PrintCode => {
-                if let Page::Code(Some(code)) = &self.page {
-                    let about = crate::pages::on_paper(&code.file_name, self.now);
-                    let want = Want::Print(about, code.code.clone());
-                    self.wants.push(want);
-                }
+                self.wants.push(Want::Print);
             }
             Act::ConfirmCode => {
                 let (Page::Code(Some(code)), Some(session)) = (&self.page, &self.session) else {
@@ -1823,13 +1844,18 @@ impl App {
         self.refresh();
     }
 
+    fn keep_settings(&mut self) {
+        let job = FileJob::Settings(self.settings.clone());
+        self.file(job);
+    }
+
     fn adjust(&mut self, f: impl FnOnce(&mut Settings)) {
         f(&mut self.settings);
         let limits = self.settings.limits();
         if let Some(watch) = &mut self.watch {
             watch.set_limits(limits);
         }
-        self.wants.push(Want::Settings);
+        self.keep_settings();
     }
 
     fn warned(&mut self, alert: Alert) {
@@ -2020,6 +2046,23 @@ impl App {
         }
     }
 
+    /// The bytes of an attachment, unless it was locked meanwhile.
+    pub fn attachment(&self, entry: &Id, name: &str) -> Option<Zeroizing<Vec<u8>>> {
+        self.vault()?.attachment(entry, name)
+    }
+
+    /// What to print around the recovery code, and the code, while it is on
+    /// show.
+    pub fn paper(&self) -> Option<(Vec<String>, Zeroizing<String>)> {
+        match (&self.session, &self.page) {
+            (Some(_), Page::Code(Some(code))) => {
+                let about = crate::pages::on_paper(&code.file_name, self.now);
+                Some((about, code.code.clone()))
+            }
+            _ => None,
+        }
+    }
+
     /// The clipboard could not be used, or not be cleared.
     pub fn clipboard_failed(&mut self, clearing: bool) {
         if clearing {
@@ -2072,6 +2115,17 @@ impl App {
 
     /// The search and the list. True if the event was only for them.
     fn side(&mut self, event: &Event) -> bool {
+        if let Event::Move(x, y) = *event {
+            self.pointer = (x, y);
+        }
+        let (x, y) = self.pointer;
+        if matches!(event, Event::Wheel(_)) {
+            let on = self.list.rect().contains(x, y);
+            if on {
+                self.list.event(event, &self.lines);
+            }
+            return on;
+        }
         let over = match *event {
             Event::Down(x, y) | Event::DoubleClick(x, y) => self.over_side(x, y),
             _ => false,
@@ -2262,7 +2316,8 @@ impl App {
             self.lock();
             return true;
         }
-        if !matches!(self.screen, Screen::Main) || self.busy.is_some() {
+        let main = matches!(self.screen, Screen::Main);
+        if !main || self.busy.is_some() || self.menu.is_some() {
             return false;
         }
         let typing = self.editing().is_some() || self.form.focused_input().is_some();

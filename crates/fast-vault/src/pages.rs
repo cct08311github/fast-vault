@@ -135,6 +135,13 @@ pub fn parts(app: &App) -> Vec<Part> {
     if let Some(words) = app.busy {
         parts.push(dim(words));
     }
+    if app.is_quitting() && !app.drafts_written {
+        return vec![
+            title("還不能結束"),
+            text("有一筆沒完成的編輯寫不進磁碟，正在重試。請確認磁碟還有空間。"),
+            P::Buttons(vec![act(Act::DropDrafts, "放棄這筆編輯並結束", B::Danger)]),
+        ];
+    }
     if app.is_quitting() {
         return vec![
             title("正在結束"),

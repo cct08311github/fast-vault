@@ -11,4 +11,6 @@ pub mod settings;
 pub mod suggest;
 pub mod typed;
 pub mod view;
+#[cfg(windows)]
+pub mod win;
 pub mod words;

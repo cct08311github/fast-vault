@@ -9,6 +9,12 @@ rust-version = "1.97"
 license = "LicenseRef-Proprietary"
 publish = false
 
+[profile.release]
+lto = true
+codegen-units = 1
+# A lane that fails must not leave the window waiting for it for ever.
+panic = "abort"
+
 [workspace.dependencies]
 # Shared by the Fast tools.
 fast-look = { git = "https://github.com/cct08311github/fast-common", rev = "e427e46250297fc8c85bba638f40404439ce7be1" }
@@ -16,6 +22,7 @@ fast-ui = { git = "https://github.com/cct08311github/fast-common", rev = "e427e4
 vault-core = { path = "crates/vault-core" }
 vault-flow = { path = "crates/vault-flow" }
 vault-store = { path = "crates/vault-store" }
+vault-win = { path = "crates/vault-win" }
 aes = { version = "=0.9.4", features = ["zeroize"] }
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "parallel", "zeroize"] }
 base64ct = { version = "=1.8.3", features = ["alloc"] }
@@ -34,7 +41,9 @@ subtle = "=2.6.1"
 time = { version = "=0.3.55", default-features = false }
 zeroize = { version = "=1.9.2", features = ["derive"] }
 zxcvbn = { version = "=3.1.2", default-features = false }
+windows = "=0.62.2"
 windows-sys = "=0.61.2"
+zeroizing-alloc = "=0.1.1"
 # Tests only
 keepass = { version = "=0.18.9", features = ["save_kdbx4"] }
 

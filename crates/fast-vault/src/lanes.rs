@@ -18,6 +18,8 @@ use vault_store::names::Layout;
 use vault_store::{Files, Store};
 use zeroize::Zeroizing;
 
+use crate::settings::Settings;
+
 /// Password or recovery code, as typed.
 pub enum Key {
     Password(Zeroizing<String>),
@@ -69,6 +71,7 @@ pub enum FileJob {
     ForgetOld(Box<Session>),
     SecondLocation(Option<PathBuf>),
     SecondDone,
+    Settings(Settings),
 }
 
 pub enum From {
@@ -126,6 +129,7 @@ pub enum Done {
     /// False while a draft is only in memory.
     DraftsWritten(bool),
     Second(bool),
+    Settings(bool),
 }
 
 const MAX_FILE: u64 = 64 << 20;
@@ -133,6 +137,7 @@ const MAX_FILE: u64 = 64 << 20;
 pub struct FileLane<'a> {
     desk: Desk<'a>,
     disk: &'a dyn Disk,
+    root: PathBuf,
     memory: u64,
     state: State,
 }
@@ -140,6 +145,7 @@ pub struct FileLane<'a> {
 impl<'a> FileLane<'a> {
     pub fn new(disk: &'a dyn Disk, layout: Layout, memory: u64) -> Self {
         Self {
+            root: layout.root.clone(),
             desk: Desk::new(Store::new(disk, layout)),
             disk,
             memory,
@@ -237,6 +243,9 @@ impl<'a> FileLane<'a> {
             FileJob::SecondLocation(second) => {
                 self.desk.set_second(second);
                 return None;
+            }
+            FileJob::Settings(settings) => {
+                Done::Settings(settings.store(self.disk, &self.root).is_ok())
             }
             FileJob::SecondDone => {
                 // If this is not recorded, the older time stays on show.
