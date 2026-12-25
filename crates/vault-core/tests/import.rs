@@ -166,6 +166,7 @@ fn manual_mapping() {
     );
     assert_eq!(import.rows[0].row, 1);
     assert!(import.header.is_empty());
+    assert_eq!((import.columns, import.mapping.title), (3, Some(1)));
     assert_eq!(import.unmapped[0].column, 2);
 
     let columns = Columns::Manual {

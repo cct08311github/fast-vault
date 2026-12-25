@@ -50,6 +50,22 @@ pub struct Mapping {
     pub totp: Option<usize>,
 }
 
+impl Mapping {
+    /// In the order in which the fields are declared.
+    pub fn fields(&mut self) -> [&mut Option<usize>; 7] {
+        [
+            &mut self.title,
+            &mut self.username,
+            &mut self.password,
+            &mut self.url,
+            &mut self.notes,
+            &mut self.group,
+            &mut self.totp,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Columns {
     /// Map by the header row.
     Auto,
@@ -96,6 +112,10 @@ pub struct Unmapped {
 
 pub struct Import {
     pub encoding: Encoding,
+    /// What was used, also if it was found out from the header.
+    pub mapping: Mapping,
+    /// Of the longest row.
+    pub columns: usize,
     pub header: Vec<Zeroizing<String>>,
     pub rows: Vec<Row>,
     pub unmapped: Vec<Unmapped>,
@@ -147,30 +167,21 @@ pub fn parse(
         let record = record.map_err(|_| ImportError::Undecodable { row })?;
         header = record.iter().map(owned).collect();
     }
-    let mapping = match columns {
+    let mut mapping = match columns {
         Columns::Manual { mapping, .. } => mapping.clone(),
         Columns::Auto => auto_mapping(&header),
     };
     if matches!(columns, Columns::Auto) && mapping.password.is_none() {
         return Err(ImportError::UnknownHeader);
     }
-    let mapped: HashSet<usize> = [
-        mapping.title,
-        mapping.username,
-        mapping.password,
-        mapping.url,
-        mapping.notes,
-        mapping.group,
-        mapping.totp,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let mapped: HashSet<usize> = mapping.fields().into_iter().filter_map(|c| *c).collect();
 
     let mut rows = Vec::new();
+    let mut longest = header.len();
     let mut unmapped_rows = [0usize; MAX_COLUMNS];
     for (record, row) in records {
         let record = record.map_err(|_| ImportError::Undecodable { row })?;
+        longest = longest.max(record.len());
         for (column, (count, cell)) in unmapped_rows.iter_mut().zip(&record).enumerate() {
             if !cell.is_empty() && !mapped.contains(&column) {
                 *count += 1;
@@ -216,6 +227,8 @@ pub fn parse(
         .collect();
     Ok(Import {
         encoding,
+        mapping,
+        columns: longest,
         header,
         rows,
         unmapped,

@@ -258,8 +258,24 @@ impl App {
             Act::ImportFile => self.wants.push(Want::Browse(Browse::Import)),
             Act::ImportEncoding(encoding) => {
                 if let Page::Import(page) = &self.page {
-                    let (name, bytes) = (page.name.clone(), page.bytes.clone());
-                    self.import(name, bytes, encoding, page.with_duplicates);
+                    let columns = page.columns.clone();
+                    self.import_again(encoding, columns);
+                }
+            }
+            Act::ImportColumn(field) => {
+                if let Page::Import(page) = &self.page {
+                    self.menu = Menu::columns(page, field);
+                }
+            }
+            Act::ImportHeader => {
+                if let Page::Import(page) = &self.page
+                    && let Ok(import) = &page.parsed
+                {
+                    let columns = Columns::Manual {
+                        mapping: import.mapping.clone(),
+                        has_header: !page.has_header(),
+                    };
+                    self.import_again(page.encoding, columns);
                 }
             }
             Act::ImportDuplicates => {

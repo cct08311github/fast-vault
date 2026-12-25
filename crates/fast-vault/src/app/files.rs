@@ -121,7 +121,7 @@ impl App {
                     return self.open_other(Other::File(path, bytes), None);
                 }
                 let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                self.import(stem.into_owned(), bytes, None, false);
+                self.import(stem.into_owned(), bytes, None, Columns::Auto, false);
             }
         }
         self.refresh();
@@ -132,6 +132,7 @@ impl App {
         name: String,
         bytes: Zeroizing<Vec<u8>>,
         encoding: Option<Encoding>,
+        mut columns: Columns,
         with_duplicates: bool,
     ) {
         let Some(vault) = self.vault() else { return };
@@ -141,15 +142,32 @@ impl App {
             .filter(|e| !e.in_bin)
             .map(|e| (e.title.as_str(), e.username.as_str(), e.url.as_str()))
             .collect();
-        let columns = vault_core::import::Columns::Auto;
-        let parsed = vault_core::import::parse(&bytes, encoding, &columns, &mine);
+        let mut parsed = vault_core::import::parse(&bytes, encoding, &columns, &mine);
+        if let Err(ImportError::UnknownHeader) = parsed {
+            // The user says which column is what. The first row may hold a
+            // password, so its text is not shown as names unless asked for.
+            columns = Columns::Manual {
+                mapping: Mapping::default(),
+                has_header: false,
+            };
+            parsed = vault_core::import::parse(&bytes, encoding, &columns, &mine);
+        }
         self.go(Page::Import(Box::new(ImportPage {
             name,
             bytes,
             encoding,
+            columns,
             parsed,
             with_duplicates,
         })));
+    }
+
+    /// Reads the same file in another way.
+    pub(super) fn import_again(&mut self, encoding: Option<Encoding>, columns: Columns) {
+        match std::mem::replace(&mut self.page, Page::Entry) {
+            Page::Import(p) => self.import(p.name, p.bytes, encoding, columns, p.with_duplicates),
+            page => self.page = page,
+        }
     }
 
     pub(super) fn import_now(&mut self) {

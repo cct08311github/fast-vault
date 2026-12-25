@@ -758,6 +758,25 @@ fn import(page: &ImportPage) -> Vec<Part> {
             return parts;
         }
     };
+    let mut mapping = import.mapping.clone();
+    let from = mapping.fields().into_iter().zip(FIELDS).enumerate();
+    let from = from.map(|(n, (column, field))| {
+        let column = column.map_or("（沒有）".into(), |at| ImportPage::column(import, at));
+        act(
+            Act::ImportColumn(n),
+            &format!("{field}：{column}"),
+            B::Normal,
+        )
+    });
+    parts.push(dim("每一項取自檔案的哪一欄，按下可以更改"));
+    parts.push(P::Buttons(from.collect()));
+    let row = act(Act::ImportHeader, "第一列是欄位名稱", B::Normal);
+    let detail = "打開後，第一列的文字會顯示在畫面上，而且不會匯入。";
+    parts.push(P::Choice(row, detail.into(), Some(page.has_header())));
+    let no_password = import.mapping.password.is_none();
+    if no_password {
+        parts.push(text("認不出哪一欄是密碼，請先選擇。"));
+    }
     let count = |f: &dyn Fn(&vault_core::import::Flags) -> bool| {
         import.rows.iter().filter(|r| f(&r.flags)).count()
     };
@@ -791,9 +810,9 @@ fn import(page: &ImportPage) -> Vec<Part> {
         parts.push(P::Choice(row, detail, Some(page.with_duplicates)));
     }
     for column in &import.unmapped {
-        let header = column.header.as_str();
+        let header = ImportPage::column(import, column.column);
         parts.push(dim(format!(
-            "「{header}」欄認不出用途，{} 筆的內容不會匯入",
+            "「{header}」沒有對應，{} 筆的內容不會匯入",
             column.rows
         )));
     }
@@ -806,12 +825,15 @@ fn import(page: &ImportPage) -> Vec<Part> {
         parts.push(dim(format!("還有 {} 筆", wanted - PREVIEW)));
     }
     parts.push(P::Buttons(vec![
-        act(Act::ImportNow, "匯入", B::Primary).disabled(wanted == 0),
+        act(Act::ImportNow, "匯入", B::Primary).disabled(wanted == 0 || no_password),
         act(Act::Cancel, "取消", B::Normal),
     ]));
     parts.push(dim("匯入後請確認內容，再刪除原本的檔案。刪除後仍可能從硬碟、資源回收筒或備份找回，重要的密碼應該更換。"));
     parts
 }
+
+/// In the order of `Mapping::fields`.
+const FIELDS: [&str; 7] = ["名稱", "帳號", "密碼", "網址", "備註", "群組", "一次性密碼"];
 
 /// Rows of an import shown before it is carried out.
 const PREVIEW: usize = 20;

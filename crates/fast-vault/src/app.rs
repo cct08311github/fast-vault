@@ -27,7 +27,7 @@ use fast_ui::icons::Icon;
 use fast_ui::input::{Event, Key as K};
 use fast_ui::widgets::{Focus, Items, List, Row, Toast};
 use vault_core::error::Error as VaultError;
-use vault_core::import::{Encoding, Import};
+use vault_core::import::{Columns, Encoding, Import, ImportError, Mapping, Row as CsvRow};
 use vault_core::kdbx::Locked;
 use vault_core::meta::Id;
 use vault_core::random::{Random, SystemRandom};
@@ -135,6 +135,10 @@ pub enum Act {
     ImportFile,
     ImportEncoding(Option<Encoding>),
     ImportDuplicates,
+    /// Another column for this field, counted as in `Mapping::fields`.
+    ImportColumn(usize),
+    /// Whether the first row holds names.
+    ImportHeader,
     ImportNow,
     ForgetOld,
     PickSecond,
@@ -231,7 +235,8 @@ pub struct ImportPage {
     pub name: String,
     pub bytes: Zeroizing<Vec<u8>>,
     pub encoding: Option<Encoding>,
-    pub parsed: Result<Import, vault_core::import::ImportError>,
+    pub columns: Columns,
+    pub parsed: Result<Import, ImportError>,
     pub with_duplicates: bool,
 }
 
@@ -821,14 +826,30 @@ impl App {
 
 impl ImportPage {
     /// The rows that would be taken in.
-    pub fn wanted<'a>(
-        &self,
-        import: &'a Import,
-    ) -> impl Iterator<Item = &'a vault_core::import::Row> {
+    pub fn wanted<'a>(&self, import: &'a Import) -> impl Iterator<Item = &'a CsvRow> {
         let all = self.with_duplicates;
         import.rows.iter().filter(move |r| {
             !r.flags.unstorable && (all || !(r.flags.repeated || r.flags.duplicate_existing))
         })
+    }
+
+    pub fn has_header(&self) -> bool {
+        !matches!(
+            self.columns,
+            Columns::Manual {
+                has_header: false,
+                ..
+            }
+        )
+    }
+
+    /// What to call a column.
+    pub fn column(import: &Import, at: usize) -> String {
+        match import.header.get(at).map(|h| h.trim()) {
+            Some(name) if name.chars().count() > 16 => name.chars().take(15).chain(['…']).collect(),
+            Some(name) if !name.is_empty() => name.into(),
+            _ => format!("第 {} 欄", at + 1),
+        }
     }
 }
 

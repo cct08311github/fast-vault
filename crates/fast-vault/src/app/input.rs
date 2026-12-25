@@ -369,6 +369,26 @@ impl App {
                 }
                 self.refresh();
             }
+            Pick::Column(field, column) => {
+                if let Page::Import(page) = &self.page
+                    && let Ok(import) = &page.parsed
+                {
+                    let mut mapping = import.mapping.clone();
+                    for (n, to) in mapping.fields().into_iter().enumerate() {
+                        if n == field {
+                            *to = column;
+                        } else if column.is_some() && *to == column {
+                            // One column is one thing.
+                            *to = None;
+                        }
+                    }
+                    let columns = Columns::Manual {
+                        mapping,
+                        has_header: page.has_header(),
+                    };
+                    self.import_again(page.encoding, columns);
+                }
+            }
             Pick::NewGroup(name, into) => self.new_group(&name, into),
             Pick::GroupPage(id) => {
                 if self.leave_page() {

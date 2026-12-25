@@ -607,3 +607,36 @@ fn an_attachment_goes_to_the_entry_it_was_picked_for() {
     s.app.picked(Browse::Attachment(asked), path);
     assert!(s.app.busy.is_none());
 }
+
+#[test]
+fn the_user_says_which_column_is_what() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let csv = "主機,誰,通行碼\n路由器,admin,Pw-1-abc\n交換器,ops,Pw-2-abc\n";
+    let bytes = Zeroizing::new(csv.as_bytes().to_vec());
+    let path = PathBuf::from("/x/a.csv");
+    s.app.take_in(Browse::Import, path, bytes);
+    s.settle();
+    s.sees("認不出哪一欄是密碼");
+    // Nothing of the first row is on show before the user says it holds names.
+    assert!(!s.words().contains("通行碼"));
+    assert!(s.app.form.button(Act::ImportNow).unwrap().disabled);
+    s.click(Act::ImportHeader);
+    s.sees("「通行碼」沒有對應");
+    for (field, column) in [(0, "主機"), (1, "通行碼"), (2, "通行碼"), (1, "誰")] {
+        s.click(Act::ImportColumn(field));
+        s.type_into(Slot::Menu, column);
+        s.key(Key::Enter);
+        assert!(s.app.menu.is_none());
+    }
+    s.sees("帳號：誰");
+    s.sees("密碼：通行碼");
+    assert!(!s.words().contains("Pw-1-abc"));
+    s.click(Act::ImportNow);
+    assert_eq!(s.app.lines.0.len(), 2);
+    s.app.search();
+    s.type_into(Slot::Search, "路由器");
+    s.key(Key::Down);
+    assert_eq!(s.secret_of_selected(), "Pw-1-abc");
+}

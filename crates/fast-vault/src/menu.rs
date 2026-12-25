@@ -6,7 +6,7 @@ use fast_ui::widgets::{CommandAction, CommandList, Items, Row, place_center};
 use vault_core::meta::Id;
 use vault_core::vault::Vault;
 
-use crate::app::{Act, App, Page, Slot};
+use crate::app::{Act, App, ImportPage, Page, Slot};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
@@ -18,6 +18,8 @@ pub enum Pick {
     Into(Id),
     NewGroup(String, bool),
     GroupPage(Id),
+    /// The column of a file being imported that this field comes from.
+    Column(usize, Option<usize>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +151,21 @@ impl Menu {
             });
         }
         Self::new(all, "找群組，或輸入新群組的名稱", Some(into))
+    }
+
+    /// Where a field of what is imported comes from.
+    pub fn columns(page: &ImportPage, field: usize) -> Option<Self> {
+        let import = page.parsed.as_ref().ok()?;
+        let item = |label: String, column| Item {
+            label,
+            keys: "",
+            pick: Pick::Column(field, column),
+        };
+        let mut all = vec![item("（沒有）".into(), None)];
+        for at in 0..import.columns {
+            all.push(item(ImportPage::column(import, at), Some(at)));
+        }
+        Some(Self::new(all, "選擇欄位", None))
     }
 
     fn new(all: Vec<Item>, hint: &'static str, makes_group: Option<bool>) -> Self {
