@@ -1,5 +1,6 @@
-# Costs money on this private repository, so it runs only when asked: put the
-# label "check" on the pull request (remove it first if it is already there).
+# Costs money on this private repository, so it runs only when asked: put a
+# label on the pull request (remove it first if it is already there).
+# "check" runs everything, "check-window" only the test of the real window.
 name: Check
 
 on:
@@ -16,21 +17,35 @@ concurrency:
 
 jobs:
   windows:
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'check'
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.label.name, 'check')
     runs-on: windows-latest
     timeout-minutes: 20
+    env:
+      ONLY_WINDOW: ${{ github.event.label.name == 'check-window' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace --no-fail-fast
-      # What the window looks like, taken by its own test.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: pictures
-          path: target/pictures
-          if-no-files-found: ignore
-          retention-days: 7
-      - run: cargo build --locked --release -p fast-vault
+      - if: env.ONLY_WINDOW == 'false'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - if: env.ONLY_WINDOW == 'false'
+        run: cargo test --locked --workspace --no-fail-fast
+      - if: env.ONLY_WINDOW == 'true'
+        run: cargo test --locked -p fast-vault --test frame
+      # What the window looks like, taken by its own test. In the log, because
+      # not everyone who works on this can fetch artifacts.
+      - if: always()
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Get-ChildItem target/pictures/*.bmp -ErrorAction Ignore | ForEach-Object {
+            $picture = [System.Drawing.Image]::FromFile($_.FullName)
+            $png = New-Object System.IO.MemoryStream
+            $picture.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+            $text = [Convert]::ToBase64String($png.ToArray())
+            for ($at = 0; $at -lt $text.Length; $at += 4000) {
+              "PICTURE $($_.BaseName) " + $text.Substring($at, [Math]::Min(4000, $text.Length - $at))
+            }
+          }
+      - if: env.ONLY_WINDOW == 'false'
+        run: cargo build --locked --release -p fast-vault

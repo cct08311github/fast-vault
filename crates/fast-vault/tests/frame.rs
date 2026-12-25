@@ -24,7 +24,25 @@ struct Window {
 fn until(what: &str, so: impl Fn(&App) -> bool) {
     let start = Instant::now();
     while look(&so) != Some(true) {
-        assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+        if start.elapsed() > Duration::from_secs(60) {
+            let state = look(|a| {
+                let screen = match a.screen {
+                    Screen::Looking => "looking",
+                    Screen::Stuck(_) => "stuck",
+                    Screen::New => "new",
+                    Screen::Gate { .. } => "gate",
+                    Screen::Main => "main",
+                };
+                let typed = [Slot::New, Slot::Again].map(|s| a.typed(s).chars().count());
+                format!(
+                    "{screen}, busy {:?}, problem {:?}, typed {typed:?}, at {:?}",
+                    a.busy,
+                    a.problem,
+                    a.secret_slot(),
+                )
+            });
+            panic!("{what}: {state:?}");
+        }
         pump();
         std::thread::sleep(Duration::from_millis(5));
     }
