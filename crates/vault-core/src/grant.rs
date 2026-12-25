@@ -163,6 +163,8 @@ pub fn digest(version_key: &[u8; 32], grants: &BTreeMap<String, String>) -> [u8;
 /// `(domain, user)` from an entry's user name; `None` means do not supply.
 pub fn split_account(protocol: Protocol, username: &str) -> Option<(&str, &str)> {
     let (domain, user) = match username.split_once('\\') {
+        // Without a name before it, nobody can tell what was meant.
+        Some(("", _)) if protocol == Protocol::Rdp => return None,
         Some(parts) if protocol == Protocol::Rdp => parts,
         _ => ("", username),
     };

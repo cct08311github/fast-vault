@@ -315,8 +315,44 @@ fn encodings_are_detected() {
 }
 
 #[test]
+fn chinese_is_told_apart_by_its_characters() {
+    let big5 = [
+        "銀行網站",
+        "管理員",
+        "檔案伺服器",
+        "路由器",
+        "公司信箱",
+        "人事",
+    ];
+    let gb = ["服务器管理员", "网络设备", "邮箱账号", "数据库（镕基）"];
+    let texts = big5.iter().map(|t| (t, Encoding::Big5));
+    for (text, encoding) in texts.chain(gb.iter().map(|t| (t, Encoding::Gb18030))) {
+        let csv = format!("title,password\n{text},x-Password-1\n");
+        let codec = match encoding {
+            Encoding::Big5 => encoding_rs::BIG5,
+            _ => encoding_rs::GB18030,
+        };
+        let (bytes, _, lossy) = codec.encode(&csv);
+        assert!(!lossy, "{text}");
+        let import = read(&bytes);
+        assert_eq!(import.rows[0].title.as_str(), *text);
+        assert!(import.encoding == encoding, "{text}");
+    }
+    assert!(!read("title,password\n銀行,x\n".as_bytes()).guessed);
+    let (bytes, _, _) = encoding_rs::BIG5.encode("title,password\n銀行網站,x\n");
+    assert!(read(&bytes).guessed);
+    let chosen = parse(&bytes, Some(Encoding::Big5), &Columns::Auto, &[]);
+    assert!(!chosen.unwrap().guessed);
+}
+
+#[test]
 fn undecodable_bytes_name_the_row() {
     let row = |row| Some(ImportError::Undecodable { row });
+    let mut wide = format!("password{}\n", ",".repeat(256)).into_bytes();
+    wide.extend(b"\xff,p\n");
+    assert_eq!(error(&wide, Some(Encoding::Utf8)), row(2));
+    let twice = b"\xef\xbb\xbf\xef\xbb\xbf\"a\nb\xff";
+    assert_eq!(error(twice, Some(Encoding::Utf8)), row(1));
     let utf8 = b"title,password\n\"two\nlines\",p\n\nbad\xff,p\n";
     assert_eq!(error(utf8, Some(Encoding::Utf8)), row(4));
     assert_eq!(error(b"title,password\na,b\n\xff\xff,p\n", None), row(3));

@@ -212,6 +212,7 @@ fn account_splitting() {
     assert_eq!(rdp("user01"), Some(("", "user01")));
     assert_eq!(rdp(""), None);
     assert_eq!(rdp(r"CORP\"), None);
+    assert_eq!(rdp(r"\user01"), None);
     assert_eq!(rdp(r"a\b\c"), None);
     assert_eq!(
         split_account(Protocol::Ssh, r"CORP\user01"),

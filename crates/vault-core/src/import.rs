@@ -112,6 +112,9 @@ pub struct Unmapped {
 
 pub struct Import {
     pub encoding: Encoding,
+    /// The bytes could have been read as Big5 and as GB18030, so the user
+    /// should look at the result.
+    pub guessed: bool,
     /// What was used, also if it was found out from the header.
     pub mapping: Mapping,
     /// Of the longest row.
@@ -131,8 +134,8 @@ pub fn parse(
     if bytes.len() > MAX_BYTES {
         return Err(ImportError::TooLarge);
     }
-    let (encoding, text) = match encoding {
-        Some(e) => (e, decode(bytes, e)),
+    let (guessed, (encoding, text)) = match encoding {
+        Some(e) => (false, (e, decode(bytes, e))),
         None => detect(bytes),
     };
     let text = text.map_err(|failed| ImportError::Undecodable { row: failed.row() })?;
@@ -147,7 +150,7 @@ pub fn parse(
             ..
         }
     );
-    let lines = scan(text, MAX_ROWS + usize::from(has_header))?;
+    let lines = scan(text, MAX_ROWS + usize::from(has_header), MAX_COLUMNS)?;
     if let (true, Some(&row)) = (lines.open_quote, lines.rows.last()) {
         return Err(ImportError::UnterminatedQuote { row });
     }
@@ -227,6 +230,7 @@ pub fn parse(
         .collect();
     Ok(Import {
         encoding,
+        guessed,
         mapping,
         columns: longest,
         header,
@@ -246,10 +250,11 @@ struct Undecoded {
 }
 
 impl Undecoded {
-    fn row(&self) -> usize {
+    fn row(mut self) -> usize {
         // The extra character stands for the bad one, so its row is the last.
-        let text = Zeroizing::new([self.prefix.as_str(), "x"].concat());
-        scan(&text, usize::MAX)
+        self.prefix.push('x');
+        let text = self.prefix.trim_start_matches('\u{feff}');
+        scan(text, usize::MAX, usize::MAX)
             .ok()
             .and_then(|lines| lines.rows.last().copied())
             .unwrap_or(1)
@@ -282,51 +287,57 @@ fn decode(bytes: &[u8], encoding: Encoding) -> Result<Zeroizing<String>, Undecod
 
 type Decoded = (Encoding, Result<Zeroizing<String>, Undecoded>);
 
-fn detect(bytes: &[u8]) -> Decoded {
+/// With whether it is only a guess.
+fn detect(bytes: &[u8]) -> (bool, Decoded) {
     let with = |e| (e, decode(bytes, e));
+    let sure = |e| (false, with(e));
     match bytes {
-        [0xef, 0xbb, 0xbf, ..] => return with(Encoding::Utf8),
-        [0xff, 0xfe, ..] => return with(Encoding::Utf16Le),
-        [0xfe, 0xff, ..] => return with(Encoding::Utf16Be),
+        [0xef, 0xbb, 0xbf, ..] => return sure(Encoding::Utf8),
+        [0xff, 0xfe, ..] => return sure(Encoding::Utf16Le),
+        [0xfe, 0xff, ..] => return sure(Encoding::Utf16Be),
         // A CSV starts with ASCII, so a zero byte gives UTF-16 away.
-        [a, 0, ..] if *a != 0 => return with(Encoding::Utf16Le),
-        [0, b, ..] if *b != 0 => return with(Encoding::Utf16Be),
+        [a, 0, ..] if *a != 0 => return sure(Encoding::Utf16Le),
+        [0, b, ..] if *b != 0 => return sure(Encoding::Utf16Be),
         _ => {}
     }
     if std::str::from_utf8(bytes).is_ok() {
-        return with(Encoding::Utf8);
+        return sure(Encoding::Utf8);
     }
     match (with(Encoding::Big5), with(Encoding::Gb18030)) {
-        // Both can often read the same bytes; only Big5 commonly has these.
+        // Both can often read the same bytes.
         (big5 @ (_, Ok(_)), gb @ (_, Ok(_))) => {
-            if has_low_trail_byte(bytes) {
-                big5
-            } else {
-                gb
-            }
+            (true, if looks_like_big5(bytes) { big5 } else { gb })
         }
-        (good @ (_, Ok(_)), _) | (_, good @ (_, Ok(_))) => good,
+        (good @ (_, Ok(_)), _) | (_, good @ (_, Ok(_))) => (false, good),
         // Report the row from whichever got further.
         ((a, Err(big5)), (b, Err(gb))) => {
             if big5.read > gb.read {
-                (a, Err(big5))
+                (false, (a, Err(big5)))
             } else {
-                (b, Err(gb))
+                (false, (b, Err(gb)))
             }
         }
     }
 }
 
-// GB2312 text keeps both bytes of a character above 0xA0; about 40% of common
-// Big5 characters have a second byte below 0x80.
-fn has_low_trail_byte(bytes: &[u8]) -> bool {
+// Counts the characters that are common in one and rare in the other. In Big5
+// many have a second byte below 0x80, and the most common begin with 0xA4 to
+// 0xAF, where GB2312 has foreign letters and nothing. Half of the common ones
+// of GB2312 begin above 0xC6, where Big5 has the rare ones.
+fn looks_like_big5(bytes: &[u8]) -> bool {
+    let (mut big5, mut gb) = (0usize, 0usize);
     let mut rest = bytes.iter();
     while let Some(&lead) = rest.next() {
-        if lead >= 0x81 && rest.next().is_some_and(|&trail| trail < 0x80) {
-            return true;
+        if lead < 0x81 {
+            continue;
+        }
+        match (lead, rest.next()) {
+            (_, Some(..0x80)) | (0xa4..=0xaf, _) => big5 += 1,
+            (0xc7.., _) => gb += 1,
+            _ => {}
         }
     }
-    false
+    big5 > gb
 }
 
 struct Lines {
@@ -337,7 +348,7 @@ struct Lines {
 
 // Finds row numbers and unterminated quotes, neither of which the CSV reader
 // reports, and applies the limits before anything large is built.
-fn scan(text: &str, max_records: usize) -> Result<Lines, ImportError> {
+fn scan(text: &str, max_records: usize, max_columns: usize) -> Result<Lines, ImportError> {
     let mut rows = Vec::new();
     let (mut row, mut columns) = (1, 1);
     let (mut quoted, mut field_start, mut content) = (false, true, false);
@@ -370,7 +381,7 @@ fn scan(text: &str, max_records: usize) -> Result<Lines, ImportError> {
             }
             Some(b',') => {
                 columns += 1;
-                if columns > MAX_COLUMNS {
+                if columns > max_columns {
                     return Err(ImportError::TooManyColumns);
                 }
                 (field_start, content) = (true, true);

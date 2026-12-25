@@ -8,14 +8,14 @@
 
 - 還不能使用。視窗與它底下的部分都寫好了。230 項測試在 Linux 全過。
 - Windows：提交 `3b56205` 的全部測試通過（執行 [51722098642](https://github.com/cct08311github/fast-vault/actions/runs/51722098642)），包括真正的視窗從建立保險箱、輸入、存檔、鎖定到重開後找回草稿；實際畫面看過，排版、中文與圖示正常。clippy 與正式版建置在 `e0f2163` 通過。
-- Gemini 審查：檔案已在 Mac mini 備妥（提交 `3b56205`），等使用者回答權限提示後送出。
+- Gemini 審查：全部程式碼與設計第 9 節分十份看過一輪（提交 `3b56205`），屬實的都已修正，每一項的處理在 [reviews/gemini-code-1.md](reviews/gemini-code-1.md)。**修正還沒請 Gemini 複查**；十個具名對話都保留在 Mac mini，複查要在同一個對話進行。
 - 完成、未完成與設計第 5 版還沒寫進程式的部分，逐項列在 `docs/progress.md`，這裡不重複。
-- 審查：設計經 Fable 三輪、Gemini 三輪審查。之後補進設計的低風險細節還沒複查。**程式碼：Fable 看過兩次並複查，摘要在 `docs/reviews/`；最後一批小修正（`af362a4`）與之後加的功能沒有再複查。Gemini 還沒看過程式碼與改寫後的第 9 節。**
+- 審查：設計經 Fable 三輪、Gemini 三輪審查。之後補進設計的低風險細節還沒複查。**程式碼：Fable 看過兩次並複查，摘要在 `docs/reviews/`；`af362a4` 之後的功能與 Gemini 意見的修正，還沒請 Fable 複查。**
 - Windows 檢查要花錢，標籤與規則見 AGENTS.md。
 
 ## 下一步
 
-照 `docs/progress.md` 的「下一步」。第 9 節已重寫（設計第 6 版）並併入 Fable 兩次的意見，待 Gemini 評審，通過前不寫程式。
+照 `docs/progress.md` 的「下一步」。第 9 節依 Gemini 的意見改為第 7 版，待複查；通過評審與實驗前不寫程式。
 
 ## 已定案，不重議
 
