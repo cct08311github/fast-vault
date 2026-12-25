@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use vault_core::error::Error;
 use vault_core::kdbx::Locked;
 use vault_core::kdf::{Argon2Variant, Argon2Version, CompositeKey, KdfParams};
-use vault_core::meta::Id;
+use vault_core::meta::{Id, Recovery};
 use vault_core::random::SystemRandom;
 use vault_core::recovery_code;
 use vault_core::tree::FieldEdit;
@@ -194,6 +194,98 @@ fn keepassxc_and_we_take_turns() {
     let (vault, notices) = unlock(&file.read(), "another one", Some(&known));
     assert!(notices.new_period);
     check(&vault, &id);
+}
+
+/// The entries of both files have to be there, and what we keep about the vault
+/// has to be either the newer record or known to be old.
+#[test]
+#[ignore = "needs keepassxc-cli"]
+fn keepassxc_merges_our_vaults() {
+    let rng = &mut SystemRandom;
+    let (vault, id) = sample();
+    let (old, _) = prepare(&vault);
+    let with = |vault: &Vault, title: &str, at: i64, rng: &mut SystemRandom| {
+        let mut vault = vault.clone();
+        let top = vault.groups()[0].id;
+        let edit = FieldEdit {
+            name: "Title",
+            value: Some(title),
+            protected: false,
+        };
+        vault.add_entry(&top, &[edit], at, rng).unwrap();
+        vault
+    };
+    let mut newer = with(
+        &unlock(&old.bytes, PASSWORD, None).0,
+        "newer",
+        NOW + 60,
+        rng,
+    );
+    let recovery = Recovery {
+        key_id: newer.key_id().unwrap(),
+        sha256: [7; 32],
+        created: NOW + 60,
+    };
+    newer.set_recovery(&recovery, NOW + 60).unwrap();
+    let newer = newer.prepare(NOW + 60, rng).unwrap();
+    let known = Known {
+        vault_id: newer.vault_id,
+        max_revision: newer.revision,
+        grants: Some(newer.grants),
+    };
+    let foreign = with(&sample().0, "foreign", NOW + 120, rng);
+    let foreign = foreign.prepare(NOW + 120, rng).unwrap();
+
+    let theirs = File::new("merge-theirs.kdbx", &[]);
+    theirs.keepassxc("db-create", &["-p"], &format!("{PASSWORD}\n{PASSWORD}\n"));
+    theirs.keepassxc("add", &["theirs"], &format!("{PASSWORD}\n"));
+    let theirs = theirs.read();
+
+    let cases = [
+        (
+            "theirs into newer",
+            &newer.bytes[..],
+            &theirs[..],
+            "theirs",
+            None,
+        ),
+        ("old into newer", &newer.bytes, &old.bytes, "newer", None),
+        (
+            "newer into old",
+            &old.bytes,
+            &newer.bytes,
+            "newer",
+            Some(newer.revision),
+        ),
+        (
+            "foreign into newer",
+            &newer.bytes,
+            &foreign.bytes,
+            "foreign",
+            None,
+        ),
+    ];
+    for (name, to, from, title, older_than) in cases {
+        let to = File::new("merge-to.kdbx", to);
+        let from = File::new("merge-from.kdbx", from);
+        let from = from.0.to_str().unwrap();
+        to.keepassxc("merge", &["-s", from], &format!("{PASSWORD}\n"));
+        let (vault, notices) = unlock(&to.read(), PASSWORD, Some(&known));
+        let expected = Notices {
+            older_than,
+            ..Notices::default()
+        };
+        assert_eq!(notices, expected, "{name}");
+        // The recovery code counts only where the newer record is still there.
+        let code = vault.recovery().map(|r| r.sha256);
+        assert_eq!(code, older_than.is_none().then_some([7; 32]), "{name}");
+        check(&vault, &id);
+        assert!(vault.entries().iter().any(|e| *e.title == title), "{name}");
+        // It can be saved, and is the newest from then on.
+        let again = vault.prepare(NOW + 180, rng).unwrap();
+        let (vault, _) = unlock(&again.bytes, PASSWORD, None);
+        check(&vault, &id);
+    }
 }
 
 #[test]

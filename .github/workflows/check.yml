@@ -21,7 +21,7 @@ jobs:
   windows:
     if: github.event_name == 'workflow_dispatch' || contains(fromJSON('["check", "check-window", "check-release"]'), github.event.label.name)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       ONLY_WINDOW: ${{ github.event.label.name == 'check-window' }}
       RELEASE: ${{ github.event_name == 'workflow_dispatch' || github.event.label.name == 'check-release' }}
@@ -33,6 +33,9 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - if: env.ONLY_WINDOW == 'false'
         run: cargo test --locked --workspace --no-fail-fast
+        env:
+          # How often the program is killed while it saves.
+          FASTVAULT_KILLS: ${{ env.RELEASE == 'true' && '500' || '25' }}
       - if: env.ONLY_WINDOW == 'true'
         run: cargo test --locked -p fast-vault --test frame
       # What the window looks like, taken by its own test. In the log, because

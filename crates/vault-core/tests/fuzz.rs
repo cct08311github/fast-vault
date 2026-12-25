@@ -1,9 +1,12 @@
-//! A few seconds of deterministic random damage: errors are fine, panics are not.
+//! Random damage: errors are fine, panics are not. A few seconds, always the
+//! same, unless `FASTVAULT_FUZZ` says for how many seconds.
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::*;
+use vault_core::grant::Grant;
+use vault_core::import::{Columns, Encoding, parse};
 use vault_core::kdbx::Locked;
 use vault_core::random::SystemRandom;
 use vault_core::seal::Sealer;
@@ -38,11 +41,19 @@ fn mutate(rng: &mut Xorshift, seed: &[u8]) -> Vec<u8> {
 }
 
 fn run(seed: u64, mut case: impl FnMut(&mut Xorshift)) {
+    let long = std::env::var("FASTVAULT_FUZZ").map(|n| n.parse().unwrap());
+    let seed = match long {
+        Ok(_) => seed ^ SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64,
+        Err(_) => seed,
+    };
+    println!("seed {seed}");
     let mut rng = Xorshift(seed);
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) {
+    let (start, mut cases) = (Instant::now(), 0u64);
+    while start.elapsed() < Duration::from_secs(long.clone().unwrap_or(3)) {
         case(&mut rng);
+        cases += 1;
     }
+    println!("{cases} cases");
 }
 
 const XML: &str = "<?xml version=\"1.0\"?><KeePassFile><Meta a=\"&lt;\"><!--c--><![CDATA[d]]><?p q?></Meta><Root><V Protected=\"True\">MTIz</V>x&#xD;&amp;</Root></KeePassFile>";
@@ -148,5 +159,32 @@ fn payload() {
             }
         };
         open_and_rewrite(&file);
+    });
+}
+
+#[test]
+fn table_of_passwords() {
+    let seed = "title,username,password\n\"主機, 一\",u,\"p\"\"1\"\r\n二,,{REF:P@I:0}\n";
+    let encodings = [
+        None,
+        Some(Encoding::Utf8),
+        Some(Encoding::Utf16Le),
+        Some(Encoding::Utf16Be),
+        Some(Encoding::Big5),
+        Some(Encoding::Gb18030),
+    ];
+    run(6, |rng| {
+        let data = mutate(rng, seed.as_bytes());
+        let _ = parse(&data, encodings[rng.below(6)], &Columns::Auto, &[]);
+    });
+}
+
+#[test]
+fn grants() {
+    let seed = r#"{"version":1,"account":"a","hosts":[{"id":"h","protocol":"ssh","address":"x.test","port":22,"fingerprint":{"key_type":"k","sha256":"s"}}]}"#;
+    assert!(Grant::parse(seed).is_some());
+    run(7, |rng| {
+        let data = mutate(rng, seed.as_bytes());
+        let _ = Grant::parse(&String::from_utf8_lossy(&data));
     });
 }
