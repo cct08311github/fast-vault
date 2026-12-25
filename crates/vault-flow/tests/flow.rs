@@ -154,7 +154,7 @@ fn code_at(desk: &Desk, session: &Session, password: &str, now: i64) -> Result<N
     let mut world = world(&mut rng);
     world.now = now;
     let file = session.code_file(password, &code, &mut world)?;
-    Ok(desk.store_code(&standing, file, now)?.with(code))
+    Ok(desk.store_code(&standing, file)?.with(code))
 }
 
 fn by_code(desk: &Desk, copies: &[Copy], code: &str) -> Result<Zeroizing<String>> {
@@ -584,6 +584,91 @@ fn a_newer_draft_outlives_the_one_it_replaces() {
     }
 }
 
+/// The rewritten draft gets to the disk only after a lock, and then the old
+/// main file is chosen.
+#[test]
+fn a_late_rewrite_does_not_cost_the_older_draft() {
+    let d = disk();
+    let (mut desk, session, id) = start(&d);
+    let mut drafts = DraftBox::new(desk.files());
+    let mine = draft(&session, id, "mine");
+    let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
+    drafts.put(bytes, Replaces::Nothing).unwrap();
+    desk.lock();
+    let mut session = unlock(&mut desk, ONE);
+    load(&mut drafts, &mut session, ONE).unwrap();
+    let changed = session
+        .with_new_password(Some(ONE), TWO, kdf(2), w!())
+        .unwrap();
+    let After::Done(again) = save_waiting(&d, &mut desk, &mut session, &changed) else {
+        panic!("not saved");
+    };
+    d.set_full(true);
+    for (old, bytes) in again {
+        assert!(drafts.put(bytes, Replaces::Same(old)).is_none());
+    }
+    drafts.lock();
+    desk.lock();
+    drop(session);
+    d.set_full(false);
+
+    let copies = ready(&mut desk);
+    let (n, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
+    assert_eq!(n, 1);
+    let mut session = enter(&mut desk, opened, &copies, false).unwrap();
+    assert!(drafts.retry());
+    drafts.tidy();
+    let other = load(&mut drafts, &mut session, ONE).unwrap();
+    assert_eq!((session.drafts().count(), other.len()), (1, 1));
+    // The other password opens that one as well and takes neither away.
+    let other = load(&mut drafts, &mut session, TWO).unwrap();
+    assert_eq!((session.drafts().count(), other.len()), (2, 0));
+}
+
+/// The state after a change of password and one more edit, written late.
+#[test]
+fn a_late_draft_replaces_the_rewritten_one() {
+    let d = disk();
+    let (mut desk, session, id) = start(&d);
+    let mut drafts = DraftBox::new(desk.files());
+    let mine = draft(&session, id, "mine");
+    let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
+    drafts.put(bytes, Replaces::Nothing).unwrap();
+    desk.lock();
+    let mut session = unlock(&mut desk, ONE);
+    load(&mut drafts, &mut session, ONE).unwrap();
+    let changed = session
+        .with_new_password(Some(ONE), TWO, kdf(2), w!())
+        .unwrap();
+    let cipher_and_next = session.begin_save(&changed, w!()).unwrap();
+    let report = desk.save(&cipher_and_next.0, NOW);
+    let After::Done(again) = session.end_save(cipher_and_next.1, &report, w!()).unwrap() else {
+        panic!("not saved");
+    };
+    for (old, bytes) in again {
+        drafts.put(bytes, Replaces::Same(old)).unwrap();
+    }
+    drafts.tidy();
+    let name = session.drafts().next().unwrap().0.to_owned();
+    let mine = draft(&session, id, "newer");
+    let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
+    drafts.lock();
+    d.set_full(true);
+    assert!(drafts.put(bytes, Replaces::Older(name)).is_none());
+    let mut session = unlock(&mut desk, TWO);
+    load(&mut drafts, &mut session, TWO).unwrap();
+    d.set_full(false);
+    assert!(drafts.retry());
+    drafts.tidy();
+    drafts.lock();
+    let mut session = unlock(&mut desk, TWO);
+    assert_eq!(load(&mut drafts, &mut session, TWO), Ok(vec![]));
+    let (_, found) = session.drafts().next().unwrap();
+    let field = found.fields.iter().find(|f| f.name == "Password").unwrap();
+    assert_eq!(&**field.value, "newer");
+    assert_eq!(session.drafts().count(), 1);
+}
+
 /// The main file is chosen again after a change of password that waits.
 #[test]
 fn the_older_file_still_has_its_draft() {
@@ -640,6 +725,18 @@ fn new_code_at(desk: &mut Desk, session: &mut Session, password: &str, now: i64)
     desk.files().sync_second(NOW).unwrap();
     desk.drop_earlier_codes(&session.standing(), NOW);
     code.code.to_string()
+}
+
+/// The clock was put back between two codes.
+#[test]
+fn a_later_code_counts_as_later() {
+    let d = disk();
+    let (mut desk, mut session, _) = start(&d);
+    new_code_at(&mut desk, &mut session, ONE, NOW);
+    let code = code_at(&desk, &session, ONE, NOW - 300).unwrap();
+    desk.drop_earlier_codes(&session.standing(), NOW - 300);
+    let copies = ready(&mut desk);
+    assert!(by_code(&desk, &copies, &code.code).is_ok());
 }
 
 #[test]

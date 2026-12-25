@@ -246,7 +246,7 @@ impl<'a> FileLane<'a> {
                     true => work.with(|w| w.session.code_file(&w.password, &w.code, world))?,
                 };
                 drop(work);
-                Done::NewCode(made.and_then(|f| self.desk.store_code(&standing, f, now)))
+                Done::NewCode(made.and_then(|f| self.desk.store_code(&standing, f)))
             }
             FileJob::CheckCode(standing) => {
                 self.desk.drop_earlier_codes(&standing, now);
@@ -421,9 +421,15 @@ pub fn outside(job: OutsideJob) -> Done {
 
 /// Leaves the file that was there as it is until the new one is complete.
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.partial", std::process::id()));
-    let mut file = File::create_new(&tmp)?;
+    // One that could not be removed must not be in the way for ever.
+    let mut tries = (0..100).map(|n| {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".{}-{n}.partial", std::process::id()));
+        File::create_new(&tmp).map(|file| (file, tmp))
+    });
+    let taken = |e: &io::Error| e.kind() == io::ErrorKind::AlreadyExists;
+    let made = tries.find(|t| !t.as_ref().is_err_and(taken));
+    let (mut file, tmp) = made.unwrap_or(Err(io::ErrorKind::AlreadyExists.into()))?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     let done = written.and_then(|()| std::fs::rename(&tmp, path));

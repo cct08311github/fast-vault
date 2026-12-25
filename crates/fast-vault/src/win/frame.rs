@@ -616,9 +616,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             if LOCK.load(Ordering::Relaxed) {
                 lock(hwnd);
             }
-            while let Some(answer) = with(|f| f.lanes.answers.try_recv().ok()).flatten() {
-                follow(|f, _| f.app.done(answer.0, answer.1));
-            }
+            arrived();
         }
         WM_CTLCOLOREDIT => {
             let brush = STYLE.with(|s| {
@@ -664,7 +662,12 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         {
             lock(hwnd);
         }
-        WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => lock(hwnd),
+        WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => {
+            lock(hwnd);
+            // One that came just before may hold a key. The memory would keep it
+            // through the sleep.
+            arrived();
+        }
         WM_POWERBROADCAST if wparam.0 as u32 == PBT_POWERSETTINGCHANGE && lparam.0 != 0 => {
             // SAFETY: with this message the parameter points to the setting,
             // and this one is a number of four bytes that starts with the
@@ -697,6 +700,13 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     }
     // SAFETY: the arguments are the ones received.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Hands on what the lanes have done.
+fn arrived() {
+    while let Some(answer) = with(|f| f.lanes.answers.try_recv().ok()).flatten() {
+        follow(|f, _| f.app.done(answer.0, answer.1));
+    }
 }
 
 /// Once a second. Draws only if there is something new.

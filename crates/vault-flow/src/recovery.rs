@@ -37,6 +37,9 @@ impl NewCode {
             return Err(Error::RecoveryCode);
         }
         let mut vault = session.vault().clone();
+        if vault.key_id()? != self.recovery.key_id {
+            return Err(Error::NotInPlace);
+        }
         vault.set_recovery(&self.recovery, now)?;
         Ok(vault)
     }
@@ -77,10 +80,13 @@ impl Session {
             VaultError::WrongPassword => Error::WrongPassword,
             e => Error::Vault(e),
         })?;
+        // Later than the present one even if the clock was put back, because
+        // the files of earlier ones are removed.
+        let present = vault.recovery().map_or(0, |r| r.created);
         let recovery = Recovery {
             key_id: vault.key_id()?,
             sha256: vault_store::hash(&bytes),
-            created: world.now,
+            created: world.now.max(present.saturating_add(1)),
         };
         Ok(CodeFile { bytes, recovery })
     }
@@ -90,12 +96,14 @@ impl Desk<'_> {
     /// Only while the main file is in place and in the present period;
     /// otherwise the code might not fit what is on disk. Save first if
     /// [`Error::NotInPlace`] comes back.
-    pub fn store_code(&self, session: &Standing, file: CodeFile, now: i64) -> Result<Stored> {
+    pub fn store_code(&self, session: &Standing, file: CodeFile) -> Result<Stored> {
         if !self.in_place(session) {
             return Err(Error::NotInPlace);
         }
         let key_id = &file.recovery.key_id;
-        let path = self.files().write_recovery(key_id, now, &file.bytes)?;
+        let path = self
+            .files()
+            .write_recovery(key_id, file.recovery.created, &file.bytes)?;
         let name = path.file_name().unwrap_or_default();
         Ok(Stored {
             file_name: name.to_string_lossy().into_owned(),

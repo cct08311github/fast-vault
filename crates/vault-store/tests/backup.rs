@@ -178,6 +178,20 @@ fn a_recovery_file_comes_back_under_its_name() {
 }
 
 #[test]
+fn a_damaged_recovery_file_makes_way_for_the_good_one() {
+    let d = disk();
+    let s = store(&d);
+    let path = s.write_recovery(&K1, NOW, b"recovery").unwrap();
+    s.sync_second(NOW).unwrap();
+    d.put(&path, b"damaged!");
+    assert!(s.has_recovery(&K1, &vault_store::hash(b"recovery"), NOW + DAY));
+    assert_eq!(d.get(&path).unwrap(), b"recovery");
+    // The damaged one is kept, but no longer keeps the places apart.
+    assert_eq!(contents(&d, &s.layout.period(&K1)).len(), 2);
+    assert_eq!(s.sync_second(NOW), Ok(0));
+}
+
+#[test]
 fn removing_old_periods_leaves_nothing_of_them() {
     let d = disk();
     let s = store(&d);

@@ -149,10 +149,16 @@ impl Files<'_> {
         if path.parent() == Some(&local) {
             return true;
         }
-        // Under the name that is on the user's paper, if that is still free.
+        // Under the name that is on the user's paper. A damaged file of that
+        // name would also keep the second location from ever being cleaned.
         let name = path.file_name().and_then(|n| n.to_str());
-        name.is_some_and(|n| self.put_in_period(key_id, n, &bytes).is_ok())
-            || self.write_recovery(key_id, now, &bytes).is_ok()
+        name.is_some_and(|n| {
+            if let Ok(random) = names::random() {
+                let aside = local.join(format!("{n}.damaged-{random}"));
+                let _ = self.disk.rename(&local.join(n), &aside);
+            }
+            self.put_in_period(key_id, n, &bytes).is_ok()
+        }) || self.write_recovery(key_id, now, &bytes).is_ok()
     }
 
     /// Removes the other recovery files of the period, in each place that

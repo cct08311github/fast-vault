@@ -1048,7 +1048,7 @@ fn a_main_file_that_may_not_be_replaced_is_no_ordinary_wait() {
 
 /// Every waiting file but the recorded one, as if it could not be removed.
 fn leave_replaced(d: &FakeDisk) -> PathBuf {
-    let left = main_path().with_file_name("vault.tmp-00000000000000aa.kdbx");
+    let left = main_path().with_file_name("vault.pending-2-00000000000000aa.kdbx");
     d.put(&left, V2);
     left
 }

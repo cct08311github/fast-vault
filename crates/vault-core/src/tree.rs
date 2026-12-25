@@ -488,9 +488,11 @@ impl Database {
             let same = |v: &Element, new| *open(v, &self.sealer) == new;
             // For the standard ones, missing, removed and empty are the same,
             // and the file decides which to protect.
-            if self.protects(e.name).is_some() {
+            if let Some(protect) = self.protects(e.name) {
                 let new = e.value.unwrap_or_default();
-                return is.map_or(new.is_empty(), |v| same(v, new));
+                return is.map_or(new.is_empty(), |v| {
+                    same(v, new) && (new.is_empty() || v.sealed.is_some() || !protect)
+                });
             }
             match (is, e.value) {
                 (Some(v), Some(new)) => same(v, new) && (v.sealed.is_some() || !e.protected),

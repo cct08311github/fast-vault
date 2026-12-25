@@ -118,13 +118,17 @@ impl<'a> Files<'a> {
 
     /// Outlasts a program that only has a quick look at the file.
     fn read_patiently(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
+        self.patiently(|| self.disk.read(path, max))
+    }
+
+    fn patiently<T>(&self, act: impl Fn() -> Result<T, DiskError>) -> Result<T, DiskError> {
         for _ in 0..5 {
-            match self.disk.read(path, max) {
+            match act() {
                 Err(DiskError::Busy) => self.disk.wait(200),
-                read => return read,
+                done => return done,
             }
         }
-        self.disk.read(path, max)
+        act()
     }
 
     /// One of the files named by [`Store::startup`] or [`Files::backups`].
@@ -151,12 +155,12 @@ impl<'a> Files<'a> {
             })?,
         }
         let written = (|| {
-            self.disk.sync(tmp)?;
             // Virus scanners look at new files.
+            self.patiently(|| self.disk.sync(tmp))?;
             if self.read_patiently(tmp, MAX_FILE)? != bytes {
                 return Err(Error::Verify);
             }
-            self.disk.rename(tmp, path)?;
+            self.patiently(|| self.disk.rename(tmp, path))?;
             match self.disk.sync(path) {
                 // Somebody is looking at the finished file. The content was
                 // synced before, and Windows writes a move through.

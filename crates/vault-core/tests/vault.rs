@@ -1050,6 +1050,32 @@ fn a_field_can_be_protected_without_changing_it() {
 }
 
 #[test]
+fn saving_protects_a_password_another_program_left_open() {
+    let mut vault = create();
+    let id = add(&mut vault, "a", "same");
+    let bytes = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+        let entry = top(db).child_mut("Entry").unwrap();
+        let mut fields = entry.elements_mut().filter(|e| e.name == "String");
+        let field = fields.find(|e| e.text_of("Key").as_deref() == Some("Password"));
+        *field.unwrap().child_mut("Value").unwrap() = {
+            let mut open = Element::new("Value");
+            open.children.push(Node::Text("same".to_string()));
+            open
+        };
+    });
+    let (mut vault, _) = unlock(&bytes, "one", None);
+    let is = |vault: &Vault| {
+        let names = vault.field_names(&id);
+        names.iter().find(|(n, _)| n == "Password").unwrap().1
+    };
+    assert!(!is(&vault));
+    vault
+        .edit_entry(&id, &[set("Password", "same")], NOW)
+        .unwrap();
+    assert!(is(&vault));
+}
+
+#[test]
 fn anything_may_be_marked_protected_by_another_program() {
     let mut vault = create();
     let id = vault.vault_id().unwrap();

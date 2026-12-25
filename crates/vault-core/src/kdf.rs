@@ -166,7 +166,8 @@ impl KdfParams {
                 wanted = (wanted * tried).div_ceil(*memory_bytes);
                 least = m.saturating_mul(*t).div_ceil(*memory_bytes);
             }
-            *iterations = wanted.max(least);
+            // Fewer than two count as weak.
+            *iterations = wanted.max(least).max(2);
         }
         new.check(physical_memory)?;
         Ok(new)
@@ -266,11 +267,13 @@ impl KdfParams {
         Ok(TransformedKey(Key::new(&mut out)))
     }
 
-    /// Argon2 with more memory or work than a new file gets.
+    /// Argon2 with more memory or work than a new file gets, or as much on
+    /// fewer threads.
     pub fn is_costly(&self) -> bool {
         const MOST: u64 = 256 * MIB;
-        matches!(self, Self::Argon2 { memory_bytes: m, iterations: t, .. }
-            if *m > MOST || m.saturating_mul(*t) > MOST * 12)
+        matches!(self, Self::Argon2 { memory_bytes: m, iterations: t, parallelism: p, .. }
+            if *m > MOST
+                || m.saturating_mul(*t) / u64::from(*p).clamp(1, 4) > MOST * 12 / 4)
     }
 
     /// Argon2 that takes no more memory, work and time than `other`.
@@ -431,7 +434,10 @@ mod tests {
         assert_eq!(passes(Some(&argon(512 * MIB, 20, 4))), (512 * MIB, 20));
         // Four times the memory, so a quarter of the 3 to 12 passes.
         let (m, t) = passes(Some(&argon(GIB, 1, 4)));
-        assert!(m == GIB && (1..=3).contains(&t), "{t}");
+        assert!(m == GIB && (2..=3).contains(&t), "{t}");
+        assert!(!argon(m, t, 4).is_weak());
+        assert!(!argon(256 * MIB, 12, 4).is_costly());
+        assert!(argon(256 * MIB, 12, 1).is_costly());
     }
 
     fn argon(memory_bytes: u64, iterations: u64, parallelism: u32) -> KdfParams {

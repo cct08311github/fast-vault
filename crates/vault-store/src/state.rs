@@ -112,7 +112,7 @@ impl Files<'_> {
             .join(format!("state.tmp-{}", names::random()?));
         let written = (|| {
             self.disk.create_new(&tmp, &bytes)?;
-            self.disk.sync(&tmp)?;
+            self.patiently(|| self.disk.sync(&tmp))?;
             for _ in 0..5 {
                 match self.disk.replace(&tmp, &self.layout.state()) {
                     Err(DiskError::Busy) => self.disk.wait(100),

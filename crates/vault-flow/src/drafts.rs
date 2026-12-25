@@ -33,6 +33,9 @@ pub enum Replaces {
 struct Unwritten {
     bytes: Zeroizing<Vec<u8>>,
     replaces: Replaces,
+    /// The vault was locked since. Which main file and so which password is
+    /// chosen next is open, and an older draft may be needed again.
+    locked: bool,
 }
 
 /// A draft the password did not open.
@@ -56,11 +59,33 @@ impl<'a> DraftBox<'a> {
     /// Writes a draft and returns its name, or keeps the bytes for
     /// [`DraftBox::retry`]. The file it replaces goes only after that.
     pub fn put(&mut self, bytes: Zeroizing<Vec<u8>>, replaces: Replaces) -> Option<String> {
-        match self.files.store_draft(bytes.to_vec()) {
+        let replaces = match replaces {
+            Replaces::Older(old) => {
+                let waiting = self.unwritten.len();
+                self.drop_same(&old);
+                // What it replaces never got to the disk. The one there has
+                // an earlier password, and may be needed with it.
+                match self.unwritten.len() < waiting {
+                    true => Replaces::Nothing,
+                    false => Replaces::Older(self.newest(&old)),
+                }
+            }
+            other => other,
+        };
+        self.write(Unwritten {
+            bytes,
+            replaces,
+            locked: false,
+        })
+    }
+
+    fn write(&mut self, draft: Unwritten) -> Option<String> {
+        match self.files.store_draft(draft.bytes.to_vec()) {
             Ok(name) => {
-                match replaces {
+                match draft.replaces {
                     Replaces::Nothing => {}
-                    Replaces::Older(old) => self.done.push(self.newest(&old)),
+                    Replaces::Same(_) if draft.locked => {}
+                    Replaces::Older(old) => self.done.push(old),
                     Replaces::Same(old) => {
                         self.done.push(self.newest(&old));
                         self.moved.push((old, name.clone()));
@@ -69,7 +94,7 @@ impl<'a> DraftBox<'a> {
                 Some(name)
             }
             Err(_) => {
-                self.unwritten.push(Unwritten { bytes, replaces });
+                self.unwritten.push(draft);
                 None
             }
         }
@@ -79,7 +104,7 @@ impl<'a> DraftBox<'a> {
     /// sleep, sign-out and exit. True if nothing is left.
     pub fn retry(&mut self) -> bool {
         for draft in std::mem::take(&mut self.unwritten) {
-            self.put(draft.bytes, draft.replaces);
+            self.write(draft);
         }
         self.unwritten.is_empty()
     }
@@ -96,10 +121,14 @@ impl<'a> DraftBox<'a> {
     /// The draft was applied and saved, or the user discarded it. A newer
     /// state of it that the user has not seen yet stays.
     pub fn finish(&mut self, name: String) {
-        self.unwritten
-            .retain(|d| !matches!(&d.replaces, Replaces::Same(old) if *old == name));
+        self.drop_same(&name);
         self.done.push(self.newest(&name));
         self.done.push(name);
+    }
+
+    fn drop_same(&mut self, name: &str) {
+        self.unwritten
+            .retain(|d| !matches!(&d.replaces, Replaces::Same(old) if old == name));
     }
 
     /// Forgets which drafts are finished but still there: an older main file
@@ -107,6 +136,9 @@ impl<'a> DraftBox<'a> {
     /// again which are not needed.
     pub fn lock(&mut self) {
         self.done.clear();
+        for draft in &mut self.unwritten {
+            draft.locked = true;
+        }
     }
 
     /// Removes finished drafts. Only while nothing waits to be put in place
@@ -133,7 +165,7 @@ impl<'a> DraftBox<'a> {
 
     /// Opens what [`DraftBox::read`] found while the password is still at
     /// hand. The drafts stay with the session, encrypted in memory; those it
-    /// cannot open are returned.
+    /// cannot open are returned. Those the session has already stay.
     pub fn open(
         &mut self,
         read: Vec<(String, Vec<u8>)>,
@@ -145,7 +177,12 @@ impl<'a> DraftBox<'a> {
         let password = CompositeKey::from_password(password);
         let key_id = session.vault().key_id()?;
         let (mut open, mut other) = (Vec::new(), Vec::new());
+        let mut had = std::mem::take(&mut session.drafts);
         for (name, bytes) in read {
+            if let Some(n) = had.iter().position(|(there, _)| *there == name) {
+                open.push(had.swap_remove(n));
+                continue;
+            }
             let vault = session.vault();
             match vault.open_draft(&bytes, Some(&password), world.physical_memory, world.rng) {
                 Ok(draft) => open.push((name, draft)),
