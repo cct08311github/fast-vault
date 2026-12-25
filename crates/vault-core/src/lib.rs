@@ -1,4 +1,5 @@
-//! FastVault core: the KDBX 4 format. No files, clocks or threads of its own.
+//! FastVault core: the KDBX 4 format. No files, and no clock except to
+//! measure how fast this computer derives a key.
 #![forbid(unsafe_code)]
 
 pub mod clock;

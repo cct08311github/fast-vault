@@ -4,7 +4,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 
 > 這是私人儲存庫，內容不可轉貼到公開的 fast-pdf、fast-common、fast-files、fast-edit。
 
-離線密碼保險箱，採用公開的 KDBX 4 格式。Rust：`crates/vault-core`（格式與加密）、`crates/vault-store`（存檔、備份與復原）。設計的唯一版本是工作分支的 `docs/design.md`（第 5 版），程式進度是 `docs/progress.md`。
+離線密碼保險箱，採用公開的 KDBX 4 格式。Rust，在 `crates/` 下分五層：`vault-core`（格式與加密，不碰檔案）、`vault-store`（存檔與備份，不碰金鑰）、`vault-flow`（把前兩者接成流程）、`vault-win`（檔案權限、程序與剪貼簿的 Windows 部分）、`fast-vault`（視窗；`src/win` 以外都能在 Linux 測試）。設計的唯一版本是工作分支的 `docs/design.md`（第 5 版），程式進度是 `docs/progress.md`。
 
 **主責：** Claude
 
@@ -24,7 +24,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 - FastVault 自己的資料只能放 KDBX 的 CustomData：KeePassXC 存檔會丟掉不認得的 XML 元素；合併資料庫時，連 Meta 的 CustomData 也可能整組移除（實測 2.7.6 命令列版）。
 - 真實的主機名稱、帳號或密碼不可放進儲存庫，測試資料也一樣。
 - 自動清理不可刪除復原檔：忘記主密碼時，紙本復原碼要搭配它才有用。
-- 提交 `e468a29` 的五個模組已「合併」但檔案不在目前的樹裡，取回方法見 `docs/progress.md`。
+- 發佈前執行 `cargo deny check`（規則在 `deny.toml`）：每個第三方元件都要來源可查、授權相容、沒有已知漏洞，也不可含網路元件。
 
 ## 接力規則（八個儲存庫相同）
 
