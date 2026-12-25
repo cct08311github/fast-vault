@@ -1,5 +1,6 @@
 //! The KDBX 4 container. Nothing is decrypted until the header and every block
 //! have been authenticated.
+use std::collections::BTreeSet;
 use std::io::Read;
 
 use aes::Aes256;
@@ -145,6 +146,13 @@ impl Database {
         let mut dict = self.kdf_dict.clone();
         self.kdf.write_into(&mut dict);
         dict
+    }
+
+    /// Keeps unknown inner fields in place after attachments were removed.
+    pub(crate) fn shift_inner_fields(&mut self, gone: &BTreeSet<usize>) {
+        for field in &mut self.inner_unknown {
+            field.after -= gone.iter().filter(|n| *n + 2 < field.after).count();
+        }
     }
 
     fn known_inner_fields(&self) -> usize {

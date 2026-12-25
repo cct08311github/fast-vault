@@ -55,6 +55,7 @@ impl CompositeKey {
 }
 
 /// The KDF output, the only key kept while unlocked.
+#[derive(Clone)]
 pub struct TransformedKey(pub(crate) Secret);
 
 impl TransformedKey {
@@ -247,6 +248,12 @@ impl KdfParams {
             parallelism: short("P")?,
             salt: bytes("S")?.to_vec(),
         })
+    }
+
+    pub(crate) fn to_dict(&self) -> VariantDict {
+        let mut dict = VariantDict::default();
+        self.write_into(&mut dict);
+        dict
     }
 
     /// Updates the entries in place; keys we do not know stay as they are.

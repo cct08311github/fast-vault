@@ -1020,6 +1020,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "time",
  "zeroize",
  "zxcvbn",
 ]

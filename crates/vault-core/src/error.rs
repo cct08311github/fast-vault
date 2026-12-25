@@ -17,6 +17,12 @@ pub enum Error {
     TooLarge,
     BadXml,
     Random,
+    /// The operation would have written something else than intended.
+    SelfCheck,
+    /// Entries or groups share an identifier; repair before changing anything.
+    ReadOnly,
+    WrongPassword,
+    NotFound,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -38,6 +44,10 @@ impl fmt::Display for Error {
             Error::TooLarge => f.write_str("too large"),
             Error::BadXml => f.write_str("invalid XML content"),
             Error::Random => f.write_str("the system random generator failed"),
+            Error::SelfCheck => f.write_str("internal error: the written content does not match"),
+            Error::ReadOnly => f.write_str("repair the duplicated identifiers first"),
+            Error::WrongPassword => f.write_str("wrong password"),
+            Error::NotFound => f.write_str("no such entry or group"),
         }
     }
 }

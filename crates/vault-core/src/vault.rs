@@ -1,0 +1,386 @@
+//! An unlocked vault: opening, changing and preparing it for a save (design
+//! 3 to 5, 7.1 step 2 and 9.2). Bytes in, bytes out; files are the caller's.
+//!
+//! A change is made on a clone, sealed, written, and only then takes the
+//! place of the vault it came from.
+
+use std::collections::BTreeMap;
+
+use zeroize::Zeroizing;
+
+use crate::error::{Error, Result};
+use crate::grant;
+use crate::kdbx::{Database, Locked};
+use crate::kdf::{CompositeKey, KdfParams, TransformedKey};
+use crate::meta::{Id, Recovery};
+use crate::random::Random;
+use crate::seal::Sealer;
+use crate::tree::{self, EntryInfo, FieldEdit, GroupInfo};
+use crate::variant::VariantDict;
+use crate::xml::Element;
+
+/// What this computer remembers of the vault, from its `state` file.
+#[derive(Clone, Copy)]
+pub struct Known {
+    pub vault_id: Id,
+    pub max_revision: u64,
+    pub grants: Option<[u8; 32]>,
+}
+
+/// What the user must be told, or the caller must do, after unlocking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Notices {
+    /// Another program changed the password, or made the file: the recovery
+    /// code no longer counts, and a save must come before making a new one.
+    pub new_period: bool,
+    /// Older than the newest version seen here.
+    pub older_than: Option<u64>,
+    /// Grants were there but are not the ones last seen here; all removed.
+    pub grants_reset: bool,
+    /// Grants of deleted entries were removed: save at once, and supply
+    /// nothing until that has worked.
+    pub grants_cleaned: bool,
+    /// Entries or groups share ids. Nothing can be changed before `repair`.
+    pub read_only: bool,
+    pub weak_kdf: bool,
+}
+
+#[derive(Clone)]
+pub struct Vault {
+    db: Database,
+    key: TransformedKey,
+    /// Highest revision seen on this computer.
+    seen: u64,
+    read_only: bool,
+}
+
+/// A finished save, read back and compared.
+pub struct Prepared {
+    pub bytes: Zeroizing<Vec<u8>>,
+    pub revision: u64,
+    pub key_id: Id,
+    pub vault_id: Id,
+    /// For the `state` file.
+    pub grants: [u8; 32],
+    /// Takes the place of the present vault once the bytes are safe on disk.
+    pub vault: Vault,
+}
+
+fn skeleton(now: i64, rng: &mut dyn Random) -> Result<Element> {
+    let time = crate::clock::encode(now);
+    let mut meta = Element::with_text("Generator", "FastVault");
+    meta = Element::with("Meta", [meta]);
+    meta.set_text("DatabaseName", "FastVault");
+    meta.set_text("DatabaseNameChanged", &time);
+    meta.set_text("MasterKeyChanged", &time);
+    let mut protection = Element::new("MemoryProtection");
+    for name in ["Title", "UserName", "Password", "URL", "Notes"] {
+        let value = if name == "Password" { "True" } else { "False" };
+        protection.set_text(&format!("Protect{name}"), value);
+    }
+    meta.push(protection);
+    meta.set_text("RecycleBinEnabled", "True");
+    meta.set_text("HistoryMaxItems", "10");
+    meta.set_text("HistoryMaxSize", "6291456");
+    let top = tree::new_group(&tree::new_id(rng)?, "FastVault", "48", now);
+    let deleted = Element::new("DeletedObjects");
+    let root = Element::with("Root", [top, deleted]);
+    Ok(Element::with("KeePassFile", [meta, root]))
+}
+
+fn random_key(rng: &mut dyn Random) -> Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0; 32]);
+    rng.fill(key.as_mut())?;
+    Ok(key)
+}
+
+impl Vault {
+    pub fn create(
+        password: &CompositeKey,
+        kdf: KdfParams,
+        physical_memory: u64,
+        now: i64,
+        rng: &mut dyn Random,
+    ) -> Result<Self> {
+        let key = kdf.derive(password, physical_memory)?;
+        let sealer = Sealer::new(rng)?;
+        let mut db = Database::new(kdf, skeleton(now, rng)?, sealer);
+        db.set_key_id(&tree::new_id(rng)?);
+        db.set_vault_id(&tree::new_id(rng)?, now)?;
+        db.set_version_key(&*random_key(rng)?, now)?;
+        db.set_key_check(&key, now)?;
+        db.set_revision(0, now)?;
+        Ok(Self {
+            db,
+            key,
+            seen: 0,
+            read_only: false,
+        })
+    }
+
+    /// Opens a file and settles what it says about itself: anything of ours
+    /// that is missing is made anew on the safe side (design 4.3, 9.2). The
+    /// changes are in memory only, until the next save.
+    pub fn unlock(
+        file: &Locked,
+        password: &CompositeKey,
+        known: Option<&Known>,
+        physical_memory: u64,
+        now: i64,
+        rng: &mut dyn Random,
+    ) -> Result<(Self, Notices)> {
+        let key = file.kdf().derive(password, physical_memory)?;
+        let mut db = file.open(&key, rng)?;
+        db.check_shape()?;
+        let mut notices = Notices {
+            weak_kdf: db.kdf.is_weak(),
+            read_only: db.has_id_problem(),
+            ..Notices::default()
+        };
+
+        // Values of another vault, or none, make the record worthless.
+        let known = known.filter(|k| db.vault_id() == Some(k.vault_id));
+        let seen = known.map_or(0, |k| k.max_revision);
+        let grants_known = known.is_some_and(|k| {
+            let grants = db.grants();
+            let digest = db
+                .version_key()
+                .zip(grants)
+                .map(|(v, g)| grant::digest(&v, &g));
+            digest.is_some() && digest == k.grants
+        });
+
+        notices.new_period = !db.key_check_holds(&key, password, physical_memory);
+        if db.vault_id().is_none() {
+            db.set_vault_id(&tree::new_id(rng)?, now)?;
+        }
+        if db.version_key().is_none() {
+            db.set_version_key(&*random_key(rng)?, now)?;
+        }
+        if notices.new_period {
+            db.set_key_id(&tree::new_id(rng)?);
+            db.set_recovery(None, now)?;
+        }
+        db.set_key_check(&key, now)?;
+        match db.revision() {
+            Some(revision) if revision < seen => notices.older_than = Some(seen),
+            Some(_) => {}
+            None => db.set_revision(seen, now)?,
+        }
+
+        if !grants_known {
+            notices.grants_reset = db.retain_grants(|_| false)?;
+        } else if !notices.read_only {
+            let live = db.live_entries();
+            notices.grants_cleaned = db.retain_grants(|id| live.contains(id))?;
+        }
+        let vault = Self {
+            db,
+            key,
+            seen,
+            read_only: notices.read_only,
+        };
+        Ok((vault, notices))
+    }
+
+    /// The complete new file, already read back through the normal path and
+    /// compared (design 7.1 step 2). Needs the key, so it is done before the
+    /// save joins the queue.
+    pub fn prepare(&self, now: i64, rng: &mut dyn Random) -> Result<Prepared> {
+        self.writable()?;
+        if self.db.has_id_problem() {
+            return Err(Error::SelfCheck);
+        }
+        let mut vault = self.clone();
+        let revision = self.revision().max(self.seen) + 1;
+        vault.db.set_revision(revision, now)?;
+        vault.db.touch_items(now)?;
+        vault.seen = revision;
+        let bytes = vault.db.write(&vault.key, rng)?;
+        let again = Locked::parse(&bytes)?.open(&vault.key, rng)?;
+        if !again.same_content(&vault.db) {
+            return Err(Error::SelfCheck);
+        }
+        Ok(Prepared {
+            bytes,
+            revision,
+            key_id: vault.key_id()?,
+            vault_id: vault.db.vault_id().ok_or(Error::SelfCheck)?,
+            grants: vault.grants_digest()?,
+            vault,
+        })
+    }
+
+    fn grants_digest(&self) -> Result<[u8; 32]> {
+        let version_key = self.db.version_key().ok_or(Error::SelfCheck)?;
+        let grants = self.db.grants().ok_or(Error::SelfCheck)?;
+        Ok(grant::digest(&version_key, &grants))
+    }
+
+    fn writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        Ok(())
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn key_id(&self) -> Result<Id> {
+        self.db.key_id().ok_or(Error::SelfCheck)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.db.revision().unwrap_or(0)
+    }
+
+    /// Compares by deriving, so it takes as long as unlocking.
+    pub fn is_password(&self, password: &CompositeKey, physical_memory: u64) -> Result<bool> {
+        Ok(self
+            .db
+            .kdf
+            .derive(password, physical_memory)?
+            .same(&self.key))
+    }
+
+    /// New password, period, salt and key. The recovery code of the old
+    /// password no longer counts.
+    pub fn change_password(
+        &mut self,
+        password: &CompositeKey,
+        kdf: KdfParams,
+        physical_memory: u64,
+        now: i64,
+        rng: &mut dyn Random,
+    ) -> Result<()> {
+        self.writable()?;
+        let key = kdf.derive(password, physical_memory)?;
+        self.db.kdf = kdf;
+        self.db.set_key_id(&tree::new_id(rng)?);
+        self.db.set_key_check(&key, now)?;
+        self.db.set_recovery(None, now)?;
+        self.db.password_changed(now)?;
+        self.key = key;
+        Ok(())
+    }
+
+    /// The same password with other parameters; the period stays.
+    pub fn change_kdf(
+        &mut self,
+        password: &CompositeKey,
+        kdf: KdfParams,
+        physical_memory: u64,
+        now: i64,
+    ) -> Result<()> {
+        self.writable()?;
+        if !self.is_password(password, physical_memory)? {
+            return Err(Error::WrongPassword);
+        }
+        let key = kdf.derive(password, physical_memory)?;
+        self.db.kdf = kdf;
+        self.db.set_key_check(&key, now)?;
+        self.key = key;
+        Ok(())
+    }
+
+    /// Gives duplicates new ids so that the vault can be saved again.
+    pub fn repair(&mut self, rng: &mut dyn Random) -> Result<()> {
+        self.db.repair_ids(rng)?;
+        let live = self.db.live_entries();
+        self.db.retain_grants(|id| live.contains(id))?;
+        self.read_only = false;
+        Ok(())
+    }
+
+    /// The confirmed recovery file, if it belongs to the present password.
+    pub fn recovery(&self) -> Option<Recovery> {
+        self.db
+            .recovery()
+            .filter(|r| Some(r.key_id) == self.db.key_id())
+    }
+
+    pub fn set_recovery(&mut self, recovery: &Recovery, now: i64) -> Result<()> {
+        self.writable()?;
+        if recovery.key_id != self.key_id()? {
+            return Err(Error::SelfCheck);
+        }
+        self.db.set_recovery(Some(recovery), now)
+    }
+
+    /// Stored grants; empty while the vault is read-only.
+    pub fn grants(&self) -> BTreeMap<String, String> {
+        let grants = self.db.grants().filter(|_| !self.read_only);
+        grants.unwrap_or_default()
+    }
+
+    pub fn public_data(&self) -> Option<&VariantDict> {
+        self.db.public_data.as_ref()
+    }
+
+    // ---- Entries and groups ----
+
+    pub fn entries(&self) -> Vec<EntryInfo> {
+        self.db.entries()
+    }
+
+    pub fn groups(&self) -> Vec<GroupInfo> {
+        self.db.groups()
+    }
+
+    pub fn field(&self, entry: &Id, name: &str) -> Option<Zeroizing<String>> {
+        self.db.field(entry, name)
+    }
+
+    pub fn field_names(&self, entry: &Id) -> Vec<(String, bool)> {
+        self.db.field_names(entry)
+    }
+
+    pub fn add_entry(
+        &mut self,
+        group: &Id,
+        edits: &[FieldEdit],
+        now: i64,
+        rng: &mut dyn Random,
+    ) -> Result<Id> {
+        self.writable()?;
+        self.db.add_entry(group, edits, now, rng)
+    }
+
+    pub fn edit_entry(&mut self, id: &Id, edits: &[FieldEdit], now: i64) -> Result<()> {
+        self.writable()?;
+        self.db.edit_entry(id, edits, now)
+    }
+
+    pub fn add_group(
+        &mut self,
+        parent: &Id,
+        name: &str,
+        now: i64,
+        rng: &mut dyn Random,
+    ) -> Result<Id> {
+        self.writable()?;
+        self.db.add_group(parent, name, now, rng)
+    }
+
+    pub fn rename_group(&mut self, id: &Id, name: &str, now: i64) -> Result<()> {
+        self.writable()?;
+        self.db.rename_group(id, name, now)
+    }
+
+    pub fn move_to(&mut self, id: &Id, group: &Id, now: i64) -> Result<()> {
+        self.writable()?;
+        self.db.move_to(id, group, now)
+    }
+
+    pub fn recycle(&mut self, id: &Id, now: i64, rng: &mut dyn Random) -> Result<()> {
+        self.writable()?;
+        self.db.recycle(id, now, rng)
+    }
+
+    pub fn delete(&mut self, id: &Id, now: i64) -> Result<()> {
+        self.writable()?;
+        self.db.delete(id, now)
+    }
+}

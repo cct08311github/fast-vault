@@ -98,8 +98,59 @@ impl Element {
         parts.collect()
     }
 
+    pub fn text_of(&self, child: &str) -> Option<String> {
+        self.child(child).map(Element::text)
+    }
+
+    pub fn with_text(name: &str, text: &str) -> Self {
+        let mut element = Self::new(name);
+        element.set_content(text);
+        element
+    }
+
+    pub fn with(name: &str, children: impl IntoIterator<Item = Element>) -> Self {
+        let mut element = Self::new(name);
+        children.into_iter().for_each(|c| element.push(c));
+        element
+    }
+
+    pub fn push(&mut self, child: Element) {
+        self.children.push(Node::Element(child));
+    }
+
+    /// Replaces everything inside, keeping the attributes.
+    fn set_content(&mut self, text: &str) {
+        self.children.clear();
+        if !text.is_empty() {
+            self.children.push(Node::Text(text.to_owned()));
+        }
+    }
+
+    /// Sets the text of the first child of that name, adding it if needed.
+    pub fn set_text(&mut self, child: &str, text: &str) {
+        match self.child_mut(child) {
+            Some(e) => e.set_content(text),
+            None => self.push(Self::with_text(child, text)),
+        }
+    }
+
+    /// Removes the child elements that `gone` picks.
+    pub fn remove_elements(&mut self, mut gone: impl FnMut(&Element) -> bool) {
+        self.children
+            .retain(|n| !matches!(n, Node::Element(e) if gone(e)));
+    }
+
+    pub fn elements_mut(&mut self) -> impl Iterator<Item = &mut Element> {
+        self.children.iter_mut().filter_map(|n| match n {
+            Node::Element(e) => Some(e),
+            _ => None,
+        })
+    }
+
     fn is_marked_protected(&self) -> bool {
-        self.attribute("Protected") == Some("True")
+        // As KeePassXC reads it; missing one would shift the stream for the rest.
+        self.attribute("Protected")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
     }
 }
 
