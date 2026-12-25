@@ -67,7 +67,10 @@ pub struct Flags {
     pub unusual_password: bool,
     pub placeholder: bool,
     pub unstorable: bool,
+    /// Title, user name and address like another row.
     pub duplicate_in_file: bool,
+    /// An earlier row holds exactly the same.
+    pub repeated: bool,
     pub duplicate_existing: bool,
 }
 
@@ -192,6 +195,7 @@ pub fn parse(
                 placeholder: false,
                 unstorable: false,
                 duplicate_in_file: false,
+                repeated: false,
                 duplicate_existing: false,
             },
         };
@@ -422,6 +426,7 @@ fn flag_duplicates(rows: &mut [Row], existing: &[(&str, &str, &str)]) {
     for row in rows.iter() {
         *count.entry(identity(row)).or_default() += 1;
     }
+    let mut seen = HashSet::new();
     let found: Vec<_> = rows
         .iter()
         .map(|row| {
@@ -429,13 +434,29 @@ fn flag_duplicates(rows: &mut [Row], existing: &[(&str, &str, &str)]) {
             (
                 count.get(&key).is_some_and(|&n| n > 1),
                 existing.contains(&key),
+                !seen.insert(content(row)),
             )
         })
         .collect();
-    for (row, (in_file, known)) in rows.iter_mut().zip(found) {
+    for (row, (in_file, known, repeated)) in rows.iter_mut().zip(found) {
         row.flags.duplicate_in_file = in_file;
         row.flags.duplicate_existing = known;
+        row.flags.repeated = repeated;
     }
+}
+
+fn content(row: &Row) -> [&str; 7] {
+    let totp = row.totp.as_ref().map_or("", |t| t.as_str());
+    let (title, user, url) = identity(row);
+    [
+        title,
+        user,
+        url,
+        &row.password,
+        &row.notes,
+        &row.group,
+        totp,
+    ]
 }
 
 fn identity(row: &Row) -> (&str, &str, &str) {

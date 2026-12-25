@@ -200,6 +200,7 @@ fn flags() {
     assert_eq!(f.len(), 6);
     assert!(!f[0].unusual_password && f[1].unusual_password);
     assert!(f[0].duplicate_in_file && f[1].duplicate_in_file && !f[2].duplicate_in_file);
+    assert!(!f[0].repeated && !f[2].repeated);
     assert!(f[2].placeholder && f[4].placeholder && !f[0].placeholder);
     assert!(f[3].unstorable && f[3].missing_username && !f[2].unstorable);
     assert!(f[4].missing_password && !f[4].missing_title);

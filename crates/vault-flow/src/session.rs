@@ -53,17 +53,9 @@ pub enum After {
     Done(Vec<(String, Zeroizing<Vec<u8>>)>),
     /// Nothing was saved; the vault is as before.
     NotSaved(vault_store::Error),
-    /// The file was changed by another program. Ask for the password, look
-    /// again, and see [`Session::carry_over`].
+    /// The file was changed by another program. Lock, which keeps an edit as
+    /// a draft, look again and ask for the password.
     Reload,
-}
-
-/// How an unfinished edit survived a reload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CarriedOver {
-    Applied,
-    /// The entry was changed elsewhere as well: ours is a second entry.
-    AsCopy,
 }
 
 impl Session {
@@ -211,23 +203,14 @@ impl Session {
         Ok(bytes.transpose()?)
     }
 
-    /// Applies an edit made on this session to `reloaded`, a changed clone of
-    /// the newer vault. If the entry differs there, the edit becomes an entry
-    /// of its own with `suffix` after its title.
-    pub fn carry_over(
-        &self,
-        edit: Draft,
-        reloaded: &mut Vault,
-        suffix: &str,
-        world: &mut World,
-    ) -> Result<CarriedOver> {
-        if reloaded.same_entry(&self.vault, &edit.entry) {
-            reloaded.apply_draft(&edit, world.now)?;
-            return Ok(CarriedOver::Applied);
+    /// The same vault for slow work beside this one, which can be locked
+    /// meanwhile. Drafts stay here, and nothing can be saved from it.
+    pub fn view(&self) -> Self {
+        Self {
+            vault: self.vault.clone(),
+            drafts: Vec::new(),
+            ..*self
         }
-        let copy = as_new_entry(edit, suffix, world)?;
-        reloaded.apply_draft(&copy, world.now)?;
-        Ok(CarriedOver::AsCopy)
     }
 }
 

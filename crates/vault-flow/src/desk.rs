@@ -312,6 +312,15 @@ impl<'a> Desk<'a> {
         Ok(self.store.record_second_ok(now)?)
     }
 
+    /// When the second location was last up to date.
+    pub fn second_ok(&self) -> Option<i64> {
+        self.store.state().and_then(|s| s.second_ok)
+    }
+
+    pub fn set_second(&mut self, second: Option<PathBuf>) {
+        self.store.set_second(second);
+    }
+
     /// Removes the backups and recovery files of earlier passwords, after the
     /// user asked for it. Returns how many could not be removed.
     pub fn forget_old_periods(&self, session: &Session) -> Result<usize> {

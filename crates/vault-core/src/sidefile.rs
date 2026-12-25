@@ -103,6 +103,20 @@ impl Vault {
         })
     }
 
+    /// Whether the entry already is as the draft would make it.
+    pub fn has_draft(&self, draft: &Draft) -> bool {
+        let same = |f: &DraftField| {
+            let mine = self.field(&draft.entry, &f.name);
+            mine.map_or(f.value.is_empty(), |v| *v == *f.value)
+        };
+        let names = self.field_names(&draft.entry);
+        self.place(&draft.entry) == Some((Some(draft.group), false))
+            && draft.fields.iter().all(same)
+            && names
+                .iter()
+                .all(|(name, _)| draft.fields.iter().any(|f| f.name == *name))
+    }
+
     /// Carries out a draft: changes its entry, or adds one if that is gone.
     pub fn apply_draft(&mut self, draft: &Draft, now: i64) -> Result<()> {
         let mut edits: Vec<FieldEdit> = draft.fields.iter().map(DraftField::edit).collect();

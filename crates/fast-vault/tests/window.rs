@@ -1,0 +1,422 @@
+//! What a user does, from the first start on.
+
+mod common;
+
+use std::path::PathBuf;
+
+use common::{ONE, SECRET, Stage, TWO};
+use fast_ui::input::Key;
+use fast_ui::theme::{DARK, LIGHT};
+use fast_vault::app::{Act, Alert, Browse, Field, Page, Screen, Slot, Want};
+use vault_store::fake::FakeDisk;
+use zeroize::Zeroizing;
+
+#[test]
+fn from_the_first_start_to_a_copied_password() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.fill(Slot::New, "short");
+    s.key(Key::Enter);
+    s.sees("至少要 12 個字");
+    let code = s.make_vault(ONE);
+    assert_eq!(code.len(), 44);
+    s.add("檔案伺服器", "svc_backup", SECRET);
+    s.add("路由器", "admin", "other-Pw-1");
+    assert_eq!(s.app.lines.0.len(), 2);
+
+    // The secret is on show only while the button is held.
+    s.app.search();
+    s.type_into(Slot::Search, "SVC_");
+    assert_eq!(s.app.lines.0.len(), 1);
+    s.key(Key::Down);
+    assert_eq!(s.secret_of_selected(), SECRET);
+    assert!(!s.words().contains(SECRET));
+    let r = s
+        .app
+        .form
+        .button(Act::ShowField(Field::Secret))
+        .unwrap()
+        .rect;
+    let (x, y) = (r.x + 5.0, r.y + 5.0);
+    let down = fast_ui::input::Event::Down(x, y);
+    s.view.mouse(&mut s.app, &down);
+    assert!(s.words().contains(SECRET));
+    let up = fast_ui::input::Event::Up(x, y);
+    s.view.mouse(&mut s.app, &up);
+    assert!(!s.words().contains(SECRET));
+
+    // Copied, and taken back in time.
+    s.wants.clear();
+    assert!(s.app.chord('C', false));
+    s.settle();
+    assert!(matches!(s.wants.as_slice(), [Want::Copy(v)] if **v == *SECRET));
+    s.pass(15);
+    assert_eq!(s.wants.len(), 1);
+    s.pass(10);
+    assert!(matches!(s.wants.as_slice(), [_, Want::ClearCopy]));
+
+    // Locked after five minutes without anyone.
+    s.now.idle = Some(300_000);
+    s.settle();
+    assert!(s.app.session.is_none() && s.app.lines.0.is_empty());
+    assert!(!s.words().contains("檔案伺服器"));
+    s.now.idle = Some(0);
+    s.unlock(TWO);
+    s.sees("主密碼不對");
+    s.unlock(ONE);
+    assert_eq!(s.app.lines.0.len(), 2);
+}
+
+#[test]
+fn an_edit_cut_off_by_locking_comes_back() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u", "old-Pw-1");
+    s.act(Act::Edit);
+    s.fill(Slot::Secret, SECRET);
+    // Neither a click on the list nor Escape throws it away.
+    s.key(Key::Escape);
+    let list = s.app.list.rect();
+    s.click_at(list.x + 5.0, list.y + 5.0);
+    assert!(matches!(s.app.page, Page::Edit(_)));
+    s.lock();
+    s.unlock(ONE);
+    assert!(matches!(s.app.page, Page::Drafts));
+    s.sees("和現在不同的欄位：密碼");
+    s.click(Act::DraftApply(0));
+    assert_eq!(s.app.typed(Slot::Secret), SECRET);
+    s.click(Act::Save);
+    assert!(matches!(s.app.page, Page::Entry));
+    assert_eq!(s.secret_of_selected(), SECRET);
+    s.lock();
+    s.unlock(ONE);
+    assert!(matches!(s.app.page, Page::Entry));
+    assert!(
+        !fast_vault::pages::alerts(&s.app)
+            .iter()
+            .any(|a| a.0 == Alert::Drafts)
+    );
+
+    // An editor in which nothing was changed leaves no draft.
+    s.app.key(Key::Down, false);
+    s.act(Act::Edit);
+    s.lock();
+    s.unlock(ONE);
+    assert!(matches!(s.app.page, Page::Entry));
+}
+
+#[test]
+fn an_answer_that_comes_after_locking_opens_nothing() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.lock();
+    s.type_into(Slot::Password, ONE);
+    s.app.key(Key::Enter, false);
+    for _ in 0..2 {
+        s.work();
+        let late: Vec<_> = s.answers.drain(..).collect();
+        assert!(!late.is_empty());
+        s.app.lock();
+        for (epoch, done) in late {
+            s.app.done(epoch, done);
+        }
+        assert!(s.app.session.is_none());
+        s.settle();
+        assert!(matches!(s.app.screen, Screen::Gate { .. }));
+        s.type_into(Slot::Password, ONE);
+        s.app.key(Key::Enter, false);
+    }
+    s.settle();
+    assert!(s.app.session.is_some());
+}
+
+#[test]
+fn the_recovery_code_leads_to_a_new_password() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    let code = s.make_vault(ONE);
+    s.add("a", "u", SECRET);
+    s.lock();
+    s.click(Act::WithCode);
+    s.fill(Slot::Password, &code.to_lowercase());
+    s.click(Act::Unlock);
+    assert!(
+        matches!(s.app.page, Page::Password { forced: true }),
+        "{}",
+        s.words()
+    );
+    // Nothing else can be done before.
+    s.key(Key::Escape);
+    s.app.chord('N', false);
+    assert!(matches!(s.app.page, Page::Password { forced: true }));
+    s.fill(Slot::New, TWO);
+    s.fill(Slot::Again, TWO);
+    s.click(Act::NewPassword);
+    s.confirm_code();
+    s.lock();
+    s.unlock(ONE);
+    assert!(s.app.session.is_none());
+    s.unlock(TWO);
+    s.app.key(Key::Down, false);
+    assert_eq!(s.secret_of_selected(), SECRET);
+}
+
+#[test]
+fn import_change_and_go_back() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let csv = "name,url,username,password\n甲,https://a.example,u1,p-Import-1\n乙,,u2,p-Import-2\n甲,https://a.example,u1,p-Import-1\n";
+    let bytes = Zeroizing::new(csv.as_bytes().to_vec());
+    s.app
+        .picked(Browse::Import, PathBuf::from("/x/瀏覽器.csv"), Some(bytes));
+    s.settle();
+    s.sees("讀到 3 筆，會匯入 2 筆。");
+    s.click(Act::ImportNow);
+    assert_eq!(s.app.lines.0.len(), 2);
+
+    s.app.key(Key::Down, false);
+    s.act(Act::ToBin);
+    assert_eq!(s.app.lines.0.len(), 1);
+    s.act(Act::Copies);
+    assert!(matches!(&s.app.page, Page::Backups(Some(c)) if c.len() >= 2));
+    s.click(Act::Backup(1));
+    s.sees("會變回舊的內容（1 個）");
+    s.click(Act::Restore);
+    assert_eq!(s.app.lines.0.len(), 2, "{}", s.words());
+    s.lock();
+    s.unlock(ONE);
+    assert_eq!(s.app.lines.0.len(), 2);
+}
+
+#[test]
+fn a_new_entry_goes_into_a_new_group() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "x");
+    s.fill(Slot::Secret, SECRET);
+    s.click(Act::EditGroup);
+    s.type_into(Slot::Menu, "伺服器");
+    s.key(Key::Enter);
+    assert!(matches!(s.app.page, Page::Edit(_)));
+    assert_eq!(s.app.typed(Slot::Secret), SECRET);
+    s.fill(Slot::CustomName, "PIN");
+    s.key(Key::Enter);
+    s.type_into(Slot::Custom(0), "0420");
+    s.click(Act::Save);
+    s.sees("伺服器");
+    assert_eq!(s.app.value(Field::Custom(0)).unwrap().as_str(), "0420");
+    assert!(!s.words().contains("0420"));
+}
+
+/// Tab reaches everything and comes round again, on every page.
+#[test]
+fn the_keyboard_reaches_everything() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u", SECRET);
+    for page in [Act::Edit, Act::History, Act::Copies, Act::NewPassword] {
+        s.act(page);
+        let mut rounds = 0;
+        for _ in 0..80 {
+            s.app.key(Key::Tab, false);
+            rounds += usize::from(s.app.editing() == Some(Slot::Search));
+        }
+        assert!(rounds >= 2, "{page:?}");
+        for _ in 0..80 {
+            s.app.key(Key::Tab, true);
+        }
+        s.app.page = Page::Entry;
+        s.app.open();
+    }
+}
+
+/// Pictures to look at: set FASTVAULT_PICTURES to a folder.
+#[test]
+fn pictures() {
+    let Some(folder) = std::env::var_os("FASTVAULT_PICTURES").map(PathBuf::from) else {
+        return;
+    };
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    let shot = |s: &mut Stage, name: &str| {
+        for (theme, kind) in [(LIGHT, "light"), (DARK, "dark")] {
+            let svg = svg(&s.shapes(theme));
+            std::fs::write(folder.join(format!("{name}-{kind}.svg")), svg).unwrap();
+        }
+    };
+    shot(&mut s, "01-new");
+    s.fill(Slot::New, "short");
+    s.key(Key::Enter);
+    shot(&mut s, "02-weak");
+    s.fill(Slot::New, ONE);
+    s.fill(Slot::Again, ONE);
+    s.click(Act::Create);
+    shot(&mut s, "03-code");
+    s.confirm_code();
+    shot(&mut s, "04-empty");
+    let csv = "name,url,username,password,notes\n檔案伺服器,https://files.example,svc_backup,Pw-1-abc,備援主機在機房 B\n路由器,https://10.0.0.1,admin,Pw-2-abc,\n資料庫,,report_reader,Pw-3-abc,\n監控平台,https://mon.example,ops,Pw-4-abc,\n報表系統,https://bi.example,viewer,Pw-5-abc,\n郵件閘道,https://mail.example,postmaster,,\n報表系統,https://bi.example,viewer,Pw-5-abc,\n";
+    let bytes = Zeroizing::new(csv.as_bytes().to_vec());
+    s.app
+        .picked(Browse::Import, PathBuf::from("/x/瀏覽器.csv"), Some(bytes));
+    s.settle();
+    shot(&mut s, "05-import");
+    s.click(Act::ImportNow);
+    s.app.key(Key::Down, false);
+    s.app.key(Key::Down, false);
+    s.settle();
+    shot(&mut s, "06-entry");
+    s.act(Act::Edit);
+    s.fill(Slot::CustomName, "PIN");
+    s.key(Key::Enter);
+    s.type_into(Slot::Custom(0), "0420");
+    s.fill(Slot::Title, "路由器（新）");
+    shot(&mut s, "07-edit");
+    s.click(Act::Save);
+    shot(&mut s, "08-saved");
+    s.act(Act::History);
+    shot(&mut s, "09-history");
+    s.app.act(Act::Version(0));
+    shot(&mut s, "10-version");
+    s.act(Act::Copies);
+    shot(&mut s, "11-backups");
+    s.click(Act::Backup(1));
+    shot(&mut s, "12-restore");
+    s.act(Act::Cancel);
+    s.act(Act::NewPassword);
+    shot(&mut s, "13-password");
+    s.act(Act::Warning(Alert::NoSecond));
+    shot(&mut s, "14-settings");
+    s.act(Act::Later);
+    s.act(Act::Menu);
+    shot(&mut s, "15-menu");
+    s.key(Key::Escape);
+    s.act(Act::Edit);
+    s.fill(Slot::Notes, "改到一半");
+    s.lock();
+    shot(&mut s, "16-locked");
+    s.unlock(TWO);
+    shot(&mut s, "17-wrong");
+    s.unlock(ONE);
+    shot(&mut s, "18-drafts");
+    s.lock();
+    s.click(Act::Copies);
+    shot(&mut s, "19-choose");
+}
+
+fn svg(shapes: &[fast_ui::paint::Shape]) -> String {
+    use fast_ui::paint::{Align, Font, Shape};
+    use std::fmt::Write;
+    let (w, h) = common::SIZE;
+    let mut out = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}">"#);
+    let escape = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;");
+    let mut clips = 0;
+    for shape in shapes {
+        let _ = match shape {
+            Shape::Fill {
+                rect: r,
+                radius,
+                color,
+            } => write!(
+                out,
+                r##"<rect x="{}" y="{}" width="{}" height="{}" rx="{radius}" fill="#{color:06x}"/>"##,
+                r.x,
+                r.y,
+                r.w.max(0.0),
+                r.h.max(0.0)
+            ),
+            Shape::Frame {
+                rect,
+                radius,
+                color,
+                width,
+            } => {
+                let r = rect.inset(width / 2.0);
+                write!(
+                    out,
+                    r##"<rect x="{}" y="{}" width="{}" height="{}" rx="{radius}" fill="none" stroke="#{color:06x}" stroke-width="{width}"/>"##,
+                    r.x,
+                    r.y,
+                    r.w.max(0.0),
+                    r.h.max(0.0)
+                )
+            }
+            Shape::Icon { x, y, icon, color } => {
+                let mut d = String::new();
+                for stroke in icon.strokes() {
+                    for (n, p) in stroke.iter().enumerate() {
+                        let _ = write!(
+                            d,
+                            "{}{} {}",
+                            if n == 0 { 'M' } else { 'L' },
+                            x + p.0,
+                            y + p.1
+                        );
+                    }
+                }
+                for c in icon.circles() {
+                    let _ = write!(
+                        out,
+                        r##"<circle cx="{}" cy="{}" r="{}" fill="none" stroke="#{color:06x}" stroke-width="1.5"/>"##,
+                        x + c.0,
+                        y + c.1,
+                        c.2
+                    );
+                }
+                write!(
+                    out,
+                    r##"<path d="{d}" fill="none" stroke="#{color:06x}" stroke-width="1.5" stroke-linecap="round"/>"##
+                )
+            }
+            Shape::Text(t) => {
+                let r = t.rect();
+                let align = match t.align() {
+                    Align::Start => "left",
+                    Align::Center => "center",
+                    _ => "right",
+                };
+                let family = if t.font() == Font::Mono {
+                    "monospace"
+                } else {
+                    "sans-serif"
+                };
+                let weight = if t.font() == Font::Title { 600 } else { 400 };
+                let (space, line) = if t.wraps() {
+                    ("pre-wrap;overflow-wrap:anywhere", t.font().line())
+                } else {
+                    ("pre;text-overflow:ellipsis", r.h)
+                };
+                write!(
+                    out,
+                    r##"<foreignObject x="{}" y="{}" width="{}" height="{}"><div xmlns="http://www.w3.org/1999/xhtml" style="font:{weight} {}px/{line}px {family},'Noto Sans CJK TC';color:#{:06x};text-align:{align};white-space:{space};overflow:hidden">{}</div></foreignObject>"##,
+                    r.x,
+                    r.y,
+                    r.w.max(0.0),
+                    r.h.max(0.0),
+                    t.font().size(),
+                    t.color(),
+                    escape(t.text())
+                )
+            }
+            Shape::Clip(r) => {
+                clips += 1;
+                write!(
+                    out,
+                    r#"<clipPath id="c{clips}"><rect x="{}" y="{}" width="{}" height="{}"/></clipPath><g clip-path="url(#c{clips})">"#,
+                    r.x,
+                    r.y,
+                    r.w.max(0.0),
+                    r.h.max(0.0)
+                )
+            }
+            Shape::Unclip => write!(out, "</g>"),
+            _ => Ok(()),
+        };
+    }
+    out + "</svg>"
+}

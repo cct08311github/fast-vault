@@ -541,6 +541,11 @@ impl Vault {
         self.db.field(entry, name)
     }
 
+    /// The group of an entry, and whether it is in the recycle bin.
+    pub(crate) fn place(&self, entry: &Id) -> Option<(Option<Id>, bool)> {
+        self.db.place(entry)
+    }
+
     pub fn field_names(&self, entry: &Id) -> Vec<(String, bool)> {
         self.db.field_names(entry)
     }

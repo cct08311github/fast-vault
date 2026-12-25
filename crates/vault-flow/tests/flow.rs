@@ -11,7 +11,7 @@ use vault_core::sidefile::{Draft, DraftField};
 use vault_core::tree::FieldEdit;
 use vault_core::vault::Vault;
 use vault_core::xml::Element;
-use vault_flow::session::CarriedOver;
+use vault_flow::session::as_new_entry;
 use vault_flow::{After, Copy, Desk, DraftBox, Error, Look, Opened, Place, Session, World};
 use vault_store::Store;
 use vault_store::fake::{Content, CrashMode, FakeDisk, Variant};
@@ -243,47 +243,58 @@ fn draft_of(fields: &[DraftField], entry: Id) -> Draft {
 }
 
 #[test]
-fn a_file_changed_elsewhere_is_reloaded_and_the_edit_carried_over() {
+fn an_edit_of_a_file_changed_elsewhere_comes_back_as_a_draft() {
     let d = disk();
     let (mut desk, mut session, id) = start(&d);
-    // Another entry was added there: ours is applied.
-    elsewhere(&d, ONE, ONE, |db| {
-        top(db).push(Element::with(
-            "Entry",
-            [Element::with_text("UUID", "BwcHBwcHBwcHBwcHBwcHBw==")],
-        ))
-    });
-    let changed = with_password(&session, &id, "x2");
-    let (outcome, after) = save(&mut desk, &mut session, &changed);
-    assert_eq!(outcome, Outcome::ChangedElsewhere);
-    assert!(matches!(after, After::Reload));
-    assert_eq!(password(&session, &id), "x1");
-    let mut newer = unlock(&mut desk, ONE);
-    let mut vault = newer.vault().clone();
-    let mine = draft(&session, id, "x2");
-    let how = session.carry_over(mine, &mut vault, "（衝突副本）", w!());
-    assert_eq!(how, Ok(CarriedOver::Applied));
-    saved(&mut desk, &mut newer, &vault);
-    assert_eq!(newer.vault().entries().len(), 2);
-
-    // The same entry was changed there: both stay.
     elsewhere(&d, ONE, ONE, |db| {
         let entry = top(db).elements_mut().find(|e| e.name == "Entry").unwrap();
         let mut strings = entry.elements_mut().filter(|e| e.name == "String");
         let title = strings.find(|e| e.text_of("Key").as_deref() == Some("Title"));
         title.unwrap().set_text("Value", "theirs");
     });
-    let session = newer;
-    let mut newer = unlock(&mut desk, ONE);
-    let mut vault = newer.vault().clone();
-    let mine = draft(&session, id, "x5");
-    let how = session.carry_over(mine, &mut vault, "（衝突副本）", w!());
-    assert_eq!(how, Ok(CarriedOver::AsCopy));
-    saved(&mut desk, &mut newer, &vault);
-    let titles = newer.vault().entries().into_iter();
-    let titles: Vec<String> = titles.map(|e| e.title.to_string()).collect();
-    assert!(titles.contains(&"theirs".into()) && titles.contains(&"a（衝突副本）".into()));
-    assert_eq!(password(&newer, &id), "x2");
+    let changed = with_password(&session, &id, "x2");
+    let (outcome, after) = save(&mut desk, &mut session, &changed);
+    assert_eq!(outcome, Outcome::ChangedElsewhere);
+    assert!(matches!(after, After::Reload));
+    assert_eq!(password(&session, &id), "x1");
+    let mut drafts = DraftBox::new(desk.files());
+    let mine = draft(&session, id, "x2");
+    let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
+    drafts.put(bytes, None);
+
+    // It is not applied over what the other program wrote; both can stay.
+    let mut session = unlock(&mut desk, ONE);
+    assert_eq!(drafts.load(&mut session, ONE, w!()), Ok(vec![]));
+    let (_, open) = session.drafts().next().unwrap();
+    let copy = as_new_entry(open, "（衝突副本）", w!()).unwrap();
+    let mut vault = session.vault().clone();
+    vault.apply_draft(&copy, NOW).unwrap();
+    saved(&mut desk, &mut session, &vault);
+    assert_eq!(session.vault().entries().len(), 2);
+    assert_eq!(password(&session, &id), "x1");
+    assert_eq!(password(&session, &copy.entry), "x2");
+}
+
+#[test]
+fn a_draft_whose_save_went_through_after_all_is_not_offered() {
+    let d = disk();
+    let (mut desk, mut session, id) = start(&d);
+    let mut drafts = DraftBox::new(desk.files());
+    let changed = with_password(&session, &id, "x2");
+    let (cipher, _) = session.begin_save(&changed, w!()).unwrap();
+    // Locked before the answer came.
+    let mine = draft(&session, id, "x2");
+    let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
+    assert!(drafts.put(bytes, None).is_some());
+    assert_eq!(desk.save(&cipher, NOW).outcome, Outcome::Saved);
+    desk.lock();
+
+    let mut session = unlock(&mut desk, ONE);
+    assert_eq!(drafts.load(&mut session, ONE, w!()), Ok(vec![]));
+    assert_eq!(session.drafts().count(), 0);
+    assert_eq!(password(&session, &id), "x2");
+    drafts.tidy();
+    assert_eq!(desk.files().drafts().unwrap().len(), 0);
 }
 
 #[test]

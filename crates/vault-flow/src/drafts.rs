@@ -59,6 +59,10 @@ impl<'a> DraftBox<'a> {
         self.unwritten.is_empty()
     }
 
+    pub fn all_written(&self) -> bool {
+        self.unwritten.is_empty()
+    }
+
     /// The draft was applied and saved, or the user discarded it.
     pub fn finish(&mut self, name: String) {
         self.done.push(name);
@@ -108,6 +112,14 @@ impl<'a> DraftBox<'a> {
         open.retain(|(name, _)| !replaced.contains(name));
         other.retain(|d| !replaced.contains(&d.name));
         self.done.extend(replaced);
+        // Locked while a save was under way that then went through.
+        open.retain(|(name, open)| {
+            let saved = session.vault().has_draft(&open.draft());
+            if saved {
+                self.done.push(name.clone());
+            }
+            !saved
+        });
         session.drafts = open;
         Ok(other)
     }

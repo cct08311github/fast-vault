@@ -93,6 +93,10 @@ impl<'a> Store<'a> {
         }
     }
 
+    pub fn set_second(&mut self, second: Option<std::path::PathBuf>) {
+        self.files.layout.second = second;
+    }
+
     /// An independent handle for the work outside the queue.
     pub fn files(&self) -> Files<'a> {
         self.files.clone()
