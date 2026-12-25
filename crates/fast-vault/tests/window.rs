@@ -574,3 +574,36 @@ fn what_refers_to_other_fields_is_copied_only_on_a_second_word() {
     s.act(Act::CopyField(Field::Secret));
     assert_eq!(copies(&s), 1);
 }
+
+#[test]
+fn an_attachment_goes_to_the_entry_it_was_picked_for() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u1", "Pw-1");
+    s.add("b", "u2", "Pw-2");
+    s.app.search();
+    s.app.key(Key::Down, false);
+    s.app.key(Key::Home, false);
+    let asked = s.app.selected().unwrap();
+    s.wants.clear();
+    s.act(Act::Attach);
+    assert!(matches!(s.wants.as_slice(), [Want::Browse(Browse::Attachment(id))] if *id == asked));
+    // While the file is read, the arrow keys still work.
+    s.app.key(Key::Down, false);
+    let other = s.app.selected().unwrap();
+    assert_ne!(asked, other);
+    let bytes = Zeroizing::new(b"x".to_vec());
+    let path = PathBuf::from("/x/att.bin");
+    s.app.take_in(Browse::Attachment(asked), path, bytes);
+    s.settle();
+    let vault = s.app.vault().unwrap();
+    assert_eq!(vault.attachment_names(&asked), ["att.bin"]);
+    assert!(vault.attachment_names(&other).is_empty());
+
+    // Locked while the window for picking was open: nothing is read.
+    s.lock();
+    let path = PathBuf::from("/x/att.bin");
+    s.app.picked(Browse::Attachment(asked), path);
+    assert!(s.app.busy.is_none());
+}

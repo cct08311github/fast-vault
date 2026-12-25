@@ -1,6 +1,8 @@
 # Costs money on this private repository, so it runs only when asked: put a
 # label on the pull request (remove it first if it is already there).
-# "check" runs everything, "check-window" only the test of the real window.
+#   check-window   only the test of the real window
+#   check          all tests
+#   check-release  tests, clippy and the release build; a must before a release
 name: Check
 
 on:
@@ -12,21 +14,22 @@ permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ github.ref }}-${{ github.event.label.name }}
   cancel-in-progress: true
 
 jobs:
   windows:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.label.name, 'check')
+    if: github.event_name == 'workflow_dispatch' || contains(fromJSON('["check", "check-window", "check-release"]'), github.event.label.name)
     runs-on: windows-latest
     timeout-minutes: 20
     env:
       ONLY_WINDOW: ${{ github.event.label.name == 'check-window' }}
+      RELEASE: ${{ github.event_name == 'workflow_dispatch' || github.event.label.name == 'check-release' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - if: env.ONLY_WINDOW == 'false'
+      - if: env.RELEASE == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - if: env.ONLY_WINDOW == 'false'
         run: cargo test --locked --workspace --no-fail-fast
@@ -47,5 +50,5 @@ jobs:
               "PICTURE $($_.BaseName) " + $text.Substring($at, [Math]::Min(4000, $text.Length - $at))
             }
           }
-      - if: env.ONLY_WINDOW == 'false'
+      - if: env.RELEASE == 'true'
         run: cargo build --locked --release -p fast-vault

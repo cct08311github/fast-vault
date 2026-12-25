@@ -89,6 +89,10 @@ impl App {
         if what == Browse::Second {
             self.set_second(Some(path));
         } else {
+            // It may have locked while the window for picking was open.
+            if self.busy.is_some() || self.vault().is_none() != (what == Browse::Recovery) {
+                return;
+            }
             self.busy = Some("正在讀取檔案…");
             self.tell(Job::Outside(OutsideJob::Read(what, path)));
         }
@@ -105,10 +109,7 @@ impl App {
                 let code = self.secret(Slot::Password);
                 self.unlock(Key::CodeFor(Arc::new(bytes.to_vec()), code));
             }
-            Browse::Attachment => {
-                let Some(id) = self.selected() else {
-                    return;
-                };
+            Browse::Attachment(id) => {
                 let now = self.now.secs;
                 self.change("附件已加入", |vault, _| {
                     vault.attach(&id, &name, &bytes, now)

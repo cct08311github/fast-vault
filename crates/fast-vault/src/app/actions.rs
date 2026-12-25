@@ -144,7 +144,11 @@ impl App {
                     self.go(Page::Entry);
                 }
             }
-            Act::Attach => self.wants.push(Want::Browse(Browse::Attachment)),
+            Act::Attach => {
+                if let Some(id) = self.selected() {
+                    self.wants.push(Want::Browse(Browse::Attachment(id)));
+                }
+            }
             Act::SaveAttachment(n) => {
                 if let (Some(id), Some(vault)) = (self.selected(), self.vault())
                     && let Some(name) = vault.attachment_names(&id).get(n)

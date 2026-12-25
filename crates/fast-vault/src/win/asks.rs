@@ -50,7 +50,7 @@ pub fn open(owner: HWND, what: Browse) -> Result<Option<PathBuf>> {
     let (title, kinds) = match what {
         Browse::Recovery => (w!("選擇復原檔"), vec![vaults, all]),
         Browse::Import => (w!("選擇要匯入的檔案"), vec![tables, all]),
-        Browse::Attachment => (w!("選擇附件"), vec![all]),
+        Browse::Attachment(_) => (w!("選擇附件"), vec![all]),
         Browse::Second => (w!("選擇第二個備份位置"), Vec::new()),
     };
     // SAFETY: plain COM calls; every text is static.

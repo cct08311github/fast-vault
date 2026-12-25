@@ -554,7 +554,7 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         }
         // The key that is held down goes up in another window.
         WM_KILLFOCUS => {
-            with(|f| f.app.key_up());
+            update(|f| f.app.key_up());
         }
         WM_TIMER => tick(),
         ARRIVED => {

@@ -188,7 +188,8 @@ pub enum Want {
 pub enum Browse {
     Recovery,
     Import,
-    Attachment,
+    /// For this entry, whichever is selected by the time the file is read.
+    Attachment(Id),
     Second,
 }
 

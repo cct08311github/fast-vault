@@ -66,10 +66,11 @@ fn load_only_from_safe_places() -> io::Result<()> {
     })
 }
 
-/// How much may be kept out of the page file goes by this.
+/// How much may be kept out of the page file goes by the first number. The
+/// second leaves room for deriving a key next to a large vault.
 fn room_for_locked_pages() -> io::Result<()> {
     // SAFETY: sizes only.
-    ok(unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), 8 << 20, 256 << 20) })
+    ok(unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), 8 << 20, 1 << 30) })
 }
 
 /// Ends the program at once. The usual ways to give up go through Windows

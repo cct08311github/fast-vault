@@ -15,10 +15,13 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 ## 建置與測試
 
 - `cargo fmt --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace --no-fail-fast`。
-- Windows 檢查在 `.github/workflows/check.yml`，因為要花錢，只在 PR 加上標籤 `check` 時才跑。
+- 在 Linux 或 Mac 上另外檢查 Windows 的程式碼（免費）：`cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`。
+- 視窗測試先在 Linux 用 Wine 跑：`scripts/wine-test.sh`。
+- 真正的 Windows 檢查在 `.github/workflows/check.yml`。它要花錢，額度由四個私人儲存庫共用，所以只在 PR 加上標籤時才跑（已有就先拿掉再加）：`check-window` 只跑視窗測試，`check` 跑全部測試，`check-release` 再加 clippy 與正式版建置。
 
 ## 這個儲存庫要注意的事
 
+- 節省 GitHub 額度：同一輪的修改收齊、本機與 Wine 都通過後才貼標籤；只改文件或檢查設定時不貼；連續兩次失敗就先在本機查原因。Wine 通過不能代替 Windows。發佈的那個提交一定要通過 `check-release`。
 - **設計第 9 節（供應密碼給 FastRemote）不可動工，要重新設計並再評審。**
 - 密碼學運算用現成套件，不自創。`keepass` 套件只當測試對照。
 - FastVault 自己的資料只能放 KDBX 的 CustomData：KeePassXC 存檔會丟掉不認得的 XML 元素；合併資料庫時，連 Meta 的 CustomData 也可能整組移除（實測 2.7.6 命令列版）。
