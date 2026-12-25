@@ -11,7 +11,7 @@ use crate::{Error, Files, Hash, KeyId, MAX_FILE, hash};
 const LATEST: usize = 20;
 const DAYS: i64 = 30;
 const MONTHS: i64 = 12;
-const PARTIAL: &str = ".partial";
+pub(crate) const PARTIAL: &str = ".partial";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupKind {
@@ -64,6 +64,16 @@ fn partial(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(PARTIAL);
     name.into()
+}
+
+/// The file that something left by an interrupted write was to become.
+fn intended(name: &str) -> Option<&str> {
+    let name = name.strip_suffix(PARTIAL)?;
+    // With or without the random part.
+    Some(
+        name.split_once(".kdbx.")
+            .map_or(name, |(n, _)| &name[..n.len() + 5]),
+    )
 }
 
 /// What is left of earlier periods.
@@ -136,7 +146,13 @@ impl Files<'_> {
         let Some((path, bytes)) = found.next() else {
             return false;
         };
-        path.starts_with(&local) || self.write_recovery(key_id, now, &bytes).is_ok()
+        if path.parent() == Some(&local) {
+            return true;
+        }
+        // Under the name that is on the user's paper, if that is still free.
+        let name = path.file_name().and_then(|n| n.to_str());
+        name.is_some_and(|n| self.put_in_period(key_id, n, &bytes).is_ok())
+            || self.write_recovery(key_id, now, &bytes).is_ok()
     }
 
     /// Removes the other recovery files of the period, in each place that
@@ -144,7 +160,7 @@ impl Files<'_> {
     pub fn keep_one_recovery(&self, key_id: &KeyId, wanted: &Hash) {
         let all = self.recoveries(key_id);
         for dir in self.period_everywhere(key_id) {
-            let here = || all.iter().filter(|(path, _)| path.starts_with(&dir));
+            let here = || all.iter().filter(|(path, _)| path.parent() == Some(&dir));
             if here().any(|(_, bytes)| hash(bytes) == *wanted) {
                 for (path, _) in here().filter(|(_, bytes)| hash(bytes) != *wanted) {
                     let _ = self.disk.remove(path);
@@ -163,21 +179,35 @@ impl Files<'_> {
         let past: BTreeSet<_> = past.iter().filter_map(folder).collect();
         let keep = folder(keep);
         let mut removed = Removed::default();
+        if let Some(second) = &self.layout.second {
+            // Missing is not the same as empty here.
+            self.disk.list(second)?;
+        }
         let roots = std::iter::once(self.layout.backups()).chain(self.layout.second.clone());
         for root in roots {
-            if self.layout.second.as_ref() == Some(&root) {
-                // Missing is not the same as empty here.
-                self.disk.list(&root)?;
-            }
-            for backup in self.backups(&root)? {
-                let period = backup.path.parent().and_then(Path::file_name);
-                if period == keep.as_deref() {
+            for period in self.list(&root)? {
+                let name = OsString::from(&period.name);
+                if !period.is_dir || !names::is_period(&period.name) || Some(&name) == keep.as_ref()
+                {
                     continue;
                 }
-                if !period.is_some_and(|p| past.contains(p)) {
-                    removed.unknown += 1;
-                } else if self.disk.remove(&backup.path).is_err() {
-                    removed.stuck += 1;
+                let is_past = past.contains(&name);
+                let count = match is_past {
+                    true => &mut removed.stuck,
+                    false => &mut removed.unknown,
+                };
+                let dir = root.join(name);
+                let Ok(items) = self.list(&dir) else {
+                    // Somebody else's, or as good as.
+                    *count += 1;
+                    continue;
+                };
+                for item in items.iter().filter(|i| !i.is_dir) {
+                    // Also what an interrupted write left behind.
+                    let ours = kind(intended(&item.name).unwrap_or(&item.name)).is_some();
+                    if ours && !(is_past && self.disk.remove(&dir.join(&item.name)).is_ok()) {
+                        *count += 1;
+                    }
                 }
             }
         }
@@ -209,6 +239,7 @@ impl Files<'_> {
             .list(&dir)
             .unwrap_or_default()
             .into_iter()
+            .filter(|i| !i.is_dir)
             .filter_map(|i| parse_backup(&i.name).map(|b| (b.time, b.revision, i.name)))
             .collect();
         // The newest is the likely match.
@@ -230,10 +261,9 @@ impl Files<'_> {
             .map(|i| i.name)
             .collect();
         // Left by an interrupted write. Recovery files are left alone.
-        let partials = names.iter().filter(|n| {
-            n.strip_suffix(PARTIAL)
-                .is_some_and(|n| parse_backup(n).is_some())
-        });
+        let partials = names
+            .iter()
+            .filter(|n| intended(n).is_some_and(|n| parse_backup(n).is_some()));
         for name in expired(&names, now).iter().chain(partials) {
             let path = dir.join(name);
             if path != verified {
@@ -255,6 +285,8 @@ impl Files<'_> {
         let mut differs = 0;
         // Newest verified copy of each folder.
         let mut newest = std::collections::BTreeMap::new();
+        // Folders with a bad copy, which is no reason to remove good ones.
+        let mut bad = BTreeSet::new();
         for backup in self.backups(&self.layout.backups())? {
             let (Some(name), Some(period)) = (
                 backup.path.file_name(),
@@ -273,11 +305,15 @@ impl Files<'_> {
                 Ok(there) if there == bytes => {}
                 Ok(_) | Err(DiskError::TooLarge) => {
                     differs += 1;
+                    bad.insert(dir);
                     continue;
                 }
                 Err(DiskError::NotFound) => {
                     self.disk.create_dir(&dir)?;
-                    self.write_verified(&partial(&copy), &copy, &bytes)?;
+                    // Another name each time: one may have been left behind.
+                    let mut tmp = copy.clone().into_os_string();
+                    tmp.push(format!(".{}", names::random()?));
+                    self.write_verified(&partial(Path::new(&tmp)), &copy, &bytes)?;
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -289,6 +325,7 @@ impl Files<'_> {
                 }
             }
         }
+        newest.retain(|dir, _| !bad.contains(dir));
         for (dir, (_, verified)) in newest {
             self.clean(&dir, &verified, now);
         }

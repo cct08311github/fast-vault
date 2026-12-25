@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub type Secret = [u8; 32];
 
@@ -18,7 +18,7 @@ pub type Keep = fn(&Secret) -> Arc<dyn Guard>;
 
 static KEEP: OnceLock<Keep> = OnceLock::new();
 
-/// To be called before any vault is opened. False if it was set already.
+/// False if it comes too late: a key is already kept in some other way.
 pub fn keep_keys_with(keep: Keep) -> bool {
     KEEP.set(keep).is_ok()
 }
@@ -45,22 +45,28 @@ pub(crate) struct Key(Arc<dyn Guard>);
 impl Key {
     /// Wipes `secret`.
     pub fn new(secret: &mut Secret) -> Self {
-        let kept = KEEP.get().copied().unwrap_or(plain)(secret);
+        let kept = (KEEP.get_or_init(|| plain))(secret);
         secret.zeroize();
         Self(kept)
     }
 
-    pub fn with<R>(&self, f: impl FnOnce(&Secret) -> R) -> R {
-        let (mut f, mut out) = (Some(f), None);
+    /// Returns nothing, since what is moved out leaves a copy on the stack.
+    pub fn with(&self, f: impl FnOnce(&Secret)) {
+        let mut f = Some(f);
         self.0.with(&mut |secret| {
             if let Some(f) = f.take() {
-                out = Some(f(secret));
+                f(secret);
             }
         });
-        match out {
-            Some(out) => out,
+        if f.is_some() {
             // Going on without the key could write a file nobody can open.
-            None => std::process::abort(),
+            std::process::abort();
         }
     }
+}
+
+/// Compiles only for a cipher or hash that wipes its keys when dropped, which
+/// each of those packages does only if asked to.
+pub(crate) fn wiped<T: ZeroizeOnDrop>(state: T) -> T {
+    state
 }

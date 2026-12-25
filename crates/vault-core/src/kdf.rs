@@ -8,7 +8,7 @@ use argon2::{Algorithm, Argon2, Block, Params, Version};
 use sha2::digest::{FixedOutputReset, Output};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{Error, Result};
 use crate::guard::Key;
@@ -29,10 +29,13 @@ const AES_KDF: [u8; 16] = 0xC9D9F39A628A4460BF740D08C18A4FEA_u128.to_be_bytes();
 const AES_KDF_KDBX4: [u8; 16] = 0x7C02BB8279A74AC0927D114A00648238_u128.to_be_bytes();
 
 /// A 32-byte secret on the heap, so moving its owner leaves no copy behind.
-type Secret = Box<Zeroizing<[u8; 32]>>;
+pub(crate) type Secret = Box<Zeroizing<[u8; 32]>>;
 
 /// Hashes straight into `out`; the hasher wipes its own state when dropped.
-pub(crate) fn hash_into<D: Digest + FixedOutputReset>(parts: &[&[u8]], out: &mut Output<D>) {
+pub(crate) fn hash_into<D>(parts: &[&[u8]], out: &mut Output<D>)
+where
+    D: Digest + FixedOutputReset + ZeroizeOnDrop,
+{
     let mut hasher = D::new();
     parts.iter().for_each(|p| Digest::update(&mut hasher, p));
     Digest::finalize_into_reset(&mut hasher, out);
@@ -74,15 +77,17 @@ impl TransformedKey {
         Self(Key::new(&mut key))
     }
 
-    pub(crate) fn with<R>(&self, f: impl FnOnce(&[u8; 32]) -> R) -> R {
-        self.0.with(f)
+    pub(crate) fn with(&self, f: impl FnOnce(&[u8; 32])) {
+        self.0.with(f);
     }
 
     /// Constant time.
     pub fn same(&self, other: &Self) -> bool {
         // One after the other: both may be the same guarded copy.
-        let other = other.with(|b| Zeroizing::new(*b));
-        self.with(|a| a.ct_eq(&*other).into())
+        let (mut copy, mut same) = (Secret::default(), false);
+        other.with(|b| copy.copy_from_slice(b));
+        self.with(|a| same = a.ct_eq(&**copy).into());
+        same
     }
 }
 
@@ -141,7 +146,7 @@ impl KdfParams {
         rng.fill(trial.as_mut())?;
         let start = Instant::now();
         new.derive(&CompositeKey::from_bytes(&trial), physical_memory)?;
-        let wanted = iterations_for(start.elapsed());
+        let mut wanted = iterations_for(start.elapsed());
         if let Self::Argon2 {
             memory_bytes,
             iterations,
@@ -155,7 +160,10 @@ impl KdfParams {
                 ..
             }) = old
             {
-                *memory_bytes = (*memory_bytes).max(*m);
+                let tried = *memory_bytes;
+                *memory_bytes = tried.max(*m);
+                // More memory takes longer to go over.
+                wanted = (wanted * tried).div_ceil(*memory_bytes);
                 least = m.saturating_mul(*t).div_ceil(*memory_bytes);
             }
             *iterations = wanted.max(least);
@@ -400,6 +408,9 @@ mod tests {
         assert!((3..=12).contains(&t));
         assert_eq!(passes(Some(&argon(64 * MIB, 100, 1))), (256 * MIB, 25));
         assert_eq!(passes(Some(&argon(512 * MIB, 20, 4))), (512 * MIB, 20));
+        // Four times the memory, so a quarter of the 3 to 12 passes.
+        let (m, t) = passes(Some(&argon(GIB, 1, 4)));
+        assert!(m == GIB && (1..=3).contains(&t), "{t}");
     }
 
     fn argon(memory_bytes: u64, iterations: u64, parallelism: u32) -> KdfParams {

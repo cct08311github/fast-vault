@@ -142,6 +142,9 @@ impl<'a> Desk<'a> {
     /// file can be read or the user goes on without.
     pub fn look(&mut self, without_unread: bool) -> Result<Look> {
         self.without_unread = without_unread;
+        if !self.store.read_state() && !without_unread {
+            return Err(Error::Unread);
+        }
         self.store.retry_swap()?;
         let start = self.store.startup()?;
         self.all_read(&start)?;

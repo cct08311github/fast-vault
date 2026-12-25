@@ -2,10 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::disk::DiskError;
 use crate::{Error, Files, Hash, KeyId, Store, names};
 
 const VERSION: u32 = 1;
 const MAX_STATE: u64 = 64 << 10;
+/// As for the vault itself (design 7.4).
+const MAX_REVISION: u64 = 1 << 62;
 
 /// One content of the vault file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +68,18 @@ impl State {
 }
 
 impl State {
+    /// Something we could have written.
+    fn is_sound(&self) -> bool {
+        let versions = self.current.iter().chain(&self.pending);
+        self.version == VERSION
+            && self.current.is_some() == self.current_key_id.is_some()
+            && self.pending.is_some() == self.pending_key_id.is_some()
+            && versions
+                .map(|v| v.revision)
+                .chain([self.max_revision])
+                .all(|r| r <= MAX_REVISION)
+    }
+
     /// The waiting file belongs to another master password than the main file.
     pub(crate) fn changes_password(&self) -> bool {
         self.pending.is_some()
@@ -76,11 +91,16 @@ impl State {
 }
 
 impl Files<'_> {
-    /// `None` when the file is missing, unreadable or not understood.
-    pub(crate) fn state_on_disk(&self) -> Option<State> {
-        let bytes = self.read_patiently(&self.layout.state(), MAX_STATE).ok()?;
-        let state: State = serde_json::from_slice(&bytes).ok()?;
-        (state.version == VERSION).then_some(state)
+    /// `None` when the file is missing or not understood.
+    pub(crate) fn state_on_disk(&self) -> Result<Option<State>, DiskError> {
+        match self.read_patiently(&self.layout.state(), MAX_STATE) {
+            Ok(bytes) => {
+                let state = serde_json::from_slice::<State>(&bytes).ok();
+                Ok(state.filter(State::is_sound))
+            }
+            Err(DiskError::NotFound | DiskError::TooLarge) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) fn write_state(&self, state: &State) -> Result<(), Error> {
@@ -93,6 +113,12 @@ impl Files<'_> {
         let written = (|| {
             self.disk.create_new(&tmp, &bytes)?;
             self.disk.sync(&tmp)?;
+            for _ in 0..5 {
+                match self.disk.replace(&tmp, &self.layout.state()) {
+                    Err(DiskError::Busy) => self.disk.wait(100),
+                    done => return done,
+                }
+            }
             self.disk.replace(&tmp, &self.layout.state())
         })();
         if written.is_err() {
@@ -106,6 +132,18 @@ impl Store<'_> {
     /// The newest record, written or not.
     pub fn state(&self) -> Option<State> {
         self.state.clone()
+    }
+
+    /// Tries again to read a record that is there but could not be read. False
+    /// if it still cannot; going on then means going on without it.
+    pub fn read_state(&mut self) -> bool {
+        if self.unread
+            && let Ok(state) = self.files.state_on_disk()
+        {
+            self.state = state;
+            self.unread = false;
+        }
+        !self.unread
     }
 
     /// True while the newest record is only in memory. No password may be
@@ -132,6 +170,7 @@ impl Store<'_> {
 
     pub(crate) fn hold(&mut self, state: State, written: bool) {
         self.state = Some(state);
+        self.unread = false;
         self.unsaved = !written;
     }
 

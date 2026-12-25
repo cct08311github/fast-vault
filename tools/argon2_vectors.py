@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Argon2 vectors from the PHC reference C code (argon2-cffi), for tests/argon2.rs.
+"""Argon2 vectors from the PHC reference C code (argon2-cffi), for tests/vectors.rs.
 
 Run with a Python that has argon2-cffi; the seed is fixed, so the output is too.
 """
@@ -19,7 +19,7 @@ def main():
         version = (0x10, 0x13)[i // 2 % 2]
         p = rng.randint(1, 8)
         low, high = 8 * p, 4096
-        # Mostly small memory so the test stays fast, with some up to the maximum.
+        # Mostly small memory so the test stays fast, with some up to 4 MiB.
         m = rng.randint(low, high if i % 8 == 0 else 256)
         t = rng.randint(1, 5)
         password = rng.randbytes(32)

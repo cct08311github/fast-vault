@@ -14,7 +14,8 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
-use crate::kdf::{KdfParams, TransformedKey, hash_into};
+use crate::guard::wiped;
+use crate::kdf::{KdfParams, Secret, TransformedKey, hash_into};
 use crate::random::Random;
 use crate::seal::{Sealed, Sealer};
 use crate::variant::{Cursor, VariantDict, put_sized};
@@ -224,7 +225,7 @@ impl Database {
         payload.extend_from_slice(&xml);
 
         let keys = Keys::new(&seed, key);
-        let data = encrypt(self.cipher, keys.cipher.as_ref(), iv, payload)?;
+        let data = encrypt(self.cipher, keys.cipher.as_slice(), iv, payload)?;
         let blocks = data.len().div_ceil(BLOCK) + 1;
         let size = header.len() + 64 + data.len() + blocks * 36;
         if size > MAX_FILE {
@@ -456,7 +457,7 @@ impl Locked {
 
         let mut data = Zeroizing::new(Vec::with_capacity(total));
         blocks.iter().for_each(|b| data.extend_from_slice(b));
-        decrypt(self.cipher, keys.cipher.as_ref(), &self.iv, &mut data)?;
+        decrypt(self.cipher, keys.cipher.as_slice(), &self.iv, &mut data)?;
         if self.compressed {
             data = gunzip(&data)?;
         }
@@ -549,18 +550,18 @@ impl<'a> InnerHeader<'a> {
 
 /// The per-save keys of KDBX 4. Filled in place, so there is one copy of each.
 struct Keys {
-    cipher: Zeroizing<[u8; 32]>,
+    cipher: Secret,
     base: Box<Zeroizing<[u8; 64]>>,
 }
 
 impl Keys {
     fn new(seed: &[u8], key: &TransformedKey) -> Self {
         let mut keys = Self {
-            cipher: Zeroizing::new([0; 32]),
+            cipher: Secret::default(),
             base: Box::new(Zeroizing::new([0; 64])),
         };
         key.with(|t| {
-            hash_into::<Sha256>(&[seed, t], (&mut *keys.cipher).into());
+            hash_into::<Sha256>(&[seed, t], (&mut **keys.cipher).into());
             hash_into::<Sha512>(&[seed, t, &[1]], (&mut **keys.base).into());
         });
         keys
@@ -570,8 +571,9 @@ impl Keys {
         let mut key = Zeroizing::new([0; 64]);
         let index = index.to_le_bytes();
         hash_into::<Sha512>(&[&index, self.base.as_slice()], (&mut *key).into());
-        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_slice())
-            .map_err(|_| Error::Damaged("key length"))?;
+        let mac = Hmac::<Sha256>::new_from_slice(key.as_slice());
+        // Made of parts of the same Sha256 that `hash_into` asks to be wiped.
+        let mut mac = mac.map_err(|_| Error::Damaged("key length"))?;
         parts.iter().for_each(|p| mac.update(p));
         Ok(mac.finalize().into_bytes().into())
     }
@@ -582,7 +584,8 @@ fn inner_stream(key: &[u8]) -> Result<ChaCha20> {
     hash_into::<Sha512>(&[key], (&mut *hash).into());
     let (key, rest) = hash.split_at(32);
     let nonce = rest.get(..12).unwrap_or_default();
-    ChaCha20::new_from_slices(key, nonce).map_err(|_| Error::Damaged("key length"))
+    let stream = ChaCha20::new_from_slices(key, nonce);
+    stream.map(wiped).map_err(|_| Error::Damaged("key length"))
 }
 
 fn encrypt(
@@ -594,12 +597,12 @@ fn encrypt(
     const BAD: Error = Error::Damaged("key length");
     match cipher {
         Cipher::ChaCha20 => {
-            let mut c = ChaCha20::new_from_slices(key, iv).map_err(|_| BAD)?;
+            let mut c = wiped(ChaCha20::new_from_slices(key, iv).map_err(|_| BAD)?);
             c.apply_keystream(&mut data);
             Ok(data)
         }
         Cipher::Aes256 => {
-            let c = cbc::Encryptor::<Aes256>::new_from_slices(key, iv).map_err(|_| BAD)?;
+            let c = wiped(cbc::Encryptor::<Aes256>::new_from_slices(key, iv).map_err(|_| BAD)?);
             Ok(Zeroizing::new(c.encrypt_padded_vec::<Pkcs7>(&data)))
         }
     }
@@ -609,11 +612,11 @@ fn decrypt(cipher: Cipher, key: &[u8], iv: &[u8], data: &mut Vec<u8>) -> Result<
     const BAD: Error = Error::Damaged("key length");
     match cipher {
         Cipher::ChaCha20 => {
-            let mut c = ChaCha20::new_from_slices(key, iv).map_err(|_| BAD)?;
+            let mut c = wiped(ChaCha20::new_from_slices(key, iv).map_err(|_| BAD)?);
             c.apply_keystream(data);
         }
         Cipher::Aes256 => {
-            let c = cbc::Decryptor::<Aes256>::new_from_slices(key, iv).map_err(|_| BAD)?;
+            let c = wiped(cbc::Decryptor::<Aes256>::new_from_slices(key, iv).map_err(|_| BAD)?);
             let len = c
                 .decrypt_padded::<Pkcs7>(data)
                 .map_err(|_| Error::Damaged("padding"))?

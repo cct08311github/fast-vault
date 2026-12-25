@@ -16,6 +16,9 @@ use crate::{Error, Hash, KeyId, MAX_FILE, Store, hash};
 const RETRIES: u32 = 10;
 const RETRY_MS: u64 = 200;
 const TMP: &str = "vault.tmp-";
+/// Replaced files that could not be removed and are remembered. Any more only
+/// means that the user is asked about them.
+const SUPERSEDED: usize = 64;
 
 /// One save, with everything the store cannot work out without keys.
 pub struct Save<'a> {
@@ -133,6 +136,20 @@ enum Swapped {
     Changed,
 }
 
+/// Leaves out replaced files, which may only be ignored while their replacement
+/// is there.
+fn drop_replaced(main_hash: Option<Hash>, state: Option<&State>, pending: &mut Vec<Pending>) {
+    let recorded = state.and_then(|s| s.pending).map(|v| v.hash);
+    let current = state.and_then(|s| s.current).map(|v| v.hash);
+    let anchored = match recorded {
+        Some(r) => main_hash == Some(r) || pending.iter().any(|p| p.hash == Some(r)),
+        None => main_hash.is_some() && main_hash == current,
+    };
+    if let Some(state) = state.filter(|_| anchored) {
+        pending.retain(|p| p.hash.is_none_or(|h| !state.superseded.contains(&h)));
+    }
+}
+
 fn classify(main: MainFile, state: Option<&State>, pending: &mut Vec<Pending>) -> Action {
     let main_hash = match main {
         MainFile::Present(h) => Some(h),
@@ -140,15 +157,7 @@ fn classify(main: MainFile, state: Option<&State>, pending: &mut Vec<Pending>) -
     };
     let recorded = state.and_then(|s| s.pending).map(|v| v.hash);
     let current = state.and_then(|s| s.current).map(|v| v.hash);
-    let has = |h: Hash| pending.iter().any(|p| p.hash == Some(h));
-    // A replaced file may only be ignored while its replacement is there.
-    let anchored = match recorded {
-        Some(r) => main_hash == Some(r) || has(r),
-        None => main_hash.is_some() && main_hash == current,
-    };
-    if let Some(state) = state.filter(|_| anchored) {
-        pending.retain(|p| p.hash.is_none_or(|h| !state.superseded.contains(&h)));
-    }
+    drop_replaced(main_hash, state, pending);
     let others = pending.iter().any(|p| {
         p.hash
             .is_none_or(|h| Some(h) != main_hash && Some(h) != recorded)
@@ -308,9 +317,10 @@ impl Store<'_> {
         state.max_revision = state.max_revision.max(new.revision);
         let noted = self.write_state(&state).is_ok();
         if noted {
-            self.hold(state.clone(), true);
             self.confirmed = Some(new.hash);
-            self.drop_superseded(&mut state, new.hash);
+            self.drop_superseded(&mut state);
+            // What is on disk names more replaced files, which does no harm.
+            self.hold(state.clone(), true);
         }
 
         // 6. Back up the new content.
@@ -391,28 +401,37 @@ impl Store<'_> {
     /// Records that the waiting content `new` is the main file. False if that
     /// is only held in memory.
     fn finish(&mut self, mut state: State, new: Version) -> bool {
-        self.drop_superseded(&mut state, new.hash);
         state.current = Some(new);
         state.current_key_id = state.pending_key_id.take();
         state.pending = None;
+        // A second copy of what is now the main file is of no use either.
+        state.superseded.push(new.hash);
+        self.drop_superseded(&mut state);
         self.commit(state)
     }
 
-    fn drop_superseded(&self, state: &mut State, newest: Hash) {
+    /// Removes the waiting files that were replaced, and remembers those that
+    /// are still there.
+    fn drop_superseded(&self, state: &mut State) {
         let Ok(pending) = self.pending_files() else {
             return;
         };
-        let mut left = Vec::new();
-        for p in pending {
-            let replaced = p
-                .hash
-                .filter(|h| *h != newest && state.superseded.contains(h));
-            if let Some(h) = replaced
+        let newest = state.pending.map(|v| v.hash);
+        let replaced = |h: &Hash| Some(*h) != newest && state.superseded.contains(h);
+        // One that cannot be read now may be any of them.
+        let mut left = match pending.iter().any(|p| p.hash.is_none()) {
+            true => state.superseded.clone(),
+            false => Vec::new(),
+        };
+        for p in &pending {
+            if let Some(h) = p.hash.filter(replaced)
                 && self.disk.remove(&p.path).is_err()
+                && !left.contains(&h)
             {
                 left.push(h);
             }
         }
+        left.drain(..left.len().saturating_sub(SUPERSEDED));
         state.superseded = left;
     }
 
@@ -488,10 +507,13 @@ impl Store<'_> {
         };
         let main_hash = main.as_deref().map(hash);
         let pending = self.pending_files()?;
+        // The user was not shown the replaced ones.
+        let mut shown = pending.clone();
+        drop_replaced(main_hash, self.state().as_ref(), &mut shown);
         let chosen_hash = chosen.map(|c| c.version.hash);
         let named =
             |h: Hash| Some(h) == chosen_hash || unchosen.iter().any(|c| c.version.hash == h);
-        let mut on_disk = pending.iter().filter_map(|p| p.hash).chain(main_hash);
+        let mut on_disk = shown.iter().filter_map(|p| p.hash).chain(main_hash);
         if !on_disk.all(named) {
             return Err(Error::NotCovered);
         }
@@ -521,7 +543,6 @@ impl Store<'_> {
             .unwrap_or_else(|| State::new(vault_id));
         state.grants = grants;
         state.saved_at = now;
-        state.superseded.clear();
         state.max_revision = unchosen
             .iter()
             .chain(&chosen)
@@ -546,17 +567,19 @@ impl Store<'_> {
         };
         state.current_key_id = period_of(state.current);
         state.pending_key_id = period_of(state.pending);
-        self.confirmed = chosen_hash;
-        warnings.state_not_written = !self.commit(state.clone());
-
-        for p in &pending {
-            if p.hash.is_some() && p.hash != waiting.map(|v| v.hash) {
-                self.disk.remove(&p.path)?;
-            }
-        }
         if chosen.is_none() && main.is_some() {
             self.disk.remove(&main_path)?;
         }
+        // Everything unchosen is in a backup by now.
+        let unwanted = pending.iter().filter_map(|p| p.hash);
+        state.superseded = unwanted
+            .filter(|h| Some(*h) != waiting.map(|v| v.hash))
+            .collect();
+        self.confirmed = chosen_hash;
+        warnings.state_not_written = !self.commit(state.clone());
+        self.drop_superseded(&mut state);
+        let written = !self.state_unsaved();
+        self.hold(state.clone(), written);
         let Some(new) = waiting else {
             return Ok((Swap::Done, warnings));
         };
@@ -593,7 +616,11 @@ impl Store<'_> {
             other => other?,
         }
         // Before a new main file is written, the old name must be gone for good.
-        self.disk.sync(&path)?;
-        Ok(path)
+        // Windows writes a move through; there this fails for a read-only file
+        // or one that somebody is looking at.
+        match self.disk.sync(&path) {
+            Err(DiskError::Busy | DiskError::Other(ErrorKind::PermissionDenied)) => Ok(path),
+            synced => Ok(synced.map(|()| path)?),
+        }
     }
 }

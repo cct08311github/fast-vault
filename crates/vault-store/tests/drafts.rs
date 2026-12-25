@@ -28,3 +28,15 @@ fn a_failed_write_returns_the_bytes() {
     d.set_full(false);
     assert!(s.store_draft(failed.bytes).is_ok());
 }
+
+#[test]
+fn an_interrupted_draft_does_not_stay_for_ever() {
+    let d = disk();
+    let s = store(&d);
+    let name = s.store_draft(b"draft".to_vec()).ok().unwrap();
+    let left = s.layout.drafts().join(format!("{name}.partial"));
+    d.put(&left, b"half");
+    assert!(s.store_draft(b"another".to_vec()).is_ok());
+    assert_eq!(d.get(&left), None);
+    assert_eq!(s.drafts().unwrap().len(), 2);
+}

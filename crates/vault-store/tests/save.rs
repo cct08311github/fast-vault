@@ -1045,3 +1045,92 @@ fn a_main_file_that_may_not_be_replaced_is_no_ordinary_wait() {
     d.set_read_only(&main_path(), false);
     assert_eq!(s.retry_swap().unwrap(), (Swap::Done, Warnings::default()));
 }
+
+/// Every waiting file but the recorded one, as if it could not be removed.
+fn leave_replaced(d: &FakeDisk) -> PathBuf {
+    let left = main_path().with_file_name("vault.tmp-00000000000000aa.kdbx");
+    d.put(&left, V2);
+    left
+}
+
+#[test]
+fn a_replaced_file_the_user_never_saw_does_not_block_a_choice() {
+    let d = waiting();
+    let mut s = store(&d);
+    // V3 replaces the waiting V2, of which a copy cannot be removed.
+    let left = leave_replaced(&d);
+    d.set_busy(&left, true);
+    let report = save(&mut s, V3, 3, Some((V2, 2)));
+    assert_eq!(report.outcome, Outcome::SavedPendingSwap);
+    d.set_busy(&main_path(), false);
+    d.put(&main_path(), b"another program");
+    assert_eq!(pending_of(&s, &d), [V3]);
+    let (main, pending) = (copy(b"another program", 9, K2), copy(V3, 3, K1));
+    let (swap, _) = s.resolve(Some(pending), &[main], VAULT, None, NOW).unwrap();
+    // It is still there, but stays forgotten.
+    assert_eq!((swap, d.get(&left).is_some()), (Swap::Done, true));
+    assert_eq!(s.startup().unwrap().action, Action::Open);
+    assert_eq!(store(&d).startup().unwrap().action, Action::Open);
+    d.set_busy(&left, false);
+    saved(&mut s, V1, 10, Some((V3, 3)));
+    assert_eq!(d.get(&left), None);
+}
+
+#[test]
+fn many_saves_while_waiting_keep_the_record_small() {
+    let d = waiting();
+    let mut s = store(&d);
+    let mut before = V2.to_vec();
+    for rev in 3..900 {
+        let bytes = format!("content {rev}").into_bytes();
+        let report = save(&mut s, &bytes, rev, Some((&before, rev - 1)));
+        before = bytes;
+        assert_eq!(report.outcome, Outcome::SavedPendingSwap);
+    }
+    let size = d.get(&layout().state()).unwrap().len();
+    assert!(size < 4096, "{size}");
+    d.set_busy(&main_path(), false);
+    let mut s = store(&d);
+    assert_eq!(s.startup().unwrap().action, Action::Swap);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Done);
+    assert_eq!(main_of(&d).unwrap(), b"content 899");
+}
+
+#[test]
+fn a_second_copy_of_the_main_file_is_removed() {
+    let d = waiting();
+    d.set_busy(&main_path(), false);
+    d.put(&main_path(), V2);
+    let mut s = store(&d);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Done);
+    assert_eq!(pending_of(&s, &d).len(), 0);
+    saved(&mut s, V3, 3, Some((V2, 2)));
+    assert_eq!(store(&d).startup().unwrap().action, Action::Open);
+}
+
+#[test]
+fn a_record_in_use_is_not_a_missing_one() {
+    let d = waiting();
+    let path = layout().state();
+    d.set_closed(&path, true);
+    let mut s = store(&d);
+    assert!(!s.read_state());
+    assert_eq!(s.state(), None);
+    d.set_closed(&path, false);
+    assert!(s.read_state());
+    assert_eq!(s.state().unwrap().pending, Some(Version::of(V2, 2)));
+}
+
+#[test]
+fn impossible_records_count_as_missing() {
+    let d = with_v1();
+    let path = layout().state();
+    let good = String::from_utf8(d.get(&path).unwrap()).unwrap();
+    let max = "\"max_revision\":1";
+    assert!(good.contains(max), "{good}");
+    let bad = good.replace(max, "\"max_revision\":9000000000000000000");
+    d.put(&path, bad.as_bytes());
+    let mut s = store(&d);
+    assert!(s.read_state());
+    assert_eq!(s.state(), None);
+}

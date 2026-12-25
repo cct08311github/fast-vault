@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use crate::backup::PARTIAL;
 use crate::{Error, Files, MAX_FILE, names};
 
 /// The bytes come back so that the caller can try again later.
@@ -19,9 +20,15 @@ impl Files<'_> {
             }
             let dir = self.layout.drafts();
             self.disk.create_dir(&dir)?;
+            // One draft is written at a time, so these were interrupted.
+            for item in self.list(&dir)? {
+                if item.name.strip_suffix(PARTIAL).is_some_and(names::is_draft) {
+                    let _ = self.disk.remove(&dir.join(item.name));
+                }
+            }
             let name = format!("{}.kdbx", names::random()?);
             let path = dir.join(&name);
-            let tmp = dir.join(format!("{name}.partial"));
+            let tmp = dir.join(format!("{name}{PARTIAL}"));
             self.write_verified(&tmp, &path, &bytes)?;
             Ok(name)
         })();

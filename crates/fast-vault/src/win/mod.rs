@@ -36,7 +36,9 @@ pub fn run() {
     // know is no reason not to start.
     let protected = vault_win::process::protect();
     EXPOSED.store(protected.is_err(), Ordering::Relaxed);
-    vault_core::guard::keep_keys_with(vault_win::memory::keep);
+    if !vault_core::guard::keep_keys_with(vault_win::memory::keep) {
+        return failed("無法保護記憶體中的金鑰。");
+    }
     if already_running() {
         return;
     }

@@ -68,6 +68,8 @@ pub struct Store<'a> {
     files: Files<'a>,
     /// The newest record. The copy on disk is read only when this is made.
     state: Option<State>,
+    /// There is a record, but it could not be read.
+    unread: bool,
     unsaved: bool,
     /// The waiting file of a password change that may be swapped in without
     /// asking: written or opened since the last lock.
@@ -85,8 +87,10 @@ impl<'a> std::ops::Deref for Store<'a> {
 impl<'a> Store<'a> {
     pub fn new(disk: &'a dyn Disk, layout: Layout) -> Self {
         let files = Files::new(disk, layout);
+        let state = files.state_on_disk();
         Self {
-            state: files.state_on_disk(),
+            unread: state.is_err(),
+            state: state.unwrap_or_default(),
             files,
             unsaved: false,
             confirmed: None,
@@ -139,10 +143,17 @@ impl<'a> Files<'a> {
     /// Writes through `tmp`, so that `path` only ever names complete content
     /// that has been read back.
     fn write_verified(&self, tmp: &Path, path: &Path, bytes: &[u8]) -> Result<(), Error> {
+        match self.disk.create_new(tmp, bytes) {
+            // Not ours to remove.
+            Err(DiskError::AlreadyExists) => return Err(DiskError::AlreadyExists.into()),
+            made => made.inspect_err(|_| {
+                let _ = self.disk.remove(tmp);
+            })?,
+        }
         let written = (|| {
-            self.disk.create_new(tmp, bytes)?;
             self.disk.sync(tmp)?;
-            if self.read(tmp)? != bytes {
+            // Virus scanners look at new files.
+            if self.read_patiently(tmp, MAX_FILE)? != bytes {
                 return Err(Error::Verify);
             }
             self.disk.rename(tmp, path)?;

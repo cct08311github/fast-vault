@@ -115,3 +115,84 @@ fn a_missing_second_location_is_not_created() {
     assert!(s.sync_second(NOW).is_err());
     assert!(!d.files().iter().any(|p| p.starts_with("/second")));
 }
+
+#[test]
+fn a_bad_copy_at_the_second_location_costs_no_good_ones() {
+    let d = disk();
+    let s = store(&d);
+    let times: Vec<i64> = (0..25).map(|i| NOW - 800 * DAY + i).collect();
+    for &t in &times {
+        s.backup(&K1, 1, t, format!("{t}").as_bytes()).unwrap();
+    }
+    let all = |d: &vault_store::fake::FakeDisk| contents(d, Path::new("/second/11111111")).len();
+    let newest = s.backups(&s.layout.backups()).unwrap();
+    let newest = newest.last().unwrap().path.clone();
+    let copy = PathBuf::from("/second/11111111").join(newest.file_name().unwrap());
+    d.put(&copy, b"damaged");
+    assert_eq!(s.sync_second(NOW), Ok(1));
+    assert_eq!(all(&d), 25);
+    d.delete(&copy);
+    assert_eq!(s.sync_second(NOW), Ok(0));
+    assert_eq!(all(&d), 20);
+}
+
+#[test]
+fn what_an_interrupted_copy_left_is_in_nobodys_way() {
+    let d = disk();
+    let s = store(&d);
+    let path = s.backup(&K1, 1, NOW, b"one").unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let second = PathBuf::from("/second/11111111");
+    for left in ["partial", "00000000000000aa.partial"] {
+        d.put(&second.join(format!("{name}.{left}")), b"half");
+    }
+    assert_eq!(s.sync_second(NOW), Ok(0));
+    assert_eq!(contents(&d, &second), [b"one"]);
+}
+
+#[test]
+fn a_file_that_exists_is_never_removed_by_a_failed_write() {
+    let d = disk();
+    let s = store(&d);
+    let path = s.write_recovery(&K1, NOW, b"recovery").unwrap();
+    s.sync_second(NOW).unwrap();
+    d.delete(&path);
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let other = path.with_file_name(format!("{name}.partial"));
+    d.put(&other, b"being written");
+    // Fetched back all the same, under a name of its own.
+    assert!(s.has_recovery(&K1, &vault_store::hash(b"recovery"), NOW));
+    assert_eq!(d.get(&other).unwrap(), b"being written");
+}
+
+#[test]
+fn a_recovery_file_comes_back_under_its_name() {
+    let d = disk();
+    let s = store(&d);
+    let path = s.write_recovery(&K1, NOW, b"recovery").unwrap();
+    s.sync_second(NOW).unwrap();
+    d.delete(&path);
+    assert!(s.has_recovery(&K1, &vault_store::hash(b"recovery"), NOW + DAY));
+    assert_eq!(d.get(&path).unwrap(), b"recovery");
+    assert_eq!(contents(&d, &s.layout.period(&K1)).len(), 1);
+}
+
+#[test]
+fn removing_old_periods_leaves_nothing_of_them() {
+    let d = disk();
+    let s = store(&d);
+    let old = s.backup(&K1, 1, NOW, b"old").unwrap();
+    s.backup(&K2, 2, NOW, b"new").unwrap();
+    let half = |p: &Path| PathBuf::from(format!("{}.partial", p.display()));
+    d.put(&half(&old), b"half");
+    d.put(&old.with_file_name("notes.txt"), b"not ours");
+    // Nothing goes while a place cannot be reached.
+    d.set_offline(Path::new("/second"), true);
+    assert!(s.remove_periods(&[K1], &K2).is_err());
+    assert!(d.get(&old).is_some());
+    d.set_offline(Path::new("/second"), false);
+    let removed = s.remove_periods(&[K1], &K2).unwrap();
+    assert_eq!((removed.stuck, removed.unknown), (0, 0));
+    assert_eq!(contents(&d, &s.layout.period(&K1)), [b"not ours"]);
+    assert_eq!(contents(&d, &s.layout.period(&K2)), [b"new"]);
+}

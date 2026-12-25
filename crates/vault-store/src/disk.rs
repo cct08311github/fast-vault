@@ -23,8 +23,9 @@ pub struct DirItem {
 pub trait Disk: Sync {
     /// Must not follow a link in place of the file.
     fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError>;
-    /// Creates a file that must not exist yet, readable by its owner only. Not
-    /// durable until `sync`.
+    /// Creates a file that must not exist yet. In the vault's own folder it is
+    /// readable by its owner only; elsewhere, such as on a memory stick, it
+    /// gets the rights of its folder. Not durable until `sync`.
     fn create_new(&self, path: &Path, bytes: &[u8]) -> Result<(), DiskError>;
     /// Makes the content and the name of the file durable.
     fn sync(&self, path: &Path) -> Result<(), DiskError>;
