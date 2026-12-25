@@ -54,10 +54,12 @@ fn until(what: &str, so: impl Fn(&App) -> bool) {
                 };
                 let typed = [Slot::New, Slot::Again].map(|s| a.typed(s).chars().count());
                 format!(
-                    "{screen}, busy {:?}, problem {:?}, typed {typed:?}, at {:?}",
+                    "{screen}, busy {:?}, problem {:?}, typed {typed:?}, at {:?} or {:?}, title {:?}",
                     a.busy,
                     a.problem,
                     a.secret_slot(),
+                    a.editing(),
+                    a.typed(Slot::Title),
                 )
             });
             panic!("{what}: {state:?}");
