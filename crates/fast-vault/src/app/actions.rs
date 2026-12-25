@@ -1,0 +1,551 @@
+//! What each button does.
+
+use super::*;
+
+impl App {
+    pub(super) fn unlock(&mut self, key: Key) {
+        let Screen::Gate { copies, pick, .. } = &self.screen else {
+            return;
+        };
+        let (copies, pick) = (copies.clone(), *pick);
+        if self.typed(Slot::Password).is_empty() {
+            return self.fault(Slot::Password, "請先輸入");
+        }
+        if let Some(input) = self.inputs.get_mut(&Slot::Password) {
+            input.error = None;
+        }
+        self.problem = None;
+        self.wait("正在解鎖…", FileJob::Open { copies, pick, key });
+    }
+
+    /// The new master password, if both boxes hold the same good one.
+    pub(super) fn new_password(&mut self) -> Option<Zeroizing<String>> {
+        for slot in [Slot::New, Slot::Again, Slot::Password] {
+            if let Some(input) = self.inputs.get_mut(&slot) {
+                input.error = None;
+            }
+        }
+        if let Err(weak) = vault_core::master_password::check_new(self.typed(Slot::New)) {
+            self.fault(Slot::New, words::weak(weak));
+            return None;
+        }
+        if self.typed(Slot::New) != self.typed(Slot::Again) {
+            self.fault(Slot::Again, "兩次輸入的不一樣");
+            return None;
+        }
+        Some(self.secret(Slot::New))
+    }
+
+    pub fn act(&mut self, act: Act) {
+        // One thing at a time; only locking always works.
+        if self.busy.is_some() && act != Act::Lock || self.quitting && act != Act::DropDrafts {
+            return;
+        }
+        self.problem = None;
+        match act {
+            Act::Look => {
+                self.look();
+                self.open();
+            }
+            Act::Create => {
+                if let Some(password) = self.new_password() {
+                    self.wait("正在建立保險箱…", FileJob::Create(password));
+                }
+            }
+            Act::Unlock => {
+                let typed = self.secret(Slot::Password);
+                let by_code = matches!(self.screen, Screen::Gate { by_code: true, .. });
+                self.unlock(if by_code {
+                    Key::Code(typed)
+                } else {
+                    Key::Password(typed)
+                });
+            }
+            Act::WithCode | Act::WithPassword => {
+                if let Screen::Gate {
+                    copies,
+                    choose,
+                    pick,
+                    ..
+                } = &self.screen
+                {
+                    let (copies, choose, pick) = (copies.clone(), *choose, *pick);
+                    self.gate(copies, choose, pick, act == Act::WithCode);
+                }
+            }
+            Act::PickRecoveryFile => {
+                if self.typed(Slot::Password).is_empty() {
+                    return self.fault(Slot::Password, "請先輸入復原碼，再選復原檔");
+                }
+                self.wants.push(Want::Browse(Browse::Recovery));
+            }
+            Act::Copies => match &self.screen {
+                Screen::Gate { copies, .. } => {
+                    let damaged = |c: &Copy| c.place == Place::Main && c.file.is_err();
+                    let aside = copies.iter().any(damaged);
+                    self.wait("正在尋找備份…", FileJob::Backups { aside });
+                }
+                _ => {
+                    self.go(Page::Backups(None));
+                    self.wait("正在尋找備份…", FileJob::Backups { aside: false });
+                }
+            },
+            Act::Pick(n) => {
+                if let Screen::Gate { copies, .. } = &self.screen {
+                    let copies = copies.clone();
+                    self.gate(copies, true, Some(n), false);
+                }
+            }
+            Act::Enter => self.enter(),
+            Act::Back => self.back(),
+            Act::NewEntry => self.new_entry(),
+            Act::Groups => self.menu = Some(Menu::groups(self, false)),
+            Act::Menu => self.menu = Some(Menu::commands(self)),
+            Act::Lock => return self.lock(),
+            Act::DropDrafts => {
+                self.drafts_written = true;
+                self.may_quit();
+            }
+            Act::Edit => {
+                if let Some(id) = self.selected() {
+                    self.edit_entry(id);
+                }
+            }
+            Act::CopyField(field) => self.copy(field),
+            Act::ShowField(_) | Act::ShowTyped(_) => {}
+            Act::OpenUrl => {
+                if let Some(url) = self.value(Field::Url).and_then(|u| words::web(&u)) {
+                    self.wants.push(Want::OpenUrl(url));
+                }
+            }
+            Act::History => {
+                if let Some(entry) = self.selected() {
+                    self.go(Page::History { entry, shown: None });
+                }
+            }
+            Act::Version(n) => {
+                if let Page::History { shown, .. } = &mut self.page {
+                    *shown = Some(n);
+                }
+            }
+            Act::RestoreVersion => {
+                if let Page::History {
+                    entry,
+                    shown: Some(n),
+                } = self.page
+                {
+                    let now = self.now.secs;
+                    self.change("已還原成那一版", |v, _| {
+                        v.restore_version(&entry, n, now)
+                    });
+                    self.go(Page::Entry);
+                }
+            }
+            Act::Attach => self.wants.push(Want::Browse(Browse::Attachment)),
+            Act::SaveAttachment(n) => {
+                if let (Some(id), Some(vault)) = (self.selected(), self.vault())
+                    && let Some(name) = vault.attachment_names(&id).get(n)
+                {
+                    let want = Want::SaveFile(id, name.clone());
+                    self.wants.push(want);
+                }
+            }
+            Act::RemoveAttachment(n) => {
+                if let Some(id) = self.selected() {
+                    let now = self.now.secs;
+                    self.change("附件已移除，舊版本裡還有", |vault, _| {
+                        let names = vault.attachment_names(&id);
+                        let name = names.get(n).ok_or(VaultError::NotFound)?;
+                        vault.remove_attachment(&id, name, now)
+                    });
+                }
+            }
+            Act::ToBin => {
+                if let Some(id) = self.selected() {
+                    let now = self.now.secs;
+                    self.change("已移到回收筒", |v, rng| v.recycle(&id, now, rng));
+                }
+            }
+            Act::FromBin => {
+                if let Some(id) = self.selected() {
+                    let now = self.now.secs;
+                    self.change("已移回", |vault, _| {
+                        let groups = vault.groups();
+                        let top = groups.first().ok_or(VaultError::NotFound)?.id;
+                        vault.move_to(&id, &top, now)
+                    });
+                }
+            }
+            Act::DeleteForever => {
+                if let Some(id) = self.selected() {
+                    let now = self.now.secs;
+                    self.change("已永久刪除，較早的備份裡還有", |v, _| {
+                        v.delete(&id, now)
+                    });
+                }
+            }
+            Act::Save => match &self.page {
+                Page::Group(_) => return self.act(Act::RenameGroup),
+                _ => self.save_edit(),
+            },
+            Act::Cancel => self.back(),
+            Act::Generate(symbols) => self.suggest(symbols),
+            Act::EditGroup => self.menu = Some(Menu::groups(self, true)),
+            Act::AddCustom => self.add_custom(),
+            Act::RemoveCustom(n) => self.remove_custom(n),
+            Act::Warning(alert) => self.warned(alert),
+            Act::NewCode => {
+                let Some(session) = &self.session else { return };
+                let (session, password) = (Box::new(session.view()), self.secret(Slot::Password));
+                self.wait("正在建立復原碼…", FileJob::NewCode { session, password });
+            }
+            Act::PrintCode => {
+                self.wants.push(Want::Print);
+            }
+            Act::ConfirmCode => {
+                let (Page::Code(Some(code)), Some(session)) = (&self.page, &self.session) else {
+                    return;
+                };
+                match code.confirm(session, self.typed(Slot::CodeEnd), self.now.secs) {
+                    Ok(vault) => {
+                        self.go(Page::Entry);
+                        self.code_ok = None;
+                        self.save(vault, Then::Said("復原碼已生效"));
+                    }
+                    Err(_) => self.fault(Slot::CodeEnd, "和畫面上的不一樣，請照紙上再輸入一次"),
+                }
+            }
+            Act::NewPassword => {
+                let Page::Password { forced } = self.page else {
+                    return self.go(Page::Password { forced: false });
+                };
+                let Some(new) = self.new_password() else {
+                    return;
+                };
+                let Some(session) = &self.session else { return };
+                let job = FileJob::NewPassword {
+                    session: Box::new(session.view()),
+                    present: (!forced).then(|| self.secret(Slot::Password)),
+                    new,
+                };
+                self.wait("正在換主密碼…", job);
+            }
+            Act::SuggestPassword => {
+                if let Ok(password) = vault_core::master_password::generate(&mut self.rng)
+                    && let Some(input) = self.inputs.get_mut(&Slot::New)
+                {
+                    input.text.set(&password);
+                    input.error = None;
+                    if let Some(again) = self.inputs.get_mut(&Slot::Again) {
+                        again.text.clear();
+                    }
+                }
+            }
+            Act::Backup(n) => {
+                if let Page::Backups(Some(copies)) = &self.page {
+                    let from = Other::Backup(copies.clone(), n);
+                    self.open_other(from, None);
+                }
+            }
+            Act::Restore => self.restore(),
+            Act::ImportFile => self.wants.push(Want::Browse(Browse::Import)),
+            Act::ImportEncoding(encoding) => {
+                if let Page::Import(page) = &self.page {
+                    let (name, bytes) = (page.name.clone(), page.bytes.clone());
+                    self.import(name, bytes, encoding, page.with_duplicates);
+                }
+            }
+            Act::ImportDuplicates => {
+                if let Page::Import(page) = &mut self.page {
+                    page.with_duplicates = !page.with_duplicates;
+                }
+            }
+            Act::ImportNow => self.import_now(),
+            Act::ForgetOld => {
+                if let Some(session) = &self.session {
+                    let session = Box::new(session.view());
+                    self.wait("正在刪除舊的備份…", FileJob::ForgetOld(session));
+                }
+            }
+            Act::PickSecond => self.wants.push(Want::Browse(Browse::Second)),
+            Act::NoSecond => self.set_second(None),
+            Act::Idle(up) => self.adjust(|s| s.step_idle(up)),
+            Act::Unused(up) => self.adjust(|s| s.step_unused(up)),
+            Act::Clip(up) => self.adjust(|s| s.step_clip(up)),
+            Act::DraftApply(n) => self.take_draft(n, false),
+            Act::DraftCopy(n) => self.take_draft(n, true),
+            Act::DraftDrop(n) => {
+                if let Some(name) = self.draft_name(n) {
+                    self.finish_draft(&name);
+                    self.drafts_left();
+                }
+            }
+            Act::Later => self.go(Page::Entry),
+            Act::Repair
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(Session::must_change_password) =>
+            {
+                // Repairs on the way.
+                self.go(Page::Password { forced: true });
+            }
+            Act::Repair => {
+                self.change("已修復，可以編輯了", |v, rng| v.repair(rng));
+                self.notices.read_only = false;
+            }
+            Act::RenameGroup => {
+                if let Page::Group(id) = self.page {
+                    let (name, now) = (self.typed(Slot::GroupName).to_owned(), self.now.secs);
+                    if name.trim().is_empty() {
+                        return self.fault(Slot::GroupName, "請輸入名稱");
+                    }
+                    self.change("群組已改名", |v, _| {
+                        v.rename_group(&id, name.trim(), now)
+                    });
+                    self.go(Page::Entry);
+                }
+            }
+            Act::BinGroup => {
+                if let Page::Group(id) = self.page {
+                    let now = self.now.secs;
+                    self.group = None;
+                    self.change("群組與裡面的項目都移到回收筒了", |v, rng| {
+                        v.recycle(&id, now, rng)
+                    });
+                    self.go(Page::Entry);
+                }
+            }
+        }
+        self.refresh();
+    }
+
+    pub(super) fn keep_settings(&mut self) {
+        let job = FileJob::Settings(self.settings.clone());
+        self.file(job);
+    }
+
+    pub(super) fn adjust(&mut self, f: impl FnOnce(&mut Settings)) {
+        f(&mut self.settings);
+        let limits = self.settings.limits();
+        if let Some(watch) = &mut self.watch {
+            watch.set_limits(limits);
+        }
+        self.keep_settings();
+    }
+
+    pub(super) fn warned(&mut self, alert: Alert) {
+        match alert {
+            Alert::ReadOnly => self.act(Act::Repair),
+            Alert::Drafts => self.go(Page::Drafts),
+            Alert::NoCode => self.go(Page::Code(None)),
+            Alert::NoSecond | Alert::SecondOld => self.go(Page::Settings),
+            Alert::WeakKdf => self.go(Page::Password { forced: false }),
+            Alert::Waiting | Alert::Record | Alert::Backup => {
+                self.last_retry = 0;
+                self.tick();
+            }
+        }
+    }
+
+    pub(super) fn back(&mut self) {
+        if let Screen::Gate { copies, choose, .. } = &self.screen {
+            let (copies, choose) = (copies.clone(), *choose);
+            return self.gate(copies, choose, None, false);
+        }
+        match &self.page {
+            // Until there is a new password nothing else is allowed.
+            Page::Password { forced: true } => self.lock(),
+            Page::Other {
+                from: Other::Backup(copies, _),
+                ..
+            } => {
+                let copies = copies.clone();
+                self.go(Page::Backups(Some(copies)));
+            }
+            Page::Edit(editor) if editor.draft.is_some() => self.go(Page::Drafts),
+            Page::History {
+                entry,
+                shown: Some(_),
+            } => {
+                let entry = *entry;
+                self.go(Page::History { entry, shown: None });
+            }
+            _ => self.go(Page::Entry),
+        }
+    }
+
+    pub(super) fn restore(&mut self) {
+        let Page::Other {
+            vault: Some(other), ..
+        } = std::mem::replace(&mut self.page, Page::Entry)
+        else {
+            return;
+        };
+        let now = self.now.secs;
+        self.change("已還原成那份備份的內容", |v, _| {
+            v.restore(&other, now)
+        });
+        self.go(Page::Entry);
+    }
+
+    /// Of the drafts shown, opened ones first.
+    pub(super) fn draft_name(&self, n: usize) -> Option<String> {
+        let opened: Vec<String> = self
+            .session
+            .iter()
+            .flat_map(Session::drafts)
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        let mut all = opened
+            .into_iter()
+            .chain(self.others.iter().map(|o| o.name.clone()));
+        all.nth(n)
+    }
+
+    /// Opens a draft in the editor, or saves it as an entry beside the one
+    /// there is.
+    pub(super) fn take_draft(&mut self, n: usize, copy: bool) {
+        let Some(session) = &self.session else { return };
+        let Some((name, draft)) = session.drafts().nth(n) else {
+            return;
+        };
+        let name = name.to_owned();
+        if copy {
+            let Ok(draft) = as_new_entry(draft, "（衝突副本）", world!(self)) else {
+                return;
+            };
+            let Some(mut vault) = self.vault().cloned() else {
+                return;
+            };
+            match vault.apply_draft(&draft, self.now.secs) {
+                Ok(()) => self.save(vault, Then::Draft(name)),
+                Err(e) => self.problem = Some(words::error(&Error::Vault(e))),
+            }
+            return;
+        }
+        let is_new = !session
+            .vault()
+            .entries()
+            .iter()
+            .any(|e| e.id == draft.entry);
+        let names = draft.fields.iter().map(|f| (f.name.clone(), f.protected));
+        let editor = Editor {
+            entry: draft.entry,
+            is_new,
+            group: draft.group,
+            custom: custom(names.collect()),
+            removed: Vec::new(),
+            draft: Some(name),
+        };
+        self.edit(editor, draft.fields);
+    }
+
+    pub(super) fn add_custom(&mut self) {
+        let name = self.typed(Slot::CustomName).trim().to_owned();
+        let Page::Edit(editor) = &mut self.page else {
+            return;
+        };
+        let taken = STANDARD.iter().any(|(n, _)| *n == name)
+            || editor.custom.iter().any(|(n, _)| *n == name);
+        if name.is_empty() || taken {
+            let words = if taken {
+                "已經有這個欄位"
+            } else {
+                "請輸入欄位名稱"
+            };
+            return self.fault(Slot::CustomName, words);
+        }
+        editor.removed.retain(|r| *r != name);
+        let n = editor.custom.len();
+        // What gets a field of its own is mostly a PIN or a key.
+        editor.custom.push((name.clone(), true));
+        self.put(Slot::Custom(n), Input::new(Kind::Secret, &name, ""));
+        self.put(
+            Slot::CustomName,
+            Input::new(Kind::Line, "新增自訂欄位", "欄位名稱"),
+        );
+        self.refresh();
+        self.focus(Slot::Custom(n));
+    }
+
+    pub(super) fn remove_custom(&mut self, n: usize) {
+        let Page::Edit(editor) = &mut self.page else {
+            return;
+        };
+        if n >= editor.custom.len() {
+            return;
+        }
+        let (name, _) = editor.custom.remove(n);
+        editor.removed.push(name);
+        let left = editor.custom.len();
+        self.inputs.remove(&Slot::Custom(n));
+        for at in n..left {
+            if let Some(input) = self.inputs.remove(&Slot::Custom(at + 1)) {
+                self.inputs.insert(Slot::Custom(at), input);
+            }
+        }
+    }
+
+    /// A field of the selected entry, or of the version on show.
+    pub fn value(&self, field: Field) -> Option<Zeroizing<String>> {
+        let id = self.selected()?;
+        let vault = self.vault()?;
+        let name = match field {
+            Field::User => "UserName".into(),
+            Field::Secret => "Password".into(),
+            Field::Url => "URL".into(),
+            Field::Notes => "Notes".into(),
+            Field::Custom(n) => custom(vault.field_names(&id)).into_iter().nth(n)?.0,
+        };
+        match self.page {
+            Page::History {
+                entry,
+                shown: Some(n),
+            } => vault.version_field(&entry, n, &name),
+            _ => vault.field(&id, &name),
+        }
+    }
+
+    pub(super) fn copy(&mut self, field: Field) {
+        let Some(value) = self.value(field).filter(|v| !v.is_empty()) else {
+            return;
+        };
+        self.wants.push(Want::Copy(value));
+        let secret = matches!(field, Field::Secret | Field::Custom(_));
+        self.clip_until = secret.then(|| self.now.ms + self.settings.clip * 1000);
+        if secret {
+            let words = format!("已複製，{} 秒後從剪貼簿清除", self.settings.clip);
+            self.say(&words);
+        } else {
+            self.say("已複製");
+        }
+    }
+
+    /// The bytes of an attachment, unless it was locked meanwhile.
+    pub fn attachment(&self, entry: &Id, name: &str) -> Option<Zeroizing<Vec<u8>>> {
+        self.vault()?.attachment(entry, name)
+    }
+
+    /// What to print around the recovery code, and the code, while it is on
+    /// show.
+    pub fn paper(&self) -> Option<(Vec<String>, Zeroizing<String>)> {
+        match (&self.session, &self.page) {
+            (Some(_), Page::Code(Some(code))) => {
+                let about = crate::pages::on_paper(&code.file_name, self.now);
+                Some((about, code.code.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The clipboard could not be used, or not be cleared.
+    pub fn clipboard_failed(&mut self, clearing: bool) {
+        if clearing {
+            self.say("剪貼簿清除失敗，密碼可能還在剪貼簿裡");
+        } else {
+            self.clip_until = None;
+            self.say("剪貼簿正被其他程式使用，沒有複製");
+        }
+    }
+}

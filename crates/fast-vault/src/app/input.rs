@@ -1,0 +1,408 @@
+//! Mouse, keyboard and typing.
+
+use super::*;
+
+impl App {
+    /// The user did something in this window.
+    pub fn used(&mut self) {
+        if let Some(watch) = &mut self.watch {
+            watch.used(self.now.ms);
+        }
+    }
+
+    pub fn mouse(&mut self, event: &Event) {
+        if !matches!(event, Event::Move(..) | Event::Leave) {
+            self.used();
+        }
+        if self.toast.event(event, Instant::now()) {
+            return;
+        }
+        if let Some(mut menu) = self.menu.take() {
+            match menu.event(event) {
+                Some(Some(pick)) => self.pick(pick),
+                Some(None) => self.refresh(),
+                None => self.menu = Some(menu),
+            }
+            return;
+        }
+        if matches!(self.screen, Screen::Main) && self.side(event) {
+            return;
+        }
+        let held = self.form.held();
+        if matches!(event, Event::Down(..) | Event::DoubleClick(..)) {
+            self.at = At::Form;
+            self.list.focus = Focus::None;
+        }
+        let hit = self.form.event(event, &mut self.inputs);
+        if let Some(Hit::Act(act)) = hit {
+            self.act(act);
+        } else if self.form.held() != held {
+            self.refresh();
+        }
+    }
+
+    /// The search and the list. True if the event was only for them.
+    pub(super) fn side(&mut self, event: &Event) -> bool {
+        if let Event::Move(x, y) = *event {
+            self.pointer = (x, y);
+        }
+        let (x, y) = self.pointer;
+        if matches!(event, Event::Wheel(_)) {
+            let on = self.list.rect().contains(x, y);
+            if on {
+                self.list.event(event, &self.lines);
+            }
+            return on;
+        }
+        let over = match *event {
+            Event::Down(x, y) | Event::DoubleClick(x, y) => self.over_side(x, y),
+            _ => false,
+        };
+        if over && !self.leave_page() {
+            return true;
+        }
+        if let Event::Down(x, y) = *event
+            && self.inputs.get(&Slot::Search).is_some_and(|i| i.over(x, y))
+        {
+            self.search();
+            return true;
+        }
+        if over {
+            self.at = At::List;
+            self.list.focus = Focus::Pointer;
+            self.form.blur();
+        }
+        let before = self.list.selected_id();
+        self.list.event(event, &self.lines);
+        if over || self.list.selected_id() != before {
+            self.show_selected();
+        }
+        over
+    }
+
+    pub(super) fn over_side(&self, x: f32, y: f32) -> bool {
+        self.list.rect().contains(x, y)
+            || self.inputs.get(&Slot::Search).is_some_and(|i| i.over(x, y))
+    }
+
+    pub(super) fn show_selected(&mut self) {
+        if matches!(self.page, Page::Entry) {
+            self.refresh();
+        } else {
+            let at = self.at;
+            self.go(Page::Entry);
+            self.at = at;
+        }
+    }
+
+    /// Whether the page may be left for another entry. What is typed is not
+    /// thrown away by a click beside it.
+    pub(super) fn leave_page(&mut self) -> bool {
+        let stay = match &self.page {
+            Page::Edit(editor) => self.changed(editor),
+            Page::Password { forced } => *forced,
+            Page::Code(code) => code.is_some(),
+            _ => false,
+        } || self.busy.is_some();
+        if stay {
+            self.say("請先完成或取消目前的頁面");
+        }
+        !stay
+    }
+
+    pub fn search(&mut self) {
+        if self.leave_page() {
+            self.form.blur();
+            self.at = At::List;
+            self.list.focus = Focus::None;
+            self.searching = true;
+        }
+    }
+
+    pub fn key(&mut self, key: K, shift: bool) {
+        self.used();
+        let event = Event::Key(key);
+        if let Some(mut menu) = self.menu.take() {
+            match menu.event(&event) {
+                Some(Some(pick)) => self.pick(pick),
+                Some(None) => self.refresh(),
+                None => self.menu = Some(menu),
+            }
+            return;
+        }
+        match key {
+            K::Tab => return self.tab(shift),
+            K::Escape => {
+                let main = matches!(self.screen, Screen::Main);
+                if self.searching && !self.typed(Slot::Search).is_empty() {
+                    if let Some(input) = self.inputs.get_mut(&Slot::Search) {
+                        input.text.clear();
+                    }
+                    self.relist();
+                    self.refresh();
+                } else if main && self.at == At::Form && self.leave_page() {
+                    self.back();
+                }
+                return;
+            }
+            _ => {}
+        }
+        if self.at == At::List {
+            if key == K::Enter && self.selected().is_some() {
+                return self.act(Act::Edit);
+            }
+            let before = self.list.selected_id();
+            self.list.event(&event, &self.lines);
+            if self.list.selected_id() != before {
+                self.show_selected();
+            }
+            return;
+        }
+        let held = self.form.held();
+        if key == K::Enter && self.form.focused_input().is_some() {
+            return self.submit();
+        }
+        if let Some(Hit::Act(act)) = self.form.event(&event, &mut self.inputs) {
+            self.act(act);
+        }
+        if self.form.held() != held {
+            self.refresh();
+        }
+    }
+
+    pub fn key_up(&mut self) {
+        if self.form.held().is_some() {
+            self.form.key_up();
+            self.refresh();
+        }
+    }
+
+    /// Enter in an input box does what the main button of the page does.
+    pub(super) fn submit(&mut self) {
+        let act = match (&self.screen, &self.page) {
+            (Screen::New, _) => Act::Create,
+            (Screen::Gate { .. }, _) => Act::Unlock,
+            (Screen::Main, Page::Edit(_)) => match self.form.focused_input() {
+                Some(Slot::CustomName) => Act::AddCustom,
+                Some(Slot::Notes) => return,
+                _ => Act::Save,
+            },
+            (Screen::Main, Page::Password { .. }) => Act::NewPassword,
+            (Screen::Main, Page::Code(None)) => Act::NewCode,
+            (Screen::Main, Page::Code(Some(_))) => Act::ConfirmCode,
+            (Screen::Main, Page::Group(_)) => Act::RenameGroup,
+            (Screen::Main, Page::Other { from, .. }) => {
+                let (from, password) = (from.clone(), self.secret(Slot::Password));
+                return self.open_other(from, Some(password));
+            }
+            _ => return,
+        };
+        self.act(act);
+    }
+
+    /// Search, list, page and round again.
+    pub(super) fn tab(&mut self, back: bool) {
+        if !matches!(self.screen, Screen::Main) {
+            if !self.form.tab(back) {
+                self.form.enter(back);
+            }
+            return;
+        }
+        match (self.at, self.searching, back) {
+            (At::List, true, false) | (At::Form, _, true)
+                if self.at == At::List || !self.form.tab(true) =>
+            {
+                (self.at, self.searching) = (At::List, false);
+                self.list.focus = Focus::Keyboard;
+                self.form.blur();
+            }
+            (At::List, false, true) => {
+                self.list.focus = Focus::None;
+                self.searching = true;
+            }
+            (At::List, _, _) => {
+                self.list.focus = Focus::None;
+                self.searching = false;
+                self.at = At::Form;
+                if !self.form.enter(back) {
+                    self.at = At::List;
+                    self.searching = true;
+                }
+            }
+            (At::Form, _, false) if !self.form.tab(false) => {
+                self.at = At::List;
+                self.searching = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Ctrl with a letter. True if it means something here.
+    pub fn chord(&mut self, letter: char, shift: bool) -> bool {
+        self.used();
+        if letter == 'L' {
+            self.lock();
+            return true;
+        }
+        let main = matches!(self.screen, Screen::Main);
+        if !main || self.busy.is_some() || self.menu.is_some() {
+            return false;
+        }
+        let typing = self.editing().is_some() || self.form.focused_input().is_some();
+        let act = match (letter, shift) {
+            ('P', true) => Act::Menu,
+            ('F', false) => {
+                self.search();
+                return true;
+            }
+            ('S', false) if matches!(self.page, Page::Edit(_) | Page::Group(_)) => Act::Save,
+            ('N', false) => Act::NewEntry,
+            ('E', false) => Act::Edit,
+            ('B', false) => Act::CopyField(Field::User),
+            ('U', false) => Act::OpenUrl,
+            ('C', false) if !typing || self.searching => Act::CopyField(Field::Secret),
+            _ => return false,
+        };
+        let leaves = matches!(act, Act::NewEntry | Act::Edit | Act::Menu);
+        if !leaves || self.leave_page() {
+            self.act(act);
+        }
+        true
+    }
+
+    // ----- Typing -----
+
+    /// The box the system's edit control belongs in, if any.
+    pub fn editing(&self) -> Option<Slot> {
+        if self.menu.is_some() {
+            return Some(Slot::Menu);
+        }
+        if self.busy.is_some() {
+            return None;
+        }
+        if self.at == At::List && matches!(self.screen, Screen::Main) {
+            return self.searching.then_some(Slot::Search);
+        }
+        let slot = self.form.focused_input()?;
+        let input = self.inputs.get(&slot)?;
+        (input.kind != Kind::Secret).then_some(slot)
+    }
+
+    /// The box whose letters come to us one by one.
+    pub fn secret_slot(&self) -> Option<Slot> {
+        if self.menu.is_some()
+            || self.busy.is_some()
+            || self.at == At::List && matches!(self.screen, Screen::Main)
+        {
+            return None;
+        }
+        let slot = self.form.focused_input()?;
+        (self.inputs.get(&slot)?.kind == Kind::Secret).then_some(slot)
+    }
+
+    /// Letters for a secret box. Backspace and Ctrl+Backspace come as such.
+    pub fn letter(&mut self, c: char) {
+        self.used();
+        let Some(input) = self.secret_slot().and_then(|s| self.inputs.get_mut(&s)) else {
+            return;
+        };
+        input.error = None;
+        match c {
+            '\u{8}' => input.text.pop(),
+            '\u{7f}' => input.text.clear(),
+            c if c.is_control() => return,
+            c => {
+                input.text.push(c.encode_utf8(&mut [0; 4]));
+            }
+        }
+        self.refresh();
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        self.used();
+        if let Some(input) = self.secret_slot().and_then(|s| self.inputs.get_mut(&s)) {
+            input.error = None;
+            // One line, as copied from a page or a table.
+            input.text.push(text.trim_matches(['\r', '\n', '\t']));
+            self.refresh();
+        }
+    }
+
+    /// The edit control has this text now.
+    pub fn edited(&mut self, text: &str) {
+        self.used();
+        match self.editing() {
+            Some(Slot::Menu) => {
+                if let Some(menu) = &mut self.menu {
+                    menu.filter(text);
+                }
+            }
+            Some(slot) => {
+                if let Some(input) = self.inputs.get_mut(&slot) {
+                    input.text.set(text);
+                    input.error = None;
+                }
+                if slot == Slot::Search {
+                    self.relist();
+                }
+                self.refresh();
+            }
+            None => {}
+        }
+    }
+
+    pub(super) fn pick(&mut self, pick: Pick) {
+        self.menu = None;
+        match pick {
+            Pick::Act(act) => self.act(act),
+            Pick::Go(page) => {
+                if self.leave_page() {
+                    self.go(page.page());
+                }
+            }
+            Pick::Show(group) => {
+                self.group = group;
+                self.relist();
+                self.show_selected();
+            }
+            Pick::Into(group) => {
+                if let Page::Edit(editor) = &mut self.page {
+                    editor.group = group;
+                }
+                self.refresh();
+            }
+            Pick::NewGroup(name, into) => self.new_group(&name, into),
+            Pick::GroupPage(id) => {
+                if self.leave_page() {
+                    self.go(Page::Group(id));
+                }
+            }
+        }
+    }
+
+    /// A group of its own is saved at once; the edit goes on in it.
+    pub(super) fn new_group(&mut self, name: &str, into: bool) {
+        let now = self.now.secs;
+        let mut made = None;
+        let done = self.change("群組已建立", |vault, rng| {
+            let top = vault.groups().first().ok_or(VaultError::NotFound)?.id;
+            made = Some(vault.add_group(&top, name, now, rng)?);
+            Ok(())
+        });
+        if let (true, Some(id)) = (done, made) {
+            match &mut self.page {
+                Page::Edit(editor) if into => editor.group = id,
+                _ => self.group = Some(id),
+            }
+        }
+        self.refresh();
+    }
+
+    /// A button of the left side.
+    pub fn from_side(&mut self, act: Act) {
+        self.used();
+        if act == Act::Lock || self.leave_page() {
+            self.act(act);
+        }
+    }
+}
