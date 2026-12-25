@@ -269,7 +269,7 @@ pub enum Page {
 #[derive(Clone)]
 pub enum Other {
     Backup(Arc<Vec<Copy>>, usize),
-    File(PathBuf, Arc<Vec<u8>>),
+    File(PathBuf, Arc<Locked>),
 }
 
 /// What a save under way is for.
@@ -321,6 +321,8 @@ pub struct App {
     pub others: Vec<OtherDraft>,
     pub state: State,
     pub second_failed: bool,
+    /// Under way, and whether to go again after that.
+    second: (bool, bool),
     pub code_ok: Option<bool>,
     /// Only entries of this group; the bin is a group too.
     pub group: Option<Id>,
@@ -417,6 +419,7 @@ impl App {
             others: Vec::new(),
             state: State::default(),
             second_failed: false,
+            second: (false, false),
             code_ok: None,
             group: None,
             busy: None,
@@ -774,6 +777,7 @@ impl App {
             Page::Edit(editor) => editor.draft.clone(),
             _ => None,
         };
+        self.tell(Job::Draft(DraftJob::Lock));
         if let Some(session) = self.session.take()
             && let Ok(Some(bytes)) = session.lock(draft.as_ref(), world!(self))
         {

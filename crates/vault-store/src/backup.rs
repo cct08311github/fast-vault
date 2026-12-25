@@ -157,12 +157,21 @@ impl Files<'_> {
 
     /// Removes the other recovery files of the period, in each place that
     /// holds a good copy of the one to keep.
-    pub fn keep_one_recovery(&self, key_id: &KeyId, wanted: &Hash) {
+    ///
+    /// Those not older than `created`, the time of the wanted one, stay: their
+    /// code may already be on paper, though it was not confirmed.
+    pub fn keep_one_recovery(&self, key_id: &KeyId, wanted: &Hash, created: i64) {
         let all = self.recoveries(key_id);
+        let earlier = |path: &Path| {
+            let name = path.file_name().and_then(|n| n.to_str());
+            name.and_then(names::parse_recovery)
+                .is_some_and(|made| made < created)
+        };
         for dir in self.period_everywhere(key_id) {
             let here = || all.iter().filter(|(path, _)| path.parent() == Some(&dir));
             if here().any(|(_, bytes)| hash(bytes) == *wanted) {
-                for (path, _) in here().filter(|(_, bytes)| hash(bytes) != *wanted) {
+                let others = here().filter(|(_, bytes)| hash(bytes) != *wanted);
+                for (path, _) in others.filter(|(path, _)| earlier(path)) {
                     let _ = self.disk.remove(path);
                 }
             }
@@ -233,7 +242,7 @@ impl Files<'_> {
     }
 
     /// Whether this period folder already holds a saved backup of `wanted`.
-    pub(crate) fn backed_up(&self, key_id: &KeyId, wanted: &Hash) -> bool {
+    pub fn backed_up(&self, key_id: &KeyId, wanted: &Hash) -> bool {
         let dir = self.layout.period(key_id);
         let mut names: Vec<(i64, u64, String)> = self
             .list(&dir)

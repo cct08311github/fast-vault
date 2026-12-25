@@ -84,7 +84,7 @@ impl Session {
         by_code: bool,
     ) -> Self {
         Self {
-            by_code: by_code && !vault.is_read_only(),
+            by_code,
             vault,
             base,
             main_key_id,
@@ -115,7 +115,8 @@ impl Session {
         self.save_now
     }
 
-    /// The caller must ask for a new password and allow nothing else.
+    /// The caller must ask for a new password and allow nothing else, except
+    /// looking while the vault is read-only.
     pub fn must_change_password(&self) -> bool {
         self.by_code
     }
@@ -196,9 +197,10 @@ impl Session {
 
     /// Takes over the new content if [`crate::Desk::save`] says it is safe.
     pub fn end_save(&mut self, next: Next, report: &Report, world: &mut World) -> Result<After> {
-        if self.saving.take() != Some(next.version.hash) {
+        if self.saving != Some(next.version.hash) {
             return Err(Error::Vault(VaultError::SelfCheck));
         }
+        self.saving = None;
         match report.outcome {
             Outcome::Saved | Outcome::SavedPendingSwap => {}
             Outcome::ChangedElsewhere | Outcome::RecordsMismatch => return Ok(After::Reload),

@@ -35,6 +35,9 @@ impl App {
             }
             Done::Second(ok) => {
                 self.second_failed = !ok;
+                if std::mem::take(&mut self.second).1 {
+                    self.update_second();
+                }
                 if ok {
                     self.file(FileJob::SecondDone);
                     self.check_code();
@@ -306,7 +309,19 @@ impl App {
         }
         self.tell(Job::Draft(DraftJob::Tidy));
         self.check_code();
-        if self.layout.second.is_some() {
+        self.update_second();
+    }
+
+    /// Brings the second location up to date. One that hangs must not
+    /// collect jobs.
+    fn update_second(&mut self) {
+        if self.layout.second.is_none() {
+            return;
+        }
+        if self.second.0 {
+            self.second.1 = true;
+        } else {
+            self.second.0 = true;
             self.tell(Job::Second(self.layout.clone()));
         }
     }

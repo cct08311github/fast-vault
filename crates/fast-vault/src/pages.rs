@@ -4,6 +4,7 @@ use fast_ui::icons::Icon;
 use fast_ui::paint::Font;
 use fast_ui::widgets::{ButtonKind as B, CardKind};
 use vault_core::import::Encoding;
+use vault_core::kdf::KdfParams;
 use vault_core::meta::Id;
 use vault_core::vault::{ChangeKind, Vault};
 use vault_flow::{Copy, Error, Place, Session};
@@ -194,7 +195,7 @@ fn named(app: &App, copy: &Copy) -> (String, String) {
     };
     let when = copy.saved_at.map(|t| words::minute(t + app.now.zone));
     let revision = copy.revision.map(|r| format!("第 {r} 版"));
-    let detail = match &copy.file {
+    let detail = match &copy.head {
         Err(e) => words::error(&vault_flow::Error::Vault(*e)),
         Ok(_) => [when.clone(), revision]
             .into_iter()
@@ -205,6 +206,19 @@ fn named(app: &App, copy: &Copy) -> (String, String) {
     (what.into(), detail)
 }
 
+/// Before the password is right, nobody can tell who made a file.
+fn costly(kdf: &KdfParams) -> Option<Part> {
+    let KdfParams::Argon2 { memory_bytes, .. } = kdf else {
+        return None;
+    };
+    let mb = memory_bytes >> 20;
+    kdf.is_costly().then(|| {
+        text(format!(
+            "打開這份檔案要用 {mb} MB 記憶體，可能要等上數十秒。不確定檔案來源時，請不要輸入密碼。"
+        ))
+    })
+}
+
 fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: bool) -> Vec<Part> {
     let mut parts = vec![title("FastVault")];
     if choose && pick.is_none() {
@@ -213,7 +227,7 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
         ));
         for (n, copy) in copies.iter().enumerate() {
             let (what, detail) = named(app, copy);
-            let row = act(Act::Pick(n), &what, B::Normal).disabled(copy.file.is_err());
+            let row = act(Act::Pick(n), &what, B::Normal).disabled(copy.head.is_err());
             parts.push(P::Choice(row, detail, None));
         }
         if copies.is_empty() {
@@ -230,7 +244,7 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
         let (what, detail) = named(app, copy);
         parts.push(dim(format!("{what}　{detail}")));
     }
-    if let Some(Err(e)) = copies.first().map(|c| &c.file)
+    if let Some(Err(e)) = copies.first().map(|c| &c.head)
         && pick.is_none()
     {
         parts.push(card(
@@ -253,6 +267,9 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
     }
     if !app.state.settled {
         parts.push(dim("上次的內容已寫入，正在等待換上正式檔。"));
+    }
+    if let Some(Ok(head)) = copies.get(pick.unwrap_or(0)).map(|c| &c.head) {
+        parts.extend(costly(&head.kdf));
     }
     parts.push(P::Input(Slot::Password));
     parts.push(P::Buttons(vec![
@@ -636,7 +653,7 @@ fn backups(app: &App, copies: Option<&[Copy]>) -> Vec<Part> {
     }
     for (n, copy) in copies.iter().enumerate() {
         let (_, detail) = named(app, copy);
-        let row = act(Act::Backup(n), &detail, B::Normal).disabled(copy.file.is_err());
+        let row = act(Act::Backup(n), &detail, B::Normal).disabled(copy.head.is_err());
         parts.push(P::Choice(row, String::new(), None));
     }
     parts.push(P::Buttons(vec![act(Act::Later, "返回", B::Normal)]));
@@ -668,6 +685,14 @@ fn other(
         }
     }
     if needs_password {
+        let kdf = match from {
+            Other::Backup(copies, n) => copies
+                .get(*n)
+                .and_then(|c| c.head.as_ref().ok())
+                .map(|h| &h.kdf),
+            Other::File(_, file) => Some(file.kdf()),
+        };
+        parts.extend(kdf.and_then(costly));
         parts.push(text("請輸入這份檔案當時的主密碼，再按 Enter。"));
         parts.push(P::Input(Slot::Password));
         parts.push(P::Buttons(vec![act(Act::Back, "返回", B::Normal)]));

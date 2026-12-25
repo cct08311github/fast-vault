@@ -24,7 +24,8 @@ impl<T> Inner<T> {
 }
 
 impl<T> Lent<T> {
-    /// Uses it, unless it was taken back.
+    /// Uses it, unless it was taken back. If that happens meanwhile, what
+    /// came of it is dropped as well.
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         self.0.empty_if_over();
         let result = {
@@ -34,14 +35,19 @@ impl<T> Lent<T> {
         // Taking back does not wait for us, so what it could not do is done
         // here, after the value is free again.
         self.0.empty_if_over();
-        result
+        result.filter(|_| self.is_wanted())
+    }
+
+    /// False once it was taken back.
+    pub fn is_wanted(&self) -> bool {
+        !self.0.over.load(Ordering::SeqCst)
     }
 
     /// Ends the loan and keeps the value, unless it was taken back.
     pub fn take(self) -> Option<T> {
         self.0.empty_if_over();
         let mut value = self.0.value.lock().unwrap_or_else(PoisonError::into_inner);
-        value.take()
+        value.take().filter(|_| self.is_wanted())
     }
 }
 
@@ -118,10 +124,11 @@ mod tests {
         let mut loans = Loans::default();
         let (gone, told) = channel();
         let lent = loans.lend(Tells(gone));
-        lent.with(|_| {
+        let made = lent.with(|_| {
             loans.take_back();
             assert!(told.try_recv().is_err());
         });
+        assert!(made.is_none() && !lent.is_wanted());
         assert!(told.try_recv().is_ok());
     }
 

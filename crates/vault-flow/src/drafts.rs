@@ -16,6 +16,9 @@ pub struct DraftBox<'a> {
     unwritten: Vec<(Zeroizing<Vec<u8>>, Option<String>)>,
     /// To be removed once the main file holds what they led to.
     done: Vec<String>,
+    /// Drafts written again under another password: old and new name. The
+    /// session goes on using the old one.
+    moved: Vec<(String, String)>,
 }
 
 /// A draft the password did not open.
@@ -32,6 +35,7 @@ impl<'a> DraftBox<'a> {
             files,
             unwritten: Vec::new(),
             done: Vec::new(),
+            moved: Vec::new(),
         }
     }
 
@@ -40,7 +44,10 @@ impl<'a> DraftBox<'a> {
     pub fn put(&mut self, bytes: Zeroizing<Vec<u8>>, replaces: Option<String>) -> Option<String> {
         match self.files.store_draft(bytes.to_vec()) {
             Ok(name) => {
-                self.done.extend(replaces);
+                if let Some(old) = replaces {
+                    self.done.push(self.newest(&old));
+                    self.moved.push((old, name.clone()));
+                }
                 Some(name)
             }
             Err(_) => {
@@ -63,9 +70,24 @@ impl<'a> DraftBox<'a> {
         self.unwritten.is_empty()
     }
 
+    fn newest(&self, name: &str) -> String {
+        let moved = self.moved.iter().rfind(|(old, _)| old == name);
+        moved.map_or(name, |(_, new)| new).to_owned()
+    }
+
     /// The draft was applied and saved, or the user discarded it.
     pub fn finish(&mut self, name: String) {
+        self.unwritten
+            .retain(|(_, old)| old.as_ref() != Some(&name));
+        self.done.push(self.newest(&name));
         self.done.push(name);
+    }
+
+    /// Forgets which drafts are finished but still there: an older main file
+    /// may be chosen next, which needs them. [`DraftBox::open`] finds out
+    /// again which are not needed.
+    pub fn lock(&mut self) {
+        self.done.clear();
     }
 
     /// Removes finished drafts. Only while nothing waits to be put in place
@@ -100,6 +122,7 @@ impl<'a> DraftBox<'a> {
         password: &str,
         world: &mut World,
     ) -> Result<Vec<OtherDraft>> {
+        self.moved.clear();
         let password = CompositeKey::from_password(password);
         let key_id = session.vault().key_id()?;
         let (mut open, mut other) = (Vec::new(), Vec::new());

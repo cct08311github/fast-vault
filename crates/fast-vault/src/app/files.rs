@@ -19,7 +19,7 @@ impl App {
                     return;
                 };
                 if let Ok(mut all) = Arc::try_unwrap(copies) {
-                    all.retain(|c| c.place != Place::Backup && c.file.is_ok());
+                    all.retain(|c| c.place != Place::Backup && c.head.is_ok());
                     all.append(&mut backups);
                     self.gate(Arc::new(all), true, None, false);
                 }
@@ -34,7 +34,7 @@ impl App {
         let job = FileJob::OpenOther {
             from: match &from {
                 Other::Backup(copies, n) => From::Backup(copies.clone(), *n),
-                Other::File(_, bytes) => From::File(bytes.clone()),
+                Other::File(_, file) => From::File(file.clone()),
             },
             with: self.loans.lend(with),
         };
@@ -116,9 +116,8 @@ impl App {
                 });
             }
             Browse::Import => {
-                if Locked::parse(&bytes).is_ok() {
-                    let bytes = Arc::new(bytes.to_vec());
-                    return self.open_other(Other::File(path, bytes), None);
+                if let Ok(file) = Locked::parse(&bytes) {
+                    return self.open_other(Other::File(path, Arc::new(file)), None);
                 }
                 let stem = path.file_stem().unwrap_or_default().to_string_lossy();
                 self.import(stem.into_owned(), bytes, None, Columns::Auto, false);

@@ -84,7 +84,7 @@ impl App {
             }
             Act::Copies => match &self.screen {
                 Screen::Gate { copies, .. } => {
-                    let damaged = |c: &Copy| c.place == Place::Main && c.file.is_err();
+                    let damaged = |c: &Copy| c.place == Place::Main && c.head.is_err();
                     let aside = copies.iter().any(damaged);
                     self.wait("正在尋找備份…", FileJob::Backups { aside });
                 }

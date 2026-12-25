@@ -247,14 +247,9 @@ impl Database {
 
     /// True if an entry or group has no usable id or one it shares.
     pub(crate) fn has_id_problem(&self) -> bool {
-        let (mut entries, mut groups) = (BTreeSet::new(), BTreeSet::new());
+        let mut seen = BTreeSet::new();
         let mut problem = false;
         self.visit(&mut |e, _, _| {
-            let seen = if is(e, "Entry") {
-                &mut entries
-            } else {
-                &mut groups
-            };
             problem |= !id_of(e, "UUID").is_some_and(|id| seen.insert(id));
         });
         problem
@@ -265,16 +260,14 @@ impl Database {
     pub(crate) fn repair_ids(&mut self, rng: &mut dyn Random) -> Result<()> {
         fn fix(
             e: &mut Element,
-            seen: &mut [BTreeSet<Id>; 2],
+            seen: &mut BTreeSet<Id>,
             shared: &mut BTreeSet<Id>,
             rng: &mut dyn Random,
         ) -> Result<()> {
             let entry = is(e, "Entry");
             let id = id_of(e, "UUID");
-            if !id.is_some_and(|id| seen[usize::from(entry)].insert(id)) {
-                if entry {
-                    shared.extend(id);
-                }
+            if !id.is_some_and(|id| seen.insert(id)) {
+                shared.extend(id);
                 let id = id_text(&new_id(rng)?);
                 e.set_text("UUID", &id);
                 if entry && let Some(history) = e.child_mut("History") {
@@ -395,13 +388,7 @@ impl Database {
 
     /// The group an entry is in, and whether that is in the recycle bin.
     pub(crate) fn place(&self, id: &Id) -> Option<(Option<Id>, bool)> {
-        let mut found = None;
-        self.visit(&mut |e, group, in_bin| {
-            if is(e, "Entry") && id_of(e, "UUID") == Some(*id) {
-                found = Some((group.and_then(|g| id_of(g, "UUID")), in_bin));
-            }
-        });
-        found
+        self.index().get(id).map(|p| (p.group, p.in_bin))
     }
 
     /// Opens one field.
@@ -426,6 +413,19 @@ impl Database {
             .and_then(|m| m.child("MemoryProtection"))
             .and_then(|p| p.text_of(flag));
         Some(set.map_or(*default, |v| v.eq_ignore_ascii_case("true")))
+    }
+
+    /// Protects the standard fields as `other` does.
+    pub(crate) fn protect_like(&mut self, other: &Self) -> Result<()> {
+        let meta = self.meta_mut()?;
+        meta.remove_elements(|e| is(e, "MemoryProtection"));
+        let mut protection = Element::new("MemoryProtection");
+        for (name, flag, _) in STANDARD {
+            let on = other.protects(name) == Some(true);
+            protection.set_text(flag, if on { "True" } else { "False" });
+        }
+        meta.push(protection);
+        Ok(())
     }
 
     fn apply(&self, entry: &mut Element, edits: &[FieldEdit]) {
@@ -474,16 +474,32 @@ impl Database {
         Ok(())
     }
 
+    /// Whether an entry already is as these edits would make it.
+    pub(crate) fn has_edits(&self, id: &Id, edits: &[FieldEdit]) -> bool {
+        let Some(entry) = self.entry(id) else {
+            return false;
+        };
+        edits.iter().all(|e| {
+            let is = field(entry, e.name);
+            let same = |v: &Element, new| *open(v, &self.sealer) == new;
+            // For the standard ones, missing, removed and empty are the same,
+            // and the file decides which to protect.
+            if self.protects(e.name).is_some() {
+                let new = e.value.unwrap_or_default();
+                return is.map_or(new.is_empty(), |v| same(v, new));
+            }
+            match (is, e.value) {
+                (Some(v), Some(new)) => same(v, new) && (v.sealed.is_some() || !e.protected),
+                (is, new) => is.is_none() && new.is_none(),
+            }
+        })
+    }
+
     /// Keeps the present version in the history first. Changes nothing if the
     /// fields already have these values.
     pub(crate) fn edit_entry(&mut self, id: &Id, edits: &[FieldEdit], now: i64) -> Result<()> {
         let old = self.entry(id).ok_or(Error::NotFound)?;
-        let same = edits.iter().all(|e| match (field(old, e.name), e.value) {
-            (Some(v), Some(new)) => *open(v, &self.sealer) == new,
-            (None, None) => true,
-            _ => false,
-        });
-        if same {
+        if self.has_edits(id, edits) {
             return Ok(());
         }
         let mut entry = old.clone();
@@ -679,15 +695,15 @@ impl Database {
 
     /// Moves to the recycle bin, which is made if there is none.
     pub(crate) fn recycle(&mut self, id: &Id, now: i64, rng: &mut dyn Random) -> Result<()> {
+        let top = self.top()?;
+        if id_of(top, "UUID") == Some(*id) || !contains_id(top, id) {
+            return Err(Error::NotFound);
+        }
         let groups = self.groups();
         let bin = self.bin().filter(|b| groups.iter().any(|g| g.id == *b));
         let bin = match bin {
             Some(bin) => bin,
             None => {
-                let top = id_of(self.top()?, "UUID").ok_or(Error::NotFound)?;
-                if *id == top {
-                    return Err(Error::NotFound);
-                }
                 let bin = new_id(rng)?;
                 let mut group = new_group(&bin, "Recycle Bin", BIN_ICON, now);
                 group.set_text("EnableAutoType", "false");
@@ -801,7 +817,10 @@ impl Database {
         }
         let have: BTreeSet<Id> = icons(self).filter_map(|e| id_of(e, "UUID")).collect();
         let is_new = |e: &&Element| id_of(e, "UUID").is_some_and(|id| !have.contains(&id));
-        let new: Vec<Element> = icons(other).filter(is_new).cloned().collect();
+        let mut new: Vec<Element> = icons(other).filter(is_new).cloned().collect();
+        for icon in &mut new {
+            reseal(icon, &other.sealer, &self.sealer);
+        }
         let meta = self.meta_mut()?;
         if !new.is_empty() && meta.child("CustomIcons").is_none() {
             meta.push(Element::new("CustomIcons"));
@@ -853,7 +872,8 @@ fn follow_ids(e: &mut Element, renamed: &BTreeMap<Id, Id>) {
     }
 }
 
-fn reseal(e: &mut Element, from: &Sealer, to: &Sealer) {
+/// For what goes into another database.
+pub(crate) fn reseal(e: &mut Element, from: &Sealer, to: &Sealer) {
     if let Some(sealed) = &mut e.sealed {
         *sealed = to.seal(&from.open(sealed));
     }

@@ -134,16 +134,20 @@ pub fn parse_backup(name: &str) -> Option<BackupName> {
 }
 
 pub(crate) fn recovery_name(time: i64) -> Result<String, Error> {
-    let date: String = stamp(time).chars().take(8).collect();
-    Ok(format!("recovery-{date}-{}.kdbx", random()?))
+    Ok(format!("recovery-{}-{}.kdbx", stamp(time), random()?))
+}
+
+/// When a recovery file was made.
+pub fn parse_recovery(name: &str) -> Option<i64> {
+    let rest = name.strip_prefix("recovery-")?.strip_suffix(".kdbx")?;
+    let mut parts = rest.split('-');
+    let (date, clock, rand) = (parts.next()?, parts.next()?, parts.next()?);
+    let ours = parts.next().is_none() && is_random(rand);
+    ours.then(|| unstamp(date, clock))?
 }
 
 pub fn is_recovery(name: &str) -> bool {
-    let parts = name
-        .strip_prefix("recovery-")
-        .and_then(|r| r.strip_suffix(".kdbx"))
-        .and_then(|r| r.split_once('-'));
-    parts.is_some_and(|(date, rand)| unstamp(date, "000000").is_some() && is_random(rand))
+    parse_recovery(name).is_some()
 }
 
 pub(crate) fn pending_name(revision: u64) -> Result<String, Error> {
@@ -193,11 +197,13 @@ mod tests {
             "vault-20240229-235959-12-0123456789abcdef.kdbx.partial",
             "vault-20240229-235959-12-0123456789abcdef-x.kdbx",
             "vault-backup.kdbx",
-            "recovery-20240229-0123456789abcdef.kdbx",
+            "recovery-20240229-235959-0123456789abcdef.kdbx",
         ] {
             assert_eq!(parse_backup(bad), None, "{bad}");
         }
-        assert!(is_recovery("recovery-20240229-0123456789abcdef.kdbx"));
+        assert!(is_recovery(
+            "recovery-20240229-235959-0123456789abcdef.kdbx"
+        ));
         assert!(!is_recovery(good));
         assert_eq!(
             parse_pending("vault.pending-3-0123456789abcdef.kdbx"),

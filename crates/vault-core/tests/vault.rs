@@ -964,3 +964,196 @@ fn a_draft_with_an_impossible_character_is_still_kept() {
     let draft = open.draft();
     assert!(draft.fields.iter().any(|f| *f.value == "ab"));
 }
+
+/// Marks a text element as protected, as another program may do anywhere.
+fn protect(db: &mut Database, find: impl Fn(&mut Database) -> &mut Element, name: &str) {
+    let text = find(db).text_of(name).unwrap();
+    let sealed = db.sealer.seal(text.as_bytes());
+    let parent = find(db);
+    parent.remove_elements(|e| e.name == name);
+    parent.push(Element::protected(name, sealed));
+}
+
+#[test]
+fn an_entry_and_a_group_may_not_share_an_id() {
+    let mut vault = create();
+    let a = add(&mut vault, "a", "x1");
+    let root = vault.groups()[0].id;
+    let rng = &mut SystemRandom;
+    let group = vault.add_group(&root, "g", NOW, rng).unwrap();
+    vault
+        .add_entry(&group, &[set("Title", "inside")], NOW, rng)
+        .unwrap();
+    let (bytes, seen) = with_grant(&prepare(&vault), &[a]);
+    let shared = elsewhere(&bytes, "one", "one", |db| {
+        let entry = top(db).child("Entry").unwrap().text_of("UUID").unwrap();
+        top(db).child_mut("Group").unwrap().set_text("UUID", &entry);
+    });
+    let (mut vault, notices) = unlock(&shared, "one", Some(&seen));
+    assert!(notices.read_only);
+    vault.repair(rng).unwrap();
+    assert!(vault.grants().is_empty());
+    let groups = vault.groups();
+    let group = groups.iter().find(|g| g.name == "g").unwrap().id;
+    let entries = vault.entries();
+    let a = entries.iter().find(|e| *e.title == "a").unwrap().id;
+    vault.move_to(&a, &group, NOW).unwrap();
+    assert_eq!(vault.entries().len(), 2);
+    prepare(&vault);
+}
+
+#[test]
+fn a_field_can_be_protected_without_changing_it() {
+    let mut vault = create();
+    let a = add(&mut vault, "a", "x1");
+    let pin = |protected| FieldEdit {
+        protected,
+        ..set("PIN", "1234")
+    };
+    vault.edit_entry(&a, &[pin(false)], NOW).unwrap();
+    let is = |vault: &Vault| {
+        let names = vault.field_names(&a);
+        names.iter().find(|(n, _)| n == "PIN").unwrap().1
+    };
+    assert!(!is(&vault));
+    vault.edit_entry(&a, &[pin(true)], NOW).unwrap();
+    assert!(is(&vault));
+    // Once protected it stays so, and that is no change.
+    let versions = vault.version_times(&a).len();
+    vault.edit_entry(&a, &[pin(false)], NOW).unwrap();
+    assert!(is(&vault));
+    assert_eq!(vault.version_times(&a).len(), versions);
+}
+
+#[test]
+fn anything_may_be_marked_protected_by_another_program() {
+    let mut vault = create();
+    let id = vault.vault_id().unwrap();
+    add(&mut vault, "a", "x1");
+    let bytes = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+        protect(db, top, "Name");
+        protect(
+            db,
+            |db| db.root.child_mut("Meta").unwrap(),
+            "MasterKeyChanged",
+        );
+        let icon = Element::with(
+            "Icon",
+            [Element::with_text("UUID", "BwcHBwcHBwcHBwcHBwcHBw==")],
+        );
+        let icons = Element::with("CustomIcons", [icon]);
+        db.root.child_mut("Meta").unwrap().push(icons);
+        fn icon_of(db: &mut Database) -> &mut Element {
+            let icons = db.root.child_mut("Meta").unwrap().child_mut("CustomIcons");
+            icons.unwrap().child_mut("Icon").unwrap()
+        }
+        icon_of(db).set_text("Data", "AAAA");
+        protect(db, icon_of, "Data");
+        // One of ours, though no version of this program makes it.
+        let value = db.sealer.seal(b"unknown");
+        let key = Element::with_text("Key", "FastVault.Later");
+        let item = Element::with("Item", [key, Element::protected("Value", value)]);
+        custom_data(db).push(item);
+    });
+    let (mut vault, _) = unlock(&bytes, "one", None);
+    let rng = &mut SystemRandom;
+    let root = vault.groups()[0].id;
+    vault.rename_group(&root, "new name", NOW).unwrap();
+    vault
+        .change_password(&pw("two"), kdf(3), RAM, NOW, rng)
+        .unwrap();
+    let after = prepare(&vault).vault;
+    assert_eq!(after.groups()[0].name, "new name");
+    assert_eq!(after.vault_id().unwrap(), id);
+    // Between databases as well.
+    let mut other = create();
+    other.import_vault(&after, "in", NOW, rng).unwrap();
+    prepare(&other);
+    let old = unlock(&bytes, "one", None).0;
+    vault.restore(&old, NOW).unwrap();
+    prepare(&vault);
+}
+
+#[test]
+fn a_draft_protects_what_the_vault_does() {
+    let mut vault = create();
+    let a = add(&mut vault, "a", "x1");
+    let bytes = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+        let meta = db.root.child_mut("Meta").unwrap();
+        let protection = meta.child_mut("MemoryProtection").unwrap();
+        protection.set_text("ProtectNotes", "True");
+    });
+    let (vault, _) = unlock(&bytes, "one", None);
+    let mine = draft(&vault, a, &[("Title", "a"), ("Notes", "secret")]);
+    let rng = &mut SystemRandom;
+    let file = vault.draft_file(&mine, None, NOW, rng).unwrap();
+    let open = vault.open_draft(&file, None, RAM, rng).unwrap().draft();
+    let notes = open.fields.iter().find(|f| f.name == "Notes").unwrap();
+    assert!(notes.protected && *notes.value == "secret");
+}
+
+#[test]
+fn a_draft_ends_where_it_says() {
+    let mut vault = create();
+    let rng = &mut SystemRandom;
+    let root = vault.groups()[0].id;
+    let id = add(&mut vault, "a", "x1");
+    let group = vault.add_group(&root, "g", NOW, rng).unwrap();
+    let mut mine = draft(&vault, id, &[("Title", "b"), ("Password", "x2")]);
+    mine.group = group;
+    vault.apply_draft(&mine, NOW).unwrap();
+    assert!(vault.has_draft(&mine));
+    vault.recycle(&id, NOW, rng).unwrap();
+    assert!(!vault.has_draft(&mine));
+    vault.apply_draft(&mine, NOW).unwrap();
+    assert!(vault.has_draft(&mine));
+    let entries = vault.entries();
+    assert!(entries.len() == 1 && entries[0].group == group && !entries[0].in_bin);
+}
+
+#[test]
+fn a_recovery_file_is_only_made_for_a_whole_code() {
+    let vault = create();
+    let rng = &mut SystemRandom;
+    let code = recovery_code::generate(rng).unwrap();
+    for bad in ["", "abc", &code.to_lowercase(), &code.replace('-', "")] {
+        let made = vault.recovery_file("one", bad, RAM, NOW, rng);
+        assert_eq!(made.err(), Some(Error::SelfCheck), "{bad}");
+    }
+}
+
+#[test]
+fn a_csv_file_cannot_ask_for_endless_groups() {
+    let rows = |groups: &[String]| {
+        let lines = groups.iter().map(|g| format!("{g},t,u,x1,,\n"));
+        let csv = format!("Group,Title,Username,Password,URL,Notes\n{}", {
+            lines.collect::<String>()
+        });
+        import::parse(csv.as_bytes(), None, &Columns::Auto, &[]).unwrap()
+    };
+    let deep = rows(&["a/".repeat(20_000)]);
+    let many: Vec<String> = (0..3_000).map(|n| format!("g{n}")).collect();
+    let many = rows(&many);
+    for import in [deep, many] {
+        let rows: Vec<_> = import.rows.iter().collect();
+        let mut vault = create();
+        let made = vault.import_rows(&rows, "in", NOW, &mut SystemRandom);
+        assert_eq!(made.err(), Some(Error::TooLarge));
+        assert!(vault.entries().is_empty());
+    }
+    let fits = rows(&["a/".repeat(32)]);
+    let rows: Vec<_> = fits.rows.iter().collect();
+    let mut vault = create();
+    vault
+        .import_rows(&rows, "in", NOW, &mut SystemRandom)
+        .unwrap();
+    prepare(&vault);
+}
+
+#[test]
+fn recycling_nothing_makes_no_bin() {
+    let mut vault = create();
+    let gone = vault.recycle(&[5; 16], NOW, &mut SystemRandom);
+    assert_eq!(gone.err(), Some(Error::NotFound));
+    assert_eq!(vault.groups().len(), 1);
+}

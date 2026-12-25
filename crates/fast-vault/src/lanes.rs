@@ -2,7 +2,9 @@
 //! draft from being written, nor a network share the vault from being saved.
 //! Results go back to the window as messages.
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use vault_core::kdbx::Locked;
@@ -89,7 +91,7 @@ pub enum FileJob {
 
 pub enum From {
     Backup(Arc<Vec<Copy>>, usize),
-    File(Arc<Vec<u8>>),
+    File(Arc<Locked>),
 }
 
 /// For the lane that owns the drafts.
@@ -102,6 +104,7 @@ pub enum DraftJob {
     },
     Finish(String),
     Tidy,
+    Lock,
     Retry,
 }
 
@@ -183,6 +186,8 @@ impl<'a> FileLane<'a> {
     fn state(&mut self) -> State {
         self.state.settled = self.desk.settled();
         self.state.second_ok = self.desk.second_ok();
+        self.state.record_missing = self.desk.record_missing();
+        self.state.refused = self.desk.refused();
         self.state
     }
 
@@ -221,15 +226,11 @@ impl<'a> FileLane<'a> {
             FileJob::Save(cipher) => {
                 let report = self.desk.save(&cipher, now);
                 self.state.backup_missing = report.warnings.backup_not_updated;
-                self.state.record_missing = report.warnings.state_not_written;
-                self.state.refused = report.warnings.refused;
                 Done::Saved(report, self.state())
             }
             FileJob::Retry => {
-                if let Ok((_, warnings)) = self.desk.retry() {
-                    self.state.record_missing = warnings.state_not_written;
-                    self.state.refused = warnings.refused;
-                }
+                // What did not work shows in the state.
+                let _ = self.desk.retry();
                 Done::Retried(self.state())
             }
             FileJob::NewPassword(work) => Done::NewPassword(work.with(|w| {
@@ -259,19 +260,16 @@ impl<'a> FileLane<'a> {
                 Done::Backups(ready.and_then(|()| self.desk.backups()))
             }
             FileJob::OpenOther { from, with } => {
+                let file = match from {
+                    From::Backup(copies, n) => {
+                        let copy = copies.get(n).ok_or(Error::WrongPassword);
+                        copy.and_then(|c| self.desk.locked(c))
+                    }
+                    From::File(file) => Ok(file),
+                };
                 Done::Other(with.with(|(session, password)| {
+                    let file = &*file?;
                     let key = password.as_ref().map(|p| CompositeKey::from_password(p));
-                    let parsed;
-                    let file = match &from {
-                        From::Backup(copies, n) => {
-                            let copy = copies.get(*n).ok_or(Error::WrongPassword)?;
-                            copy.file.as_ref().map_err(|e| *e)?
-                        }
-                        From::File(bytes) => {
-                            parsed = Locked::parse(bytes)?;
-                            &parsed
-                        }
-                    };
                     let memory = world.physical_memory;
                     let vault = session.vault();
                     let other = vault.open_other(file, key.as_ref(), memory, world.rng)?;
@@ -309,18 +307,30 @@ impl<'a> FileLane<'a> {
         // Read before the key is used, as the disk may be slow.
         let by_code = key.with(|k| matches!(k, Key::Code(_)))?;
         let files = by_code.then(|| self.desk.recovery_files(of));
+        let picked = pick.map(|n| {
+            let copy = copies.get(n).ok_or(Error::WrongPassword)?;
+            Ok::<_, Error>((n, copy, self.desk.locked(copy)?))
+        });
+        // Each try takes about a second, so a lock need not wait for all.
+        let wanted = || key.is_wanted();
         key.with(|key| {
             let password = match key {
                 Key::Password(password) => password.clone(),
-                Key::Code(code) => password_by_code(&files.unwrap_or_default(), code, world)?,
+                Key::Code(code) => {
+                    let files = files.iter().flatten().take_while(|_| wanted());
+                    password_by_code(files, code, world)?
+                }
                 Key::CodeFor(bytes, code) => password_from(bytes, code, world)?,
             };
-            let (at, opened) = match pick {
-                Some(n) => {
-                    let copy = copies.get(n).ok_or(Error::WrongPassword)?;
-                    (n, self.desk.open(copy, &password, world)?)
+            let (at, opened) = match picked {
+                Some(picked) => {
+                    let (n, copy, file) = picked?;
+                    (n, self.desk.open_file(copy, &file, &password, world)?)
                 }
-                None => self.desk.open_first(copies, &password, world)?,
+                None => {
+                    let copies = copies.iter().take_while(|_| wanted());
+                    self.desk.open_first(copies, &password, world)?
+                }
             };
             Ok((Box::new(opened), at, password))
         })
@@ -339,6 +349,8 @@ impl<'a> DraftLane<'a> {
             now,
             rng: &mut SystemRandom,
         };
+        // One that could not be written is to be offered as well.
+        self.drafts.retry();
         let others = match self.drafts.read() {
             Ok(read) => {
                 with.with(|(session, password)| self.drafts.open(read, session, password, world))?
@@ -371,6 +383,10 @@ impl<'a> DraftLane<'a> {
                 self.drafts.tidy();
                 None
             }
+            DraftJob::Lock => {
+                self.drafts.lock();
+                None
+            }
             DraftJob::Retry => Some(Done::DraftsWritten(self.drafts.retry())),
         }
     }
@@ -384,16 +400,34 @@ pub fn outside(job: OutsideJob) -> Done {
     match job {
         OutsideJob::Read(what, path) => {
             let read = || {
-                let size = std::fs::metadata(&path).ok()?.len();
-                let bytes = (size <= MAX_FILE).then(|| std::fs::read(&path))?;
-                bytes.ok().map(Zeroizing::new)
+                let file = File::open(&path).ok()?;
+                let size = file.metadata().ok().filter(|m| m.is_file())?.len();
+                let mut bytes = Zeroizing::new(Vec::new());
+                // It may still grow.
+                let all = usize::try_from(size.min(MAX_FILE)).ok()? + 1;
+                bytes.try_reserve_exact(all).ok()?;
+                file.take(MAX_FILE + 1).read_to_end(&mut bytes).ok()?;
+                (bytes.len() as u64 <= MAX_FILE).then_some(bytes)
             };
             let bytes = read();
             Done::Read(what, path, bytes)
         }
         OutsideJob::Write(path, bytes) => {
             let bytes = bytes.take();
-            Done::Written(bytes.is_some_and(|b| std::fs::write(path, &b).is_ok()))
+            Done::Written(bytes.is_some_and(|b| write(&path, &b).is_ok()))
         }
     }
+}
+
+/// Leaves the file that was there as it is until the new one is complete.
+fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.partial", std::process::id()));
+    let mut file = File::create_new(&tmp)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let done = written.and_then(|()| std::fs::rename(&tmp, path));
+    done.inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }

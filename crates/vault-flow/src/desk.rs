@@ -1,14 +1,15 @@
 //! Finding, opening and replacing the copies on disk.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use vault_core::error::Error as VaultError;
 use vault_core::kdbx::Locked;
-use vault_core::kdf::CompositeKey;
+use vault_core::kdf::{CompositeKey, KdfParams};
 use vault_core::meta::{self, Id};
 use vault_core::vault::{Known, Notices, Vault};
 use vault_store::backup::{BackupKind, Removed};
-use vault_store::files::{Action, MainFile, Report, Save, Startup, Swap, Warnings};
+use vault_store::files::{Action, MainFile, Outcome, Report, Save, Startup, Swap, Warnings};
 use vault_store::state::Version;
 use vault_store::{Files, Hash, KeyId, Store, files, hash};
 
@@ -36,14 +37,20 @@ pub struct Copy {
     /// When it was saved, for backups.
     pub saved_at: Option<i64>,
     /// The error is about the header, which needs no password.
-    pub file: std::result::Result<Locked, VaultError>,
+    pub head: std::result::Result<Head, VaultError>,
+    /// Not kept for a backup, as there are many of them.
+    file: Option<Arc<Locked>>,
+}
+
+pub struct Head {
+    key_id: Option<KeyId>,
+    pub kdf: KdfParams,
 }
 
 impl Copy {
     /// The password period the header names.
     pub fn key_id(&self) -> Option<KeyId> {
-        let file = self.file.as_ref().ok()?;
-        meta::key_id(file.public_data())
+        self.head.as_ref().ok()?.key_id
     }
 
     fn named(&self, revision: u64) -> files::Copy {
@@ -72,6 +79,9 @@ pub struct Opened {
     pub vault: Vault,
     pub notices: Notices,
     pub place: Place,
+    /// Of the grants in the file, if some were cleaned away on opening. The
+    /// record must fit the file until that has been saved.
+    grants_in_file: Option<Hash>,
     hash: Hash,
     /// As the file has it; the vault may already count on from a newer one.
     revision: u64,
@@ -102,7 +112,10 @@ impl Opened {
             },
             vault_id: self.vault.vault_id()?,
             key_id: self.vault.key_id()?,
-            grants: self.vault.grants_digest()?,
+            grants: match self.grants_in_file {
+                Some(grants) => grants,
+                None => self.vault.grants_digest()?,
+            },
         })
     }
 
@@ -122,6 +135,8 @@ pub struct Desk<'a> {
     store: Store<'a>,
     /// The user goes on without waiting files that cannot be read.
     without_unread: bool,
+    /// Windows does not let the main file be replaced.
+    refused: bool,
 }
 
 impl<'a> Desk<'a> {
@@ -129,6 +144,7 @@ impl<'a> Desk<'a> {
         Self {
             store,
             without_unread: false,
+            refused: false,
         }
     }
 
@@ -145,21 +161,21 @@ impl<'a> Desk<'a> {
         if !self.store.read_state() && !without_unread {
             return Err(Error::Unread);
         }
-        self.store.retry_swap()?;
+        self.retry()?;
         let start = self.store.startup()?;
         self.all_read(&start)?;
-        let main = match start.main {
-            MainFile::Missing | MainFile::Unreadable => None,
-            // The waiting content can be opened without it.
-            MainFile::Busy if !start.pending.is_empty() => None,
-            _ => Some(self.copy(self.store.layout.main(), Place::Main, None, None)?),
-        };
         let mut pending = Vec::new();
         for p in &start.pending {
             if p.hash.is_some() {
                 pending.push(self.copy(p.path.clone(), Place::Pending, Some(p.revision), None)?);
             }
         }
+        let main = match start.main {
+            MainFile::Missing | MainFile::Unreadable => None,
+            // The waiting content can be opened without it.
+            MainFile::Busy if !pending.is_empty() => None,
+            _ => Some(self.copy(self.store.layout.main(), Place::Main, None, None)?),
+        };
         Ok(match start.action {
             Action::Open | Action::FinishRecord => Look::Ready(main.into_iter().collect()),
             Action::Swap | Action::ConfirmPassword => {
@@ -194,25 +210,50 @@ impl<'a> Desk<'a> {
         saved_at: Option<i64>,
     ) -> Result<Copy> {
         let bytes = self.store.read_copy(&path)?;
+        let file = Locked::parse(&bytes);
+        let head = file.as_ref().map_err(|e| *e).map(|f| Head {
+            key_id: meta::key_id(f.public_data()),
+            kdf: f.kdf().clone(),
+        });
+        let file = file.ok().filter(|_| place != Place::Backup);
         Ok(Copy {
             path,
             place,
             hash: hash(&bytes),
             revision,
             saved_at,
-            file: Locked::parse(&bytes),
+            head,
+            file: file.map(Arc::new),
         })
     }
 
-    /// All readable backups, newest first, from both locations.
+    /// The whole file, which is read again for a backup.
+    pub fn locked(&self, copy: &Copy) -> Result<Arc<Locked>> {
+        copy.head.as_ref().map_err(|e| *e)?;
+        if let Some(file) = &copy.file {
+            return Ok(file.clone());
+        }
+        let bytes = self.store.read_copy(&copy.path)?;
+        if hash(&bytes) != copy.hash {
+            return Err(Error::Files(vault_store::Error::Missing));
+        }
+        Ok(Arc::new(Locked::parse(&bytes)?))
+    }
+
+    /// All readable backups, newest first, from both locations. An error only
+    /// if neither can be read.
     pub fn backups(&self) -> Result<Vec<Copy>> {
         let layout = &self.store.layout;
-        let mut all = self.store.backups(&layout.backups())?;
-        if let Some(second) = &layout.second {
-            all.extend(self.store.backups(second).unwrap_or_default());
+        let mut all = self.store.backups(&layout.backups());
+        if let Some(second) = &layout.second
+            && let Ok(more) = self.store.backups(second)
+        {
+            let mut both = all.unwrap_or_default();
+            both.extend(more);
+            all = Ok(both);
         }
         let mut found: Vec<Copy> = Vec::new();
-        for backup in all {
+        for backup in all? {
             if let BackupKind::Saved(name) = backup.kind
                 && let (revision, time) = (Some(name.revision), Some(name.time))
                 && let Ok(copy) = self.copy(backup.path, Place::Backup, revision, time)
@@ -228,7 +269,18 @@ impl<'a> Desk<'a> {
     /// Opens one copy; nothing on disk changes yet. What the state file knows
     /// does not count for a backup.
     pub fn open(&self, copy: &Copy, password: &str, world: &mut World) -> Result<Opened> {
-        let file = copy.file.as_ref().map_err(|e| *e)?;
+        self.open_file(copy, &*self.locked(copy)?, password, world)
+    }
+
+    /// The same with what [`Desk::locked`] returned, so that no slow disk is
+    /// waited for while the password is held.
+    pub fn open_file(
+        &self,
+        copy: &Copy,
+        file: &Locked,
+        password: &str,
+        world: &mut World,
+    ) -> Result<Opened> {
         let known = self.store.state().map(|s| Known {
             vault_id: s.vault_id,
             max_revision: s.max_revision,
@@ -244,6 +296,7 @@ impl<'a> Desk<'a> {
         )?;
         Ok(Opened {
             revision: vault.revision(),
+            grants_in_file: known.and_then(|k| k.grants.filter(|_| notices.grants_cleaned)),
             vault,
             notices,
             place: copy.place,
@@ -253,13 +306,13 @@ impl<'a> Desk<'a> {
 
     /// Opens the first of `copies` the password fits and says which it was.
     /// Past the first, tell the user that newer content has another password.
-    pub fn open_first(
+    pub fn open_first<'c>(
         &self,
-        copies: &[Copy],
+        copies: impl IntoIterator<Item = &'c Copy>,
         password: &str,
         world: &mut World,
     ) -> Result<(usize, Opened)> {
-        for (n, copy) in copies.iter().enumerate() {
+        for (n, copy) in copies.into_iter().enumerate() {
             match self.open(copy, password, world) {
                 Ok(opened) => return Ok((n, opened)),
                 Err(Error::Vault(VaultError::WrongKeyOrDamaged)) => {}
@@ -279,7 +332,11 @@ impl<'a> Desk<'a> {
         let (vault_id, grants) = (opened.vault_id, Some(opened.grants));
         let on_disk = seen.iter().filter(|c| c.place != Place::Backup);
         let others = on_disk.filter(|c| c.hash != version.hash);
-        let others: Vec<files::Copy> = others.map(|c| c.named(version.revision)).collect();
+        // Of the main file only the record may know the revision.
+        let recorded = self.store.state().and_then(|s| s.current);
+        let revision = |c: &Copy| recorded.filter(|v| v.hash == c.hash).map(|v| v.revision);
+        let named = |c: &Copy| c.named(revision(c).unwrap_or(version.revision));
+        let others: Vec<files::Copy> = others.map(named).collect();
         if opened.place == Place::Backup {
             self.store.resolve(None, &others, vault_id, None, now)?;
             return Ok(Entered {
@@ -299,11 +356,13 @@ impl<'a> Desk<'a> {
             && state.as_ref().is_some_and(|s| s.grants == grants);
         if recorded {
             self.store.confirm_password(version.hash);
-            self.store.retry_swap()?;
+            self.retry()?;
         } else {
             let chosen = files::Copy { version, key_id };
-            self.store
+            let done = self
+                .store
                 .resolve(Some(chosen), &others, vault_id, grants, now)?;
+            self.refused = done.1.refused;
         }
         let main_period = self.store.state().and_then(|s| s.current_key_id);
         Ok(Entered {
@@ -314,7 +373,7 @@ impl<'a> Desk<'a> {
 
     /// Writes what a session prepared. May take long; no key is involved.
     pub fn save(&mut self, cipher: &Cipher, now: i64) -> Report {
-        self.store.save(&Save {
+        let report = self.store.save(&Save {
             bytes: &cipher.bytes,
             revision: cipher.revision,
             key_id: cipher.key_id,
@@ -323,13 +382,28 @@ impl<'a> Desk<'a> {
             vault_id: cipher.vault_id,
             grants: Some(cipher.grants),
             now,
-        })
+        });
+        if matches!(report.outcome, Outcome::Saved | Outcome::SavedPendingSwap) {
+            self.refused = report.warnings.refused;
+        }
+        report
     }
 
     /// To be called every ten seconds while something is unfinished, locked
     /// or not.
     pub fn retry(&mut self) -> Result<(Swap, Warnings)> {
-        Ok(self.store.retry_swap()?)
+        let done = self.store.retry_swap()?;
+        self.refused = done.1.refused;
+        Ok(done)
+    }
+
+    pub fn refused(&self) -> bool {
+        self.refused
+    }
+
+    /// The newest record is not on disk. Nothing may be supplied until it is.
+    pub fn record_missing(&self) -> bool {
+        self.store.state_unsaved()
     }
 
     /// The keys are gone. A new password now has to be shown to be known
@@ -374,9 +448,8 @@ impl<'a> Desk<'a> {
     pub fn forget_old_periods(&self, forget: &Forget) -> Result<Removed> {
         let session = &forget.standing;
         let has_backup = || {
-            let backups = self.backups().unwrap_or_default();
             let base = session.base.map(|v| v.hash);
-            backups.iter().any(|c| Some(c.hash) == base)
+            base.is_some_and(|h| self.store.backed_up(&forget.keep, &h))
         };
         if !self.in_place(session) || !has_backup() {
             return Err(Error::NotInPlace);

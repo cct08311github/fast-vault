@@ -1,6 +1,5 @@
 //! Making and using the printed recovery code (design 5).
 
-use sha2::{Digest, Sha256};
 use vault_core::error::Error as VaultError;
 use vault_core::meta::Recovery;
 use vault_core::random::Random;
@@ -80,7 +79,7 @@ impl Session {
         })?;
         let recovery = Recovery {
             key_id: vault.key_id()?,
-            sha256: Sha256::digest(&*bytes).into(),
+            sha256: vault_store::hash(&bytes),
             created: world.now,
         };
         Ok(CodeFile { bytes, recovery })
@@ -120,7 +119,8 @@ impl Desk<'_> {
         if let Some(r) = &session.recovery
             && self.has_valid_code(session, now)
         {
-            self.files().keep_one_recovery(&r.key_id, &r.sha256);
+            self.files()
+                .keep_one_recovery(&r.key_id, &r.sha256, r.created);
         }
     }
 
@@ -141,14 +141,14 @@ impl Desk<'_> {
 
 /// The master password behind a code, from the first of these files it opens.
 /// Never to be shown.
-pub fn password_by_code(
-    files: &[Vec<u8>],
+pub fn password_by_code<'f>(
+    files: impl IntoIterator<Item = &'f Vec<u8>>,
     typed: &str,
     world: &mut World,
 ) -> Result<Zeroizing<String>> {
     recovery_code::parse(typed).map_err(|_| Error::RecoveryCode)?;
     let found = files
-        .iter()
+        .into_iter()
         .find_map(|f| password_from(f, typed, world).ok());
     found.ok_or(Error::WrongPassword)
 }

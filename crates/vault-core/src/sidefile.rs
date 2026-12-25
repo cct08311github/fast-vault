@@ -26,6 +26,15 @@ impl Vault {
         now: i64,
         rng: &mut dyn Random,
     ) -> Result<Zeroizing<Vec<u8>>> {
+        // What is on the paper must open it, in any other program as well.
+        if crate::recovery_code::parse(code)
+            .ok()
+            .as_deref()
+            .map(String::as_str)
+            != Some(code)
+        {
+            return Err(Error::SelfCheck);
+        }
         if !self.is_password(&CompositeKey::from_password(password), physical_memory)? {
             return Err(Error::WrongPassword);
         }
@@ -60,6 +69,7 @@ impl Vault {
         let root = skeleton(&draft.group, now);
         let mut db = Database::new(self.kdf().clone(), root, Sealer::new(rng)?);
         db.set_key_id(&self.key_id()?);
+        self.protect_like_me(&mut db)?;
         if let Some(name) = replaces {
             db.put(REPLACES, name, now)?;
         }
@@ -85,12 +95,7 @@ impl Vault {
         rng: &mut dyn Random,
     ) -> Result<OpenDraft> {
         let file = Locked::parse(bytes)?;
-        let db = if file.kdf() == self.kdf() {
-            file.open(self.key(), rng)?
-        } else {
-            let password = password.ok_or(Error::WrongPassword)?;
-            file.open(&file.kdf().derive(password, physical_memory)?, rng)?
-        };
+        let (db, _) = self.open_file(&file, password, physical_memory, rng)?;
         let [entry] = &db.entries()[..] else {
             return Err(Error::Damaged("draft"));
         };
@@ -105,37 +110,27 @@ impl Vault {
 
     /// Whether the entry already is as the draft would make it.
     pub fn has_draft(&self, draft: &Draft) -> bool {
-        let same = |f: &DraftField| {
-            let mine = self.field(&draft.entry, &f.name);
-            mine.map_or(f.value.is_empty(), |v| *v == *f.value)
-        };
-        let names = self.field_names(&draft.entry);
+        let present = self.field_names(&draft.entry);
         self.place(&draft.entry) == Some((Some(draft.group), false))
-            && draft.fields.iter().all(same)
-            && names
-                .iter()
-                .all(|(name, _)| draft.fields.iter().any(|f| f.name == *name))
+            && self.has_edits(&draft.entry, &draft.edits(&present))
     }
 
     /// Carries out a draft: changes its entry, or adds one if that is gone.
+    /// Without its group, or with that in the recycle bin, it goes to the top.
     pub fn apply_draft(&mut self, draft: &Draft, now: i64) -> Result<()> {
-        let mut edits: Vec<FieldEdit> = draft.fields.iter().map(DraftField::edit).collect();
-        if !self.entries().iter().any(|e| e.id == draft.entry) {
-            let groups = self.groups();
-            let known = groups.iter().find(|g| g.id == draft.group && !g.in_bin);
-            let group = known.or(groups.first()).ok_or(Error::NotFound)?.id;
-            return self.add_entry_as(&group, &draft.entry, &edits, now);
-        }
+        let groups = self.groups();
+        let known = groups.iter().find(|g| g.id == draft.group && !g.in_bin);
+        let group = known.or(groups.first()).ok_or(Error::NotFound)?.id;
         let present = self.field_names(&draft.entry);
-        let dropped = present
-            .iter()
-            .filter(|(name, _)| !draft.fields.iter().any(|f| f.name == *name));
-        edits.extend(dropped.map(|(name, protected)| FieldEdit {
-            name,
-            value: None,
-            protected: *protected,
-        }));
-        self.edit_entry(&draft.entry, &edits, now)
+        let edits = draft.edits(&present);
+        let Some(place) = self.place(&draft.entry) else {
+            return self.add_entry_as(&group, &draft.entry, &edits, now);
+        };
+        self.edit_entry(&draft.entry, &edits, now)?;
+        if place != (Some(group), false) {
+            self.move_to(&draft.entry, &group, now)?;
+        }
+        Ok(())
     }
 }
 
@@ -145,6 +140,21 @@ pub struct Draft {
     pub entry: Id,
     pub group: Id,
     pub fields: Vec<DraftField>,
+}
+
+impl Draft {
+    /// With the fields of `present` that the draft no longer has.
+    fn edits<'a>(&'a self, present: &'a [(String, bool)]) -> Vec<FieldEdit<'a>> {
+        let dropped = present.iter();
+        let dropped = dropped.filter(|(name, _)| !self.fields.iter().any(|f| f.name == *name));
+        let dropped = dropped.map(|(name, protected)| FieldEdit {
+            name,
+            value: None,
+            protected: *protected,
+        });
+        let fields = self.fields.iter().map(DraftField::edit);
+        fields.chain(dropped).collect()
+    }
 }
 
 pub struct DraftField {

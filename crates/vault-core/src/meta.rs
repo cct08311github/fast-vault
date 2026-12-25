@@ -15,7 +15,8 @@ use zeroize::Zeroizing;
 use crate::clock;
 use crate::error::{Error, Result};
 use crate::kdbx::Database;
-use crate::kdf::{CompositeKey, KdfParams, TransformedKey};
+use crate::kdf::{CompositeKey, KdfParams, Secret, TransformedKey};
+use crate::tree::reseal;
 use crate::variant::{Value, VariantDict};
 use crate::xml::Element;
 
@@ -33,12 +34,11 @@ pub(crate) const PREFIX: &str = "FastVault.";
 /// KeePassXC compares this when it merges databases.
 const LAST_MODIFIED: &str = "_LAST_MODIFIED";
 /// No vault is saved this often. It leaves room to count on from there.
-const MAX_REVISION: u64 = 1 << 62;
+pub(crate) const MAX_REVISION: u64 = 1 << 62;
 
-fn base64<const N: usize>(text: &str) -> Option<[u8; N]> {
-    // Straight into place: the version key passes through here.
-    let mut out = [0; N];
-    (Base64::decode(text, &mut out).ok()?.len() == N).then_some(out)
+fn base64(text: &str) -> Option<Id> {
+    let mut out = [0; 16];
+    (Base64::decode(text, &mut out).ok()?.len() == 16).then_some(out)
 }
 
 /// The period of the master password, readable without it.
@@ -137,6 +137,11 @@ impl Database {
         self.remove(|k| k.starts_with(PREFIX))?;
         let own = |e: &&Element| e.text_of("Key").is_some_and(|k| k.starts_with(PREFIX));
         let own: Vec<Element> = other.items().filter(own).cloned().collect();
+        let own = own.into_iter().map(|mut e| {
+            reseal(&mut e, &other.sealer, &self.sealer);
+            e
+        });
+        let own: Vec<Element> = own.collect();
         let meta = self.meta_mut()?;
         if meta.child("CustomData").is_none() {
             meta.push(Element::new("CustomData"));
@@ -196,8 +201,10 @@ impl Database {
         self.put(REVISION, &revision.to_string(), now)
     }
 
-    pub(crate) fn version_key(&self) -> Option<Zeroizing<[u8; 32]>> {
-        base64(&self.get(VERSION_KEY)?).map(Zeroizing::new)
+    pub(crate) fn version_key(&self) -> Option<Secret> {
+        let mut out = Secret::default();
+        let text = self.get(VERSION_KEY)?;
+        (Base64::decode(&*text, out.as_mut_slice()).ok()?.len() == 32).then_some(out)
     }
 
     pub(crate) fn set_version_key(&mut self, key: &[u8; 32], now: i64) -> Result<()> {
@@ -218,11 +225,13 @@ impl Database {
     }
 
     /// Whether the password is still the one of the recorded period. `key` is
-    /// what the present header derives from `composite`.
+    /// what the present header derives from `composite`. A costly derivation
+    /// is only done again for a vault this computer knows.
     pub(crate) fn key_check_holds(
         &self,
         key: &TransformedKey,
         composite: &CompositeKey,
+        known: bool,
         physical_memory: u64,
     ) -> bool {
         let holds = || {
@@ -236,6 +245,8 @@ impl Database {
             // Another salt: the file was saved by a program that renews it.
             let again = if kdf == self.kdf {
                 None
+            } else if kdf.is_costly() && !known {
+                return None;
             } else {
                 Some(kdf.derive(composite, physical_memory).ok()?)
             };

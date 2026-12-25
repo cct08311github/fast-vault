@@ -118,8 +118,10 @@ impl Element {
         self.children.push(Node::Element(child));
     }
 
-    /// Replaces everything inside, keeping the attributes.
+    /// Replaces everything inside with unprotected text.
     fn set_content(&mut self, text: &str) {
+        self.sealed = None;
+        self.attributes.retain(|(name, _)| name != "Protected");
         self.children.clear();
         if !text.is_empty() {
             self.children.push(Node::Text(text.to_owned()));
@@ -145,6 +147,18 @@ impl Element {
             Node::Element(e) => Some(e),
             _ => None,
         })
+    }
+
+    /// Whether it can be written, as the top element, within the limits.
+    pub(crate) fn fits(&self) -> bool {
+        fn count(e: &Element, depth: usize, left: &mut usize) -> bool {
+            if depth > MAX_DEPTH || *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            e.elements().all(|c| count(c, depth + 1, left))
+        }
+        count(self, 1, &mut MAX_ELEMENTS.clone())
     }
 
     fn is_marked_protected(&self) -> bool {

@@ -50,7 +50,9 @@ struct Back {
 impl Back {
     fn send(&self, answer: Answer) {
         // If the window has gone, nobody waits.
-        let _ = self.answers.send(answer);
+        if self.answers.send(answer).is_err() {
+            return;
+        }
         let window = HWND(self.window as *mut _);
         // SAFETY: no pointers are passed; a window that has gone is an error.
         let _ = unsafe { PostMessageW(Some(window), self.message, WPARAM(0), LPARAM(0)) };

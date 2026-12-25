@@ -13,7 +13,7 @@ use crate::grant;
 use crate::import::Row;
 use crate::kdbx::{Database, Locked};
 use crate::kdf::{CompositeKey, KdfParams, TransformedKey};
-use crate::meta::{Id, Recovery};
+use crate::meta::{Id, MAX_REVISION, Recovery};
 use crate::random::Random;
 use crate::seal::Sealer;
 use crate::tree::{self, EntryInfo, FieldEdit, GroupInfo};
@@ -81,6 +81,10 @@ pub struct Prepared {
     /// Takes the place of the present vault once the bytes are safe on disk.
     pub vault: Vault,
 }
+
+/// Group levels and groups that a CSV file may ask for.
+const MAX_LEVELS: usize = 32;
+const MAX_NEW_GROUPS: usize = 2_000;
 
 /// An empty database with one group.
 pub(crate) fn skeleton(top: &Id, now: i64) -> Element {
@@ -168,7 +172,7 @@ impl Vault {
         let id = db.vault_id();
         notices.another_vault = id.is_some() && known.is_some_and(|k| id != Some(k.vault_id));
         // Values of another vault, or none, make the record worthless.
-        let known = known.filter(|k| id == Some(k.vault_id));
+        let known = known.filter(|k| id == Some(k.vault_id) && k.max_revision <= MAX_REVISION);
         let seen = known.map_or(0, |k| k.max_revision);
         let grants_known = known.is_some_and(|k| {
             let grants = db.grants();
@@ -179,7 +183,7 @@ impl Vault {
             digest.is_some() && digest == k.grants
         });
 
-        notices.new_period = !db.key_check_holds(&key, password, physical_memory);
+        notices.new_period = !db.key_check_holds(&key, password, known.is_some(), physical_memory);
         if db.vault_id().is_none() {
             db.set_vault_id(&tree::new_id(rng)?, now)?;
         }
@@ -282,7 +286,9 @@ impl Vault {
 
     /// Earlier password periods, whose backups are this vault's own.
     pub fn past_periods(&self) -> Vec<Id> {
-        self.db.past_periods()
+        let mut past = self.db.past_periods();
+        past.retain(|id| Some(*id) != self.db.key_id());
+        past
     }
 
     pub fn revision(&self) -> u64 {
@@ -310,12 +316,13 @@ impl Vault {
     ) -> Result<()> {
         self.writable()?;
         let key = kdf.derive(password, physical_memory)?;
-        self.db.kdf = kdf;
-        self.db.next_period(&tree::new_id(rng)?, now)?;
-        self.db.set_key_check(&key, now)?;
-        self.db.set_recovery(None, now)?;
-        self.db.password_changed(now)?;
-        self.key = key;
+        let mut db = self.db.clone();
+        db.kdf = kdf;
+        db.next_period(&tree::new_id(rng)?, now)?;
+        db.set_key_check(&key, now)?;
+        db.set_recovery(None, now)?;
+        db.password_changed(now)?;
+        (self.db, self.key) = (db, key);
         Ok(())
     }
 
@@ -332,9 +339,10 @@ impl Vault {
             return Err(Error::WrongPassword);
         }
         let key = kdf.derive(password, physical_memory)?;
-        self.db.kdf = kdf;
-        self.db.set_key_check(&key, now)?;
-        self.key = key;
+        let mut db = self.db.clone();
+        db.kdf = kdf;
+        db.set_key_check(&key, now)?;
+        (self.db, self.key) = (db, key);
         Ok(())
     }
 
@@ -381,17 +389,10 @@ impl Vault {
         physical_memory: u64,
         rng: &mut dyn Random,
     ) -> Result<Self> {
-        let present = (*file.kdf() == self.db.kdf).then(|| self.key.clone());
-        let opened = present.map(|key| (file.open(&key, rng), key));
-        let (db, key) = match (opened, password) {
-            (Some((Err(Error::WrongKeyOrDamaged), _)) | None, Some(password)) => {
-                let key = file.kdf().derive(password, physical_memory)?;
-                (file.open(&key, rng)?, key)
-            }
-            (Some((db, key)), _) => (db?, key),
-            (None, None) => return Err(Error::WrongPassword),
-        };
+        let (mut db, key) = self.open_file(file, password, physical_memory, rng)?;
         db.check_shape()?;
+        // Only those of the vault itself count.
+        db.retain_grants(|_| false)?;
         let read_only = db.has_id_problem();
         Ok(Self {
             db,
@@ -399,6 +400,26 @@ impl Vault {
             seen: 0,
             read_only,
         })
+    }
+
+    /// Opens with the present key if that fits, or else with the password.
+    pub(crate) fn open_file(
+        &self,
+        file: &Locked,
+        password: Option<&CompositeKey>,
+        physical_memory: u64,
+        rng: &mut dyn Random,
+    ) -> Result<(Database, TransformedKey)> {
+        let present = (*file.kdf() == self.db.kdf).then(|| self.key.clone());
+        let opened = present.map(|key| (file.open(&key, rng), key));
+        match (opened, password) {
+            (Some((Err(Error::WrongKeyOrDamaged), _)) | None, Some(password)) => {
+                let key = file.kdf().derive(password, physical_memory)?;
+                Ok((file.open(&key, rng)?, key))
+            }
+            (Some((db, key)), _) => Ok((db?, key)),
+            (None, None) => Err(Error::WrongPassword),
+        }
     }
 
     /// How the contents differ, for the user to decide by (design 7.2).
@@ -460,6 +481,9 @@ impl Vault {
         other.writable()?;
         let mut db = self.db.clone();
         let group = db.copy_from(&other.db, name, now, rng)?;
+        if !db.root.fits() {
+            return Err(Error::TooLarge);
+        }
         self.db = db;
         Ok(group)
     }
@@ -480,22 +504,20 @@ impl Vault {
         let mut db = self.db.clone();
         let top = db.groups().first().ok_or(Error::NotFound)?.id;
         let into = db.add_group(&top, name, now, rng)?;
-        let mut groups = BTreeMap::from([(String::new(), into)]);
+        let mut groups: BTreeMap<(Id, &str), Id> = BTreeMap::new();
         for row in rows {
-            let (mut path, mut group) = (String::new(), into);
-            for part in row
-                .group
-                .split('/')
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-            {
-                path.push('/');
-                path.push_str(part);
-                group = match groups.get(&path) {
+            let mut group = into;
+            let parts = row.group.split('/').map(str::trim);
+            for (level, part) in parts.filter(|p| !p.is_empty()).enumerate() {
+                let below = (group, part);
+                group = match groups.get(&below) {
                     Some(group) => *group,
+                    None if level == MAX_LEVELS || groups.len() == MAX_NEW_GROUPS => {
+                        return Err(Error::TooLarge);
+                    }
                     None => db.add_group(&group, part, now, rng)?,
                 };
-                groups.insert(path.clone(), group);
+                groups.insert(below, group);
             }
             let edit = |name, value, protected| FieldEdit {
                 name,
@@ -520,6 +542,9 @@ impl Vault {
             }
             db.add_entry(&group, &tree::new_id(rng)?, &edits, now)?;
         }
+        if !db.root.fits() {
+            return Err(Error::TooLarge);
+        }
         self.db = db;
         Ok(into)
     }
@@ -541,6 +566,14 @@ impl Vault {
     /// The group of an entry, and whether it is in the recycle bin.
     pub(crate) fn place(&self, entry: &Id) -> Option<(Option<Id>, bool)> {
         self.db.place(entry)
+    }
+
+    pub(crate) fn has_edits(&self, entry: &Id, edits: &[FieldEdit]) -> bool {
+        self.db.has_edits(entry, edits)
+    }
+
+    pub(crate) fn protect_like_me(&self, db: &mut Database) -> Result<()> {
+        db.protect_like(&self.db)
     }
 
     pub fn field_names(&self, entry: &Id) -> Vec<(String, bool)> {
@@ -612,7 +645,9 @@ impl Vault {
 
     pub fn remove_attachment(&mut self, entry: &Id, name: &str, now: i64) -> Result<()> {
         self.writable()?;
-        self.attachment(entry, name).ok_or(Error::NotFound)?;
+        if !self.attachment_names(entry).iter().any(|n| n == name) {
+            return Err(Error::NotFound);
+        }
         self.db.attach(entry, name, None, now)
     }
 

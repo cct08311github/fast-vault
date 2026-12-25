@@ -55,7 +55,7 @@ fn keeps_one_a_day_for_thirty_days_and_one_a_month_for_twelve() {
 #[test]
 fn other_names_are_never_expired() {
     let others: Vec<String> = (0..30)
-        .map(|i| format!("recovery-20200101-{i:016x}.kdbx"))
+        .map(|i| format!("recovery-20200101-000000-{i:016x}.kdbx"))
         .chain(["notes.txt".into(), "vault.kdbx".into()])
         .collect();
     assert_eq!(expired(&others, NOW), Vec::<String>::new());

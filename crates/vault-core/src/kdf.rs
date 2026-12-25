@@ -266,6 +266,13 @@ impl KdfParams {
         Ok(TransformedKey(Key::new(&mut out)))
     }
 
+    /// Argon2 with more memory or work than a new file gets.
+    pub fn is_costly(&self) -> bool {
+        const MOST: u64 = 256 * MIB;
+        matches!(self, Self::Argon2 { memory_bytes: m, iterations: t, .. }
+            if *m > MOST || m.saturating_mul(*t) > MOST * 12)
+    }
+
     /// AES-KDF, or Argon2 below the floor the UI warns about.
     pub fn is_weak(&self) -> bool {
         match self {
