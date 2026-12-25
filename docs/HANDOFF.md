@@ -1,6 +1,6 @@
 # FastVault 交接
 
-**接力棒：** 進行中，Claude（2026-12-25 10:15 台灣時間起）。工作分支：claude/project-thread-o4c3qq。
+**接力棒：** 可接手（Claude 於 2026-12-25 15:05 台灣時間停下，用量將盡；預計 12-27 16:00 後接續）。工作分支：claude/project-thread-o4c3qq。
 
 最後更新：2026-12-25，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
 
@@ -14,6 +14,14 @@
 - Windows 檢查要花錢，標籤與規則見 AGENTS.md。
 
 ## 下一步
+
+停下時工作區沒有未提交的內容，提交 `f883bc0` 的 Linux、Wine 與互通測試都通過，**但還沒在 Windows 跑過**。依序做：
+
+1. 其餘五份 Gemini 複查：`vault-win`、`vault-app`、`vault-window`、`vault-pages`、`vault-core-import`；再請第一批的 `vault-flow`、`vault-store`、`vault-core-crypto`、`vault-core-tree` 確認這次的修正。材料已在 Mac mini 的專案目錄備好（`.work/gemini-code-1-r2c` 與 `r3`），還沒送出。只有 Claude 這邊能送；Codex 接手時先跳過，不可當成已審查。
+2. 逐項查證並修正，記在 `docs/reviews/gemini-code-1-recheck.md`。
+3. 請 Fable 複查 `4c3bf5e` 之後的修改。
+4. 修正收齊、本機與 Wine 都通過後，貼一次 `check` 標籤。
+
 
 照 `docs/progress.md` 的「下一步」。第 9 節依 Gemini 與 Fable 的意見改為第 8 版，待複查；通過評審與實驗前不寫程式。
 
