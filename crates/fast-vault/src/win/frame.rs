@@ -676,6 +676,9 @@ pub fn dispatch(message: &MSG) {
     }
 }
 
+/// See build.rs.
+const ICON: PCWSTR = PCWSTR(std::ptr::without_provenance(1));
+
 /// Makes the window, not yet shown, for the vault in a folder.
 pub fn create(root: PathBuf) -> Result<HWND> {
     // SAFETY: plain window setup; every text is static, and the window
@@ -688,6 +691,7 @@ pub fn create(root: PathBuf) -> Result<HWND> {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: LoadIconW(Some(instance), ICON)?,
             lpszClassName: CLASS,
             ..Default::default()
         };
