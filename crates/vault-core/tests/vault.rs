@@ -815,3 +815,28 @@ fn importing_rows_makes_their_groups_once() {
     assert!(vault.field(&by("b"), "otp").is_some());
     prepare(&vault);
 }
+
+#[test]
+fn attachments_can_be_added_replaced_and_removed() {
+    let mut vault = create();
+    let a = add(&mut vault, "a", "x1");
+    vault.attach(&a, "f.txt", b"one", NOW).unwrap();
+    vault.attach(&a, "f.txt", b"two", NOW).unwrap();
+    vault.attach(&a, "g.txt", b"", NOW).unwrap();
+    let p = prepare(&vault);
+    let (mut vault, _) = unlock(&p.bytes, "one", None);
+    assert_eq!(vault.attachment_names(&a), ["f.txt", "g.txt"]);
+    assert_eq!(*vault.attachment(&a, "f.txt").unwrap(), b"two");
+    vault.remove_attachment(&a, "f.txt", NOW).unwrap();
+    assert_eq!(vault.attachment_names(&a), ["g.txt"]);
+    assert!(vault.remove_attachment(&a, "f.txt", NOW).is_err());
+    // The earlier versions still have theirs.
+    vault.restore_version(&a, 2, NOW).unwrap();
+    assert_eq!(*vault.attachment(&a, "f.txt").unwrap(), b"two");
+    vault.restore_version(&a, 1, NOW).unwrap();
+    assert_eq!(*vault.attachment(&a, "f.txt").unwrap(), b"one");
+    prepare(&vault);
+    vault.delete(&a, NOW).unwrap();
+    let db = raw(&prepare(&vault).bytes, "one");
+    assert!(db.binaries.is_empty());
+}

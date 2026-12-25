@@ -422,6 +422,47 @@ impl Database {
         self.supersede(id, entry, now)
     }
 
+    fn attached(&self, id: &Id) -> impl Iterator<Item = (String, &Binary)> {
+        let all = self.entry(id).into_iter().flat_map(Element::elements);
+        all.filter(|e| is(e, "Binary")).filter_map(|e| {
+            let number: usize = e.child("Value")?.attribute("Ref")?.parse().ok()?;
+            Some((e.text_of("Key")?, self.binaries.get(number)?))
+        })
+    }
+
+    pub fn attachment_names(&self, id: &Id) -> Vec<String> {
+        self.attached(id).map(|(name, _)| name).collect()
+    }
+
+    pub fn attachment(&self, id: &Id, name: &str) -> Option<Zeroizing<Vec<u8>>> {
+        let mut all = self.attached(id);
+        let (_, binary) = all.find(|(n, _)| n == name)?;
+        Some(binary.data(&self.sealer))
+    }
+
+    /// Adds an attachment, or replaces or removes the one of that name. The
+    /// present one stays with the history.
+    pub(crate) fn attach(
+        &mut self,
+        id: &Id,
+        name: &str,
+        data: Option<&[u8]>,
+        now: i64,
+    ) -> Result<()> {
+        let mut entry = self.entry(id).ok_or(Error::NotFound)?.clone();
+        entry.remove_elements(|e| is(e, "Binary") && e.text_of("Key").as_deref() == Some(name));
+        if let Some(data) = data {
+            let mut value = Element::new("Value");
+            let number = self.binaries.len().to_string();
+            value.attributes.push(("Ref".into(), number));
+            let key = Element::with_text("Key", name);
+            entry.push(Element::with("Binary", [key, value]));
+            let binary = Binary::new(true, data, &self.sealer);
+            self.binaries.push(binary);
+        }
+        self.supersede(id, entry, now)
+    }
+
     /// Earlier versions of an entry, oldest first.
     fn versions(&self, id: &Id) -> impl Iterator<Item = &Element> {
         let history = self.entry(id).and_then(|e| e.child("History"));

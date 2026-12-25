@@ -503,6 +503,26 @@ impl Vault {
         self.db.edit_entry(id, edits, now)
     }
 
+    pub fn attachment_names(&self, entry: &Id) -> Vec<String> {
+        self.db.attachment_names(entry)
+    }
+
+    pub fn attachment(&self, entry: &Id, name: &str) -> Option<Zeroizing<Vec<u8>>> {
+        self.db.attachment(entry, name)
+    }
+
+    /// Adds an attachment, replacing one of the same name.
+    pub fn attach(&mut self, entry: &Id, name: &str, data: &[u8], now: i64) -> Result<()> {
+        self.writable()?;
+        self.db.attach(entry, name, Some(data), now)
+    }
+
+    pub fn remove_attachment(&mut self, entry: &Id, name: &str, now: i64) -> Result<()> {
+        self.writable()?;
+        self.attachment(entry, name).ok_or(Error::NotFound)?;
+        self.db.attach(entry, name, None, now)
+    }
+
     pub fn add_group(
         &mut self,
         parent: &Id,
