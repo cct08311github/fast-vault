@@ -1,49 +1,31 @@
-# 進度：2026-12-24 暫停
+# 進度：2026-12-25
 
-工作暫停中，還不能使用，也沒有任何版本。程式碼**沒有經過審查**（Fable、Gemini 與安全審查都還沒做）。
+還不能使用，也沒有任何版本。程式碼**沒有經過審查**（Fable、Gemini 與安全審查都還沒做）。
 
 ## 做到哪裡
 
 | 部分 | 狀態 | 在哪裡 |
 |---|---|---|
 | KDBX 4 格式：讀寫、金鑰推導、XML、記憶體內加密 | 大致完成，未審查 | `crates/vault-core` |
-| 檔案存放：存檔、等待換檔、備份、草稿、狀態檔 | 未完成，有 2 項測試沒過 | `crates/vault-store` |
-| 供應核准解析、CSV 匯入、復原碼、主密碼檢查、替換語法偵測 | 依設計第 4 版寫完，**不在目前的檔案樹裡** | 提交 `e468a29` |
+| 供應核准解析、CSV 匯入、復原碼、主密碼檢查、替換語法偵測 | 已取回並接上，未審查 | `crates/vault-core` |
+| 檔案存放：存檔、等待換檔、備份、草稿、狀態檔 | 大致完成，未審查；還沒有 Windows 的實作 | `crates/vault-store` |
 | 保險箱操作、解鎖與鎖定的流程、和 KeePassXC、pykeepass 互通的測試 | 沒開始（只有和 `keepass` 這個 Rust 套件互讀的 1 項） | 無 |
 
-第三列的程式用了另一種亂數來源型別，和格式部分放在一起無法編譯，所以合併時只保留歷史。取回的方法：
+## 最後一次測試（Linux，2026-12-25）
 
-```bash
-git restore --source e468a29 -- crates/vault-core/src/{grant,import,master_password,placeholder,recovery_code}.rs crates/vault-core/tests/{grant,import,master_password,placeholder,recovery_code}.rs
-```
+全部 150 項通過，clippy 與 rustfmt 沒有問題。Windows：已觸發第一次檢查，結果待填。
 
-取回後要在 `lib.rs` 宣告這五個模組、補上 `csv`、`encoding_rs`、`serde`、`serde_json`、`zxcvbn` 相依，並把 `RandomError` 改成 `error::Error`。Git 認為該分支已經合併，再合併一次不會帶回檔案。
+先前失敗的 2 項，查明是測試的期待寫錯，存檔邏輯沒有問題：
 
-## 最後一次測試（macOS，2026-12-24）
-
-| 範圍 | 通過 | 失敗 |
-|---|---|---|
-| `vault-core`（合併後） | 54 | 0 |
-| `vault-store`（合併後） | 52 | 2 |
-| 提交 `e468a29`（在它自己的分支上，合併前） | 42 | 0 |
-
-合併後的 clippy 與 rustfmt 沒有問題。
+- `step_seven_failing_without_a_record_reports_the_change`：別的程式在新檔**換上之後**才寫入，這次存檔確實完成了。測試改成確認內容在備份裡，而且下一次存檔會回報「在別處被改過」；換上之前的改動仍必須回報。
+- `saving_on_with_a_state_that_is_never_writable`：斷電可能讓已刪除的舊待換上檔重新出現。測試改成確認這時一定詢問，不會蓋掉較新的內容。設計第 7.1.1 節也補上這一點。
 
 ## 已知問題
 
-- `crates/vault-store/tests/save.rs` 有 2 項失敗，原因還沒查，不能排除是存檔邏輯的錯：
-  - `step_seven_failing_without_a_record_reports_the_change`
-  - `saving_on_with_a_state_that_is_never_writable`
-- 沒做過：Windows 建置與測試、KeePassXC 與 pykeepass 互通、`cargo deny`、長時間模糊測試。
-- `vault-store` 目前只有介面與測試用的假磁碟，沒有真正的 Windows 檔案操作。
+- 沒做過：KeePassXC 與 pykeepass 互通、`cargo deny`、長時間模糊測試。
+- `vault-store` 目前只有介面、測試用的假磁碟，以及只供開發測試的一般磁碟實作。`vault-win` 還沒開始，設計第 7.1 節要求的檔案權限、不跟隨連結、不允許取代的改名都要在那裡做。
 - 供應核准只有解析，沒有寫出。
 - CSV 匯入沒有用真正的匯出檔試過；Edge 與 1Password 的欄位名稱尚未確認。
-
-### PR 自動安全審查列出的低風險項目（2026-12-25，對照程式屬實，尚未處理）
-
-- `vault-store/src/disk.rs` 的 `create_new` 沒有設定檔案權限，新檔沿用資料夾的權限。Windows 的實作要限制只有自己能讀；設計文件也還沒寫明這點。
-- 同檔的 `rename` 先看目標在不在才改名，中間有空檔。Windows 要用不覆蓋的改名；讀檔也要決定遇到符號連結時怎麼處理。
-- `vault-core/src/kdf.rs` 在驗證前就依檔案內的參數計算金鑰，惡意檔案可讓電腦忙上一段時間。已有上限；開啟外來檔案時，介面要先提示並能取消。設計說的「不超過實體記憶體一半」這裡也還沒做。
 
 ## 設計沒寫明、先採較安全做法的地方
 
@@ -56,8 +38,6 @@ git restore --source e468a29 -- crates/vault-core/src/{grant,import,master_passw
 
 ## 設計第 5 版還沒寫進程式的部分
 
-格式部分已依第 5 版調整內層金鑰長度與金鑰的清除方式。`vault-store` 沒有逐條對過第 5 版，`e468a29` 只到第 4 版。確定還沒有的：
-
 - KeyCheck、KeyId 的判定，以及改主密碼與調整 Argon2 參數
 - 重複 UUID 的檢查與修復、核准的清理
 - 復原碼檔案、還原、匯入到保險箱、草稿的內容
@@ -67,11 +47,9 @@ git restore --source e468a29 -- crates/vault-core/src/{grant,import,master_passw
 
 ## 下一步
 
-1. 查明並修正 2 項失敗的測試，不可刪除或略過。
-2. 取回 `e468a29` 的檔案並接上。
-3. 用設計第 5 版逐條核對三個部分。
-4. 做保險箱操作、解鎖流程，再做互通測試。
-5. Windows 建置，然後送審。
+1. 做保險箱操作與解鎖流程（上一節的各項），逐條對照設計第 5 版。
+2. 做 KeePassXC 與 pykeepass 的互通測試。
+3. 做 `vault-win`，然後送審。
 
 ## 工具鏈
 
@@ -94,7 +72,8 @@ cargo test --offline --no-fail-fast
 ## 設計審查的現況
 
 - Gemini 第 3 輪原文：[reviews/gemini-design-v5-round3.md](reviews/gemini-design-v5-round3.md)。它認為前一輪的問題都已解決，沒有中、高嚴重度的新問題，核心與存檔可以動工，第 9 節不可動工。
-- 它另列四點低風險細節，**還沒查證，也還沒併入設計**：存檔中立刻鎖定時的金鑰、重啟後刪舊草稿的判斷、清理核准後存檔失敗的處理、日後供應密碼的測試要含 SSH。接手存檔部分時先處理前三點。
+- 它另列的低風險細節，核心與存檔的三點已併入設計；測試要含 SSH 那一點留到重做第 9 節時處理。
+- PR 自動安全審查的三點低風險項目也已寫進設計第 3.3 與 7.1 節，要等 `vault-win` 與介面完成才算做到。
 
 ## 第 9 節重新設計的依據
 

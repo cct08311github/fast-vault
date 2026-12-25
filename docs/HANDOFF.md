@@ -2,22 +2,18 @@
 
 **接力棒：** 進行中，Claude（2026-12-25 10:15 台灣時間起）。工作分支：claude/project-thread-o4c3qq。
 
-最後更新：2026-12-24，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
+最後更新：2026-12-25，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
 
 ## 現況
 
-- 工作分支在 `803203e`，程式和 `94fa58d` 相同，還不能使用。
-- `vault-core` 54 項測試全過；`vault-store` 52 項通過、2 項失敗。兩項都在存檔流程，原因未查，可能是存檔邏輯的錯。2026-12-24 在 Linux 重跑，也是同樣這 2 項失敗。
+- 還不能使用。原本失敗的 2 項測試已查明並修正，150 項測試在 Linux 全過。
 - 完成、未完成與設計第 5 版還沒寫進程式的部分，逐項列在 `docs/progress.md`，這裡不重複。
-- 審查：設計經 Fable 三輪、Gemini 兩輪審查，意見都已併入第 5 版。Gemini 第 3 輪已回覆，還沒處理，原文在 `docs/reviews/gemini-design-v5-round3.md`；結論是核心與存檔可以動工，另有四點低風險細節待查證。程式碼完全沒審過。
+- 審查：設計經 Fable 三輪、Gemini 三輪審查。之後補進設計的低風險細節還沒複查。**程式碼：待 Fable 審查、待 Gemini 審查。**
+- Windows 檢查要花錢，不會自動跑：程式完成一段、本機測試通過後，在 PR 加上標籤 `check` 觸發一次（已有就先拿掉再加）。只改文件不要跑。
 
 ## 下一步
 
-1. 查明 2 項失敗的測試並修正：`step_seven_failing_without_a_record_reports_the_change`、`saving_on_with_a_state_that_is_never_writable`。不可刪除或略過。
-2. 查證並處理 Gemini 第 3 輪的四點細節。
-3. 取回 `e468a29` 的檔案並接上，再照 `docs/progress.md` 的「下一步」。
-4. 加上 GitHub Actions，讓 Windows 與 Linux 都測。
-5. 重做設計第 9 節，方向見下方，完成後先送審再寫程式。
+照 `docs/progress.md` 的「下一步」。第 9 節的重新設計放在核心與存檔完成之後，方向見下方，先送審再寫程式。
 
 ## 已定案，不重議
 

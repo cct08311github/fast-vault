@@ -2,9 +2,14 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod grant;
+pub mod import;
 pub mod kdbx;
 pub mod kdf;
+pub mod master_password;
+pub mod placeholder;
 pub mod random;
+pub mod recovery_code;
 pub mod seal;
 pub mod variant;
 pub mod xml;

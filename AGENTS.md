@@ -15,7 +15,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 ## 建置與測試
 
 - `cargo fmt --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace --no-fail-fast`。
-- 目前沒有 GitHub Actions；Windows 建置與測試都還沒做過。
+- Windows 檢查在 `.github/workflows/check.yml`，因為要花錢，只在 PR 加上標籤 `check` 時才跑。
 
 ## 這個儲存庫要注意的事
 

@@ -22,8 +22,10 @@ pub struct DirItem {
 
 /// `Sync` so that work outside the queue can run on another thread.
 pub trait Disk: Sync {
+    /// Must not follow a link in place of the file.
     fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError>;
-    /// Creates a file that must not exist yet. Not durable until `sync`.
+    /// Creates a file that must not exist yet, readable by its owner only. Not
+    /// durable until `sync`.
     fn create_new(&self, path: &Path, bytes: &[u8]) -> Result<(), DiskError>;
     /// Makes the content and the name of the file durable.
     fn sync(&self, path: &Path) -> Result<(), DiskError>;
@@ -39,9 +41,9 @@ pub trait Disk: Sync {
     fn wait(&self, millis: u64);
 }
 
-/// Portable implementation. On Windows `vault-win` implements [`Disk`] itself,
-/// because only `MoveFileExW` with write-through gives `rename` and `replace`
-/// the guarantees above; here `rename` relies on there being one writer.
+/// For development and tests only. It keeps none of the promises about links
+/// and permissions, and its `rename` relies on there being one writer. The
+/// product uses `vault-win`, which implements [`Disk`] with `MoveFileExW`.
 pub struct RealDisk;
 
 impl From<io::Error> for DiskError {
