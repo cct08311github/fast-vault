@@ -1,17 +1,17 @@
 # FastVault 交接
 
-**接力棒：** 進行中，Claude（2026-12-27 13:25 台灣時間起）。工作分支：claude/project-thread-o4c3qq。
+**接力棒：** 可接手。Claude 停在等 Gemini 額度，預計 2026-12-28 10:00（台灣時間）接著做。工作分支：claude/project-thread-o4c3qq。
 
 最後更新：2026-12-27，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
 
 ## 現況
 
-- 還不能使用。視窗與它底下的部分都寫好了。280 項測試中，275 項平時執行，在 Linux 全過；其餘 5 項是互通測試，也通過。
+- 還不能使用。視窗與它底下的部分都寫好了。平時執行的測試在 Linux 全過；另外 5 項是互通測試，也通過。
 - Windows：提交 `ac04797` 的 `check-release` 全部通過（執行 [52062524297](https://github.com/cct08311github/fast-vault/actions/runs/52062524297)），包括全部測試、真正的視窗流程、clippy 與正式版建置。
-- Gemini 審查：全部程式碼與設計第 9 節分十份看過一輪（提交 `3b56205`），屬實的都已修正，每一項的處理在 [reviews/gemini-code-1.md](reviews/gemini-code-1.md)。Gemini 複查完六份，屬實的已修正，見 [reviews/gemini-code-1-recheck.md](reviews/gemini-code-1-recheck.md)；**其餘四份還沒複查，這次的修正也還沒複查**。具名對話都在 簽章專用的 Mac，複查要在同一個對話進行。
+- Gemini 審查：全部程式碼與設計第 9 節分十份看過一輪（提交 `3b56205`），屬實的都已修正，每一項的處理在 [reviews/gemini-code-1.md](reviews/gemini-code-1.md)。Gemini 複查完六份，屬實的已修正，見 [reviews/gemini-code-1-recheck.md](reviews/gemini-code-1-recheck.md)；**其餘四份還沒複查，前六份的修正也還沒由 Gemini 確認**。具名對話都在 簽章專用的 Mac，複查要在同一個對話進行。
 - 完成、未完成與設計第 5 版還沒寫進程式的部分，逐項列在 `docs/progress.md`，這裡不重複。
 - 審查：設計經 Fable 三輪、Gemini 三輪審查。之後補進設計的低風險細節還沒複查。**程式碼：Fable 看過兩次並複查，摘要在 `docs/reviews/`；第 3 次複查到 `9169a83`，發現的五個小項已修正，修正已由 Fable 複查有效，也已在 Windows 跑過。**
-- 錯誤日誌在草稿 PR 7（目標是本分支），用到 fast-common 的草稿 PR 13。它納入這一輪的 Gemini 與 Fable 審查；審完前不合併。
+- 錯誤日誌在草稿 PR 7（目標是本分支），用到 fast-common 的草稿 PR 13。兩邊都看過一輪，修改中；複查通過前不合併。
 
 ## 下一步
 
@@ -19,7 +19,7 @@
 
 1. `vault-win` 已複查，程式沒有未解決的問題。其餘四份 Gemini 複查：`vault-app`、`vault-window`、`vault-pages`、`vault-core-import`；`vault-window` 另附 PR 7。之後再請第一批的 `vault-flow`、`vault-store`、`vault-core-crypto`、`vault-core-tree` 確認這次的修正。每週額度到了停止線，2026-12-28 10:00（台灣時間）重置後再送。只有 Claude 這邊能送；Codex 接手時先跳過，不可當成已審查。
 2. 逐項查證並修正，記在 `docs/reviews/gemini-code-1-recheck.md`。
-3. 請 Fable 複查提交「Refuse look-alike spaces in a new master password」起的所有修改，以及 PR 7。
+3. Fable 第 4 次複查已完成，程式修改通過，見 [reviews/fable-code-4.md](reviews/fable-code-4.md)。PR 7 有要修改的地方，由它的作者在自己的分支修；改好後 Fable 與 Gemini 各複查一次才合併。
 4. 修正收齊、本機與 Wine 都通過後，貼一次 `check` 標籤。
 
 

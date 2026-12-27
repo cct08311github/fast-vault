@@ -625,6 +625,30 @@ fn a_late_rewrite_does_not_cost_the_older_draft() {
     assert_eq!((session.drafts().count(), other.len()), (2, 0));
 }
 
+/// Two drafts from before two changes of password, opened one after the other.
+#[test]
+fn drafts_of_two_old_passwords_are_open_together() {
+    const THREE: &str = "a third password for this vault";
+    let d = disk();
+    let (mut desk, mut session, id) = start(&d);
+    let mut drafts = DraftBox::new(desk.files());
+    for (n, (old, new)) in [(ONE, TWO), (TWO, THREE)].into_iter().enumerate() {
+        let mine = draft(&session, id, old);
+        let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
+        drafts.put(bytes, Replaces::Nothing).unwrap();
+        desk.lock();
+        session = unlock(&mut desk, old);
+        let kdf = kdf(n as u8 + 2);
+        let changed = session.with_new_password(Some(old), new, kdf, w!());
+        save_waiting(&d, &mut desk, &mut session, &changed.unwrap());
+    }
+
+    let other = load(&mut drafts, &mut session, ONE).unwrap();
+    assert_eq!((session.drafts().count(), other.len()), (1, 1));
+    let other = load(&mut drafts, &mut session, TWO).unwrap();
+    assert_eq!((session.drafts().count(), other.len()), (2, 0));
+}
+
 /// The state after a change of password and one more edit, written late.
 #[test]
 fn a_late_draft_replaces_the_rewritten_one() {
