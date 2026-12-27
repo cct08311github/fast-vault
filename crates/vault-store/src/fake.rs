@@ -92,7 +92,11 @@ struct Inner {
     offline: Vec<PathBuf>,
     read_only: Vec<PathBuf>,
     fail_sync: bool,
+    /// Nothing directly in this folder can be removed.
+    keeps: Option<PathBuf>,
     full: bool,
+    /// Occupied files are let go after so many waits.
+    release: Option<u32>,
 }
 
 #[derive(Default)]
@@ -241,6 +245,15 @@ impl FakeDisk {
 
     pub fn set_fail_sync(&self, fail: bool) {
         self.lock().fail_sync = fail;
+    }
+
+    pub fn set_keeps(&self, dir: &Path) {
+        self.lock().keeps = Some(dir.into());
+    }
+
+    /// Whoever holds a file lets go of it during the `n`th wait from now.
+    pub fn release_after(&self, n: u32) {
+        self.lock().release = Some(n);
     }
 
     pub fn set_full(&self, full: bool) {
@@ -442,6 +455,9 @@ impl Disk for FakeDisk {
         d.writable(path)?;
         let id = d.lookup(path)?;
         d.unoccupied(path)?;
+        if d.keeps.is_some() && d.keeps.as_deref() == path.parent() {
+            return Err(DiskError::Busy);
+        }
         let cut = d.step()?;
         d.change(Change::Remove(id, path.into()));
         finish(cut)
@@ -479,5 +495,12 @@ impl Disk for FakeDisk {
         finish(cut)
     }
 
-    fn wait(&self, _millis: u64) {}
+    fn wait(&self, _millis: u64) {
+        let mut d = self.lock();
+        d.release = d.release.map(|n| n.saturating_sub(1));
+        if d.release.take_if(|n| *n == 0).is_some() {
+            d.busy.clear();
+            d.closed.clear();
+        }
+    }
 }

@@ -60,10 +60,11 @@ pub fn expired(names: &[String], now: i64) -> Vec<String> {
     gone
 }
 
-fn partial(path: &Path) -> PathBuf {
+/// Another name each time: one may have been left behind.
+fn partial(path: &Path) -> Result<PathBuf, Error> {
     let mut name = path.as_os_str().to_owned();
-    name.push(PARTIAL);
-    name.into()
+    name.push(format!(".{}{PARTIAL}", names::random()?));
+    Ok(name.into())
 }
 
 /// The file that something left by an interrupted write was to become.
@@ -93,7 +94,7 @@ impl Files<'_> {
         let dir = self.layout.period(key_id);
         self.disk.create_dir(&dir)?;
         let path = dir.join(name);
-        self.write_verified(&partial(&path), &path, bytes)?;
+        self.write_verified(&partial(&path)?, &path, bytes)?;
         Ok(path)
     }
 
@@ -325,10 +326,7 @@ impl Files<'_> {
                 }
                 Err(DiskError::NotFound) => {
                     self.disk.create_dir(&dir)?;
-                    // Another name each time: one may have been left behind.
-                    let mut tmp = copy.clone().into_os_string();
-                    tmp.push(format!(".{}", names::random()?));
-                    self.write_verified(&partial(Path::new(&tmp)), &copy, &bytes)?;
+                    self.write_verified(&partial(&copy)?, &copy, &bytes)?;
                 }
                 Err(e) => return Err(e.into()),
             }

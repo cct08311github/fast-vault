@@ -396,6 +396,36 @@ fn neither_recorded_nor_swapped_means_not_saved() {
 }
 
 #[test]
+fn what_cannot_be_taken_back_keeps_its_backup() {
+    let d = with_v1();
+    let mut s = store(&d);
+    d.set_busy(&main_path(), true);
+    d.set_read_only(&layout().state(), true);
+    d.set_keeps(&layout().root);
+    let report = save(&mut s, V2, 2, Some((V1, 1)));
+    let not_saved = Outcome::Failed(vault_store::Error::NotRecorded);
+    assert_eq!(report.outcome, not_saved);
+    assert_eq!(pending_of(&s, &d), [V2]);
+    assert!(s.backed_up(&K1, &vault_store::hash(V2)));
+}
+
+/// A virus scanner or the like has only a quick look.
+#[test]
+fn a_file_held_for_a_moment_is_waited_for() {
+    let d = with_v1();
+    d.set_closed(&main_path(), true);
+    d.set_closed(&layout().state(), true);
+    d.release_after(3);
+    let mut s = store(&d);
+    assert!(s.state().is_some());
+    d.set_closed(&main_path(), true);
+    d.release_after(3);
+    let report = save(&mut s, V2, 2, Some((V1, 1)));
+    assert_eq!(report.outcome, Outcome::Saved);
+    assert_eq!(report.warnings, Default::default());
+}
+
+#[test]
 fn a_record_that_cannot_be_written_is_held_and_retried() {
     let d = with_v1();
     let mut s = store(&d);
