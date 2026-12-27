@@ -43,7 +43,9 @@ pub enum Error {
     NotCovered,
     /// The named copy or location does not exist.
     Missing,
-    /// Neither the record nor the swap could be written; nothing was saved.
+    /// Neither the record nor the swap could be written, so this does not
+    /// count as saved. If the new file could not be taken back, the user is
+    /// asked at the next start.
     NotRecorded,
 }
 

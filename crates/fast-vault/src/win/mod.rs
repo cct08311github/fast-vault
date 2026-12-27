@@ -146,14 +146,16 @@ fn seconds() -> i64 {
 }
 
 fn now() -> Now {
-    /// `TIME_ZONE_ID_DAYLIGHT`, which the bindings leave out.
+    /// `TIME_ZONE_ID_STANDARD` and the other, which the bindings leave out.
+    const STANDARD: u32 = 1;
     const DAYLIGHT: u32 = 2;
     let mut zone = TIME_ZONE_INFORMATION::default();
     // SAFETY: `zone` outlives the call.
     let kind = unsafe { GetTimeZoneInformation(&mut zone) };
     let extra = match kind {
         DAYLIGHT => zone.DaylightBias,
-        _ => zone.StandardBias,
+        STANDARD => zone.StandardBias,
+        _ => 0,
     };
     Now {
         ms: vault_win::idle::now(),

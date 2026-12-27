@@ -1044,6 +1044,19 @@ fn a_field_written_twice_is_compared_by_the_first() {
     assert_eq!(*mine.field(&id, "UserName").unwrap(), "u1");
     assert_eq!(mine.changes_to(&twice("u9", "u2")).len(), 1);
     assert!(mine.changes_to(&twice("u1", "u9")).is_empty());
+
+    // The same with attachments.
+    let twice = |first: &[u8], second: &[u8]| {
+        let bytes = elsewhere(&p.bytes, "one", "one", |db| {
+            attach(db, 0, "f", first);
+            attach(db, 0, "f", second);
+        });
+        unlock(&bytes, "one", None).0
+    };
+    let mine = twice(b"1", b"2");
+    assert_eq!(**mine.attachment(&id, "f").unwrap(), *b"1");
+    assert_eq!(mine.changes_to(&twice(b"9", b"2")).len(), 1);
+    assert!(mine.changes_to(&twice(b"1", b"9")).is_empty());
 }
 
 /// Marks a text element as protected, as another program may do anywhere.

@@ -440,6 +440,7 @@ fn fulfil(want: Want) {
         Want::Copy(text) => match copy(raw(hwnd), &text) {
             Ok(copied) => {
                 edit::take_copied();
+                edit::take_failed();
                 with(|f| (f.copied, f.clearing) = (Some(copied), None));
             }
             Err(_) => {
