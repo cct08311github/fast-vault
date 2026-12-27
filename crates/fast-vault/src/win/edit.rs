@@ -2,7 +2,7 @@
 //! a line and one for notes are moved to whichever box is being typed in.
 //! Secrets are never typed in them.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 
 use fast_ui::paint::Rect;
 use vault_win::clipboard::Copied;
@@ -12,6 +12,8 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 use zeroize::Zeroizing;
+
+use crate::by_hand::ByHand;
 
 /// In UTF-16 units. A note of this length fits its box in every encoding.
 const LINE: usize = 4000;
@@ -23,21 +25,14 @@ const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
 pub struct Edit(pub HWND);
 
 thread_local! {
-    /// What was last copied from one of the controls. Apart from the state,
-    /// which may be busy.
-    static COPIED: Cell<Option<Copied>> = const { Cell::new(None) };
-    /// A try that did not work, until that has been told.
-    static FAILED: Cell<bool> = const { Cell::new(false) };
+    /// Apart from the state, which may be busy.
+    static BY_HAND: RefCell<ByHand<Copied>> = const { RefCell::new(ByHand::new()) };
 }
 
-/// To be taken off the clipboard in time, or by the next lock.
-pub fn take_copied() -> Option<Copied> {
-    COPIED.take()
-}
-
-/// Whether something could not be copied since this was last asked.
-pub fn take_failed() -> bool {
-    FAILED.take()
+/// What was copied from one of the controls, to be taken off the clipboard in
+/// time or by the next lock, and whether the last try failed.
+pub fn take_copied() -> (Option<Copied>, bool) {
+    BY_HAND.with_borrow_mut(ByHand::take)
 }
 
 /// Copying goes the way of all our copies: marked, so that clipboard
@@ -53,16 +48,12 @@ extern "system" fn copies(
     if matches!(message, WM_COPY | WM_CUT) {
         let edit = Edit(hwnd);
         let text = edit.selected();
-        let copied = match text.is_empty() {
-            true => None,
-            false => vault_win::clipboard::copy(super::raw(hwnd), &text).ok(),
-        };
-        let done = copied.is_some();
-        if done {
-            COPIED.set(copied);
-        } else if !text.is_empty() {
-            FAILED.set(true);
+        if text.is_empty() {
+            return LRESULT(0);
         }
+        let copied = vault_win::clipboard::copy(super::raw(hwnd), &text).ok();
+        let done = copied.is_some();
+        BY_HAND.with_borrow_mut(|b| b.tried(copied));
         if message == WM_CUT && done {
             let nothing = [0u16];
             // SAFETY: an empty text that ends in zero.

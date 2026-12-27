@@ -1045,6 +1045,22 @@ fn a_field_written_twice_is_compared_by_the_first() {
     assert_eq!(mine.changes_to(&twice("u9", "u2")).len(), 1);
     assert!(mine.changes_to(&twice("u1", "u9")).is_empty());
 
+    // Nothing in the first is not the same as something.
+    let empty = |value: Option<&str>| {
+        let bytes = elsewhere(&p.bytes, "one", "one", |db| {
+            let entry = top(db).child_mut("Entry").unwrap();
+            for value in [value, Some("later")] {
+                let mut field = Element::new("String");
+                field.set_text("Key", "PIN");
+                value.into_iter().for_each(|v| field.set_text("Value", v));
+                entry.push(field);
+            }
+        });
+        unlock(&bytes, "one", None).0
+    };
+    assert_eq!(empty(None).changes_to(&empty(Some("1"))).len(), 1);
+    assert!(empty(None).changes_to(&empty(None)).is_empty());
+
     // The same with attachments.
     let twice = |first: &[u8], second: &[u8]| {
         let bytes = elsewhere(&p.bytes, "one", "one", |db| {
