@@ -1,6 +1,6 @@
 # FastVault 交接
 
-**接力棒：** 可接手。Claude 停在等 Gemini 額度，預計 2026-12-28 10:00（台灣時間）接著做。工作分支：claude/project-thread-o4c3qq。
+**接力棒：** 進行中，Claude（2026-12-27 13:55 台灣時間起）。工作分支：claude/project-thread-o4c3qq。
 
 最後更新：2026-12-27，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
 
@@ -17,7 +17,7 @@
 
 停下時工作區沒有未提交的內容，提交 `f883bc0` 的 Linux、Wine 與互通測試都通過，Windows 也通過。依序做：
 
-1. `vault-win` 已複查，程式沒有未解決的問題。其餘四份 Gemini 複查：`vault-app`、`vault-window`、`vault-pages`、`vault-core-import`；`vault-window` 另附 PR 7。之後再請第一批的 `vault-flow`、`vault-store`、`vault-core-crypto`、`vault-core-tree` 確認這次的修正。每週額度到了停止線，2026-12-28 10:00（台灣時間）重置後再送。只有 Claude 這邊能送；Codex 接手時先跳過，不可當成已審查。
+1. `vault-win` 已複查，程式沒有未解決的問題。其餘四份 Gemini 複查：`vault-app`、`vault-window`、`vault-pages`、`vault-core-import`；`vault-window` 另附 PR 7。之後再請第一批的 `vault-flow`、`vault-store`、`vault-core-crypto`、`vault-core-tree` 確認這次的修正。2026-12-27 下午送審中。只有 Claude 這邊能送；Codex 接手時先跳過，不可當成已審查。
 2. 逐項查證並修正，記在 `docs/reviews/gemini-code-1-recheck.md`。
 3. Fable 第 4 次複查已完成，程式修改通過，見 [reviews/fable-code-4.md](reviews/fable-code-4.md)。PR 7 有要修改的地方，由它的作者在自己的分支修；改好後 Fable 與 Gemini 各複查一次才合併。
 4. 修正收齊、本機與 Wine 都通過後，貼一次 `check` 標籤。
