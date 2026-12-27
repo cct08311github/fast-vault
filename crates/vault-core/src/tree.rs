@@ -373,10 +373,14 @@ impl Database {
     /// Whether fields, attachments and place of an entry are the same.
     pub(crate) fn same_entry(&self, mine: &Placed, other: &Self, theirs: &Placed) -> bool {
         fn fields(e: &Element, sealer: &Sealer) -> BTreeMap<String, Zeroizing<String>> {
+            // Of fields with the same name the first counts, as on show.
             let strings = e.elements().filter(|e| is(e, "String"));
-            strings
-                .filter_map(|e| Some((e.text_of("Key")?, open(e.child("Value")?, sealer))))
-                .collect()
+            let all =
+                strings.filter_map(|e| Some((e.text_of("Key")?, open(e.child("Value")?, sealer))));
+            all.fold(BTreeMap::new(), |mut fields, (name, value)| {
+                fields.entry(name).or_insert(value);
+                fields
+            })
         }
         fn files(e: &Element, db: &Database) -> BTreeMap<String, Zeroizing<Vec<u8>>> {
             let all = attached(e, db);

@@ -989,6 +989,63 @@ fn a_draft_with_an_impossible_character_is_still_kept() {
     assert!(draft.fields.iter().any(|f| *f.value == "ab"));
 }
 
+#[test]
+fn two_names_that_differ_in_an_impossible_character_stay_two_fields() {
+    let vault = create();
+    let id = Vault::new_id(&mut SystemRandom).unwrap();
+    let mine = draft(&vault, id, &[("PIN", "1"), ("PIN\u{1}", "2")]);
+    let rng = &mut SystemRandom;
+    let bytes = vault.draft_file(&mine, None, NOW, rng).unwrap();
+    let draft = vault.open_draft(&bytes, None, RAM, rng).unwrap().draft();
+    let value = |name| &*draft.fields.iter().find(|f| f.name == name).unwrap().value;
+    assert_eq!((value("PIN").as_str(), value("PIN_").as_str()), ("1", "2"));
+}
+
+/// The one after the highest would count as none when it is opened.
+#[test]
+fn nothing_is_saved_beyond_the_highest_revision() {
+    let p = prepare(&create());
+    let at = |revision: u64| {
+        let bytes = elsewhere(&p.bytes, "one", "one", |db| {
+            let items = custom_data(db).elements_mut();
+            let mut found =
+                items.filter(|e| e.text_of("Key").as_deref() == Some("FastVault.Revision"));
+            let text = revision.to_string();
+            found.next().unwrap().set_text("Value", &text);
+        });
+        unlock(&bytes, "one", None).0
+    };
+    let highest = 1 << 62;
+    assert_eq!(prepare(&at(highest - 1)).revision, highest);
+    let refused = at(highest).prepare(NOW, &mut SystemRandom);
+    assert_eq!(refused.err(), Some(Error::SelfCheck));
+}
+
+/// Another program may write a field twice. The first is the one on show.
+#[test]
+fn a_field_written_twice_is_compared_by_the_first() {
+    let mut vault = create();
+    let id = add(&mut vault, "a", "x1");
+    let p = prepare(&vault);
+    let twice = |first: &str, second: &str| {
+        let bytes = elsewhere(&p.bytes, "one", "one", |db| {
+            let entry = top(db).child_mut("Entry").unwrap();
+            entry.remove_elements(|e| e.text_of("Key").as_deref() == Some("UserName"));
+            for value in [first, second] {
+                let mut field = Element::new("String");
+                field.set_text("Key", "UserName");
+                field.set_text("Value", value);
+                entry.push(field);
+            }
+        });
+        unlock(&bytes, "one", None).0
+    };
+    let mine = twice("u1", "u2");
+    assert_eq!(*mine.field(&id, "UserName").unwrap(), "u1");
+    assert_eq!(mine.changes_to(&twice("u9", "u2")).len(), 1);
+    assert!(mine.changes_to(&twice("u1", "u9")).is_empty());
+}
+
 /// Marks a text element as protected, as another program may do anywhere.
 fn protect(db: &mut Database, find: impl Fn(&mut Database) -> &mut Element, name: &str) {
     let text = find(db).text_of(name).unwrap();
@@ -1073,6 +1130,8 @@ fn saving_protects_a_password_another_program_left_open() {
         .edit_entry(&id, &[set("Password", "same")], NOW)
         .unwrap();
     assert!(is(&vault));
+    let (again, _) = unlock(&prepare(&vault).bytes, "one", None);
+    assert!(is(&again));
 }
 
 #[test]

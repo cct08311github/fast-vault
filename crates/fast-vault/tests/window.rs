@@ -997,4 +997,8 @@ fn a_draft_not_yet_written_is_told_on_every_page_of_the_gate() {
     s.place();
     s.sees("有一筆草稿還沒寫入磁碟");
     s.sees("正式檔打不開");
+    s.app.screen = Screen::Stuck(vault_flow::Error::Unread);
+    s.app.open();
+    s.sees("有一筆草稿還沒寫入磁碟");
+    s.sees("較新的內容讀不到");
 }

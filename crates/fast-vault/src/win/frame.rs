@@ -307,20 +307,14 @@ impl Frame {
     fn tick(&mut self) -> bool {
         let mut news = false;
         // First of all, or the time of the copy before would end this one's.
-        match edit::take_done() {
-            Some(true) => {
-                // Unless something else was copied since.
-                if let Some(copied) = edit::take_copied() {
-                    (self.copied, self.clearing) = (Some(copied), None);
-                    self.app.copied_by_hand();
-                    news = true;
-                }
-            }
-            Some(false) => {
-                self.app.say(crate::words::NO_COPY);
-                news = true;
-            }
-            None => {}
+        if let Some(copied) = edit::take_copied() {
+            (self.copied, self.clearing) = (Some(copied), None);
+            self.app.copied_by_hand();
+            news = true;
+        }
+        if edit::take_failed() {
+            self.app.say(crate::words::NO_COPY);
+            news = true;
         }
         news |= self.app.tick();
         if let Some(until) = self.clearing {

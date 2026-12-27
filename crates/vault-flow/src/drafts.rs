@@ -70,7 +70,14 @@ impl<'a> DraftBox<'a> {
                     false => Replaces::Older(self.newest(&old)),
                 }
             }
-            other => other,
+            Replaces::Same(old) => {
+                // The password changed once more. What still waits is under
+                // the one in between, and written later it would take the
+                // place of this one.
+                self.drop_same(&old);
+                Replaces::Same(old)
+            }
+            Replaces::Nothing => Replaces::Nothing,
         };
         self.write(Unwritten {
             bytes,

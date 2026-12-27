@@ -26,8 +26,8 @@ thread_local! {
     /// What was last copied from one of the controls. Apart from the state,
     /// which may be busy.
     static COPIED: Cell<Option<Copied>> = const { Cell::new(None) };
-    /// Whether the last try worked, until that has been told.
-    static DONE: Cell<Option<bool>> = const { Cell::new(None) };
+    /// A try that did not work, until that has been told.
+    static FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// To be taken off the clipboard in time, or by the next lock.
@@ -35,9 +35,9 @@ pub fn take_copied() -> Option<Copied> {
     COPIED.take()
 }
 
-/// Whether something was copied, or could not be, since this was last asked.
-pub fn take_done() -> Option<bool> {
-    DONE.take()
+/// Whether something could not be copied since this was last asked.
+pub fn take_failed() -> bool {
+    FAILED.take()
 }
 
 /// Copying goes the way of all our copies: marked, so that clipboard
@@ -60,9 +60,8 @@ extern "system" fn copies(
         let done = copied.is_some();
         if done {
             COPIED.set(copied);
-        }
-        if !text.is_empty() {
-            DONE.set(Some(done));
+        } else if !text.is_empty() {
+            FAILED.set(true);
         }
         if message == WM_CUT && done {
             let nothing = [0u16];
