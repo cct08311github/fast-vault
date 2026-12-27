@@ -2,16 +2,16 @@
 
 **接力棒：** 進行中（Claude，2026-12-27 台灣時間）。工作分支：claude/project-thread-o4c3qq；錯誤日誌由 claude/project-thread-rk9967 合入。
 
-最後更新：2026-12-27 20:45，Claude。
+最後更新：2026-12-27 21:35，Claude。
 
 ## 現況
 
 - 功能都寫好了，還沒有發佈，也還沒給使用者測試。逐項的完成情形與設計差異在 [progress.md](progress.md)。
-- 測試：`ae2b20b`（含錯誤日誌）在 Linux 290 項通過；Windows `check-release` 313 項全過，試用檔 `FastVault-trial` 與 `symbols` 都已產生（執行 [52107584433](https://github.com/cct08311github/fast-vault/actions/runs/52107584433)）。之後只加了一項測試，沒有改程式，較新的結果看 Actions。`cargo deny check` 通過。互通 5 項與 Wine 視窗測試最近一次通過是在 `4b81c10`。
+- 測試：含錯誤日誌的 `21a8f09` 在 Windows `check-release` 314 項全過，試用檔 `FastVault-trial` 與 `symbols` 都已產生（執行 [52110030140](https://github.com/cct08311github/fast-vault/actions/runs/52110030140)）。之後的修改以 Actions 最新一次 Check 為準；試用檔的內容資訊與日誌都有建置的提交編號，找 `symbols` 時對照它。Linux 290 項通過。`cargo deny check` 通過。互通 5 項最近一次通過是在 `4b81c10`；Wine 視窗測試不含日誌那一段（Wine 的程序都算提高權限，日誌會拒絕）。
 - 審查：全部程式碼到 `4b81c10` 為止，Fable 與 Gemini 都看完，沒有未處理的問題。紀錄在 [reviews/](reviews/)，最新的是 `fable-code-5.md` 與 `gemini-code-1-confirm.md`。
 - 錯誤日誌（原 PR 7）說明見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`；只收寫死的字與數字，不可加入任意文字，密碼打錯不記。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。
 - 日誌固定用 fast-common 的 `f40aa5c`，所以 fast-common 進 `main` 時要用 merge commit，不可 squash。
-- 日誌的差異（`348c010` 到 `3aecf4a`）由 Fable 看過，沒有高或中等的問題，低度意見已處理；之後到 `ae2b20b` 的小修改待 Fable 審查，正式發佈前要補。Gemini 看過 `ae2b20b` 的日誌差異，沒有程式問題，只建議補一項測試，已補。
+- 日誌的差異（`348c010` 到 `3aecf4a`）由 Fable 看過，沒有高或中等的問題，低度意見已處理；之後的小修改待 Fable 審查。Gemini 看過 `ae2b20b` 的日誌差異，沒有程式問題；之後的修改待 Gemini 審查。兩者正式發佈前都要補。
 
 ## 下一步
 

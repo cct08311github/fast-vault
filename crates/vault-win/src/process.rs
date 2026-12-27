@@ -2,12 +2,14 @@
 //! reading; it is no boundary against a program with the same rights that
 //! sets out to get in.
 
+use std::ffi::c_void;
 use std::io;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use vault_store::disk::Disk;
+use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -24,8 +26,10 @@ use windows_sys::Win32::System::LibraryLoader::{
     SetDllDirectoryW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, ProcessImageLoadPolicy, SetProcessMitigationPolicy,
-    SetProcessWorkingSetSize, TerminateProcess,
+    CreateEventW, CreateThread, GetCurrentProcess, GetCurrentThreadId, INFINITE,
+    ProcessImageLoadPolicy, STACK_SIZE_PARAM_IS_A_RESERVATION, SetEvent,
+    SetProcessMitigationPolicy, SetProcessWorkingSetSize, Sleep, TerminateProcess,
+    WaitForSingleObject,
 };
 
 use crate::disk::WinDisk;
@@ -41,6 +45,12 @@ static IMAGES: u32 = 0b111;
 /// The thread that is ending the program because of an error, by the number
 /// Windows gave it; 0, which no thread has, while none is.
 static ENDING: AtomicU32 = AtomicU32::new(0);
+/// The event that tells the thread of `end_in_time` that the program is ending.
+/// Null while there is no such thread. Never closed.
+static ENDS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+/// How long the line of an error may take, in milliseconds. A write to the
+/// local disk takes far less, and the memory holds an open vault meanwhile.
+const TIME_TO_NOTE: u32 = 2000;
 
 /// To be called first thing in `main`. Each step is tried even if another one
 /// failed; the first failure is returned.
@@ -51,6 +61,7 @@ pub fn protect() -> io::Result<()> {
         no_reports_about_us(),
         limit_access(),
         room_for_locked_pages(),
+        end_in_time(),
     ];
     steps.into_iter().collect()
 }
@@ -82,6 +93,49 @@ fn room_for_locked_pages() -> io::Result<()> {
     ok(unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), 8 << 20, 1 << 30) })
 }
 
+/// Makes the thread that ends the program if noting an error does not come to
+/// an end. Made in advance: at the time of an error there may be no memory.
+fn end_in_time() -> io::Result<()> {
+    // SAFETY: no name and no rights of its own; resets itself, not set, and no
+    // other program inherits it.
+    let event = unsafe { CreateEventW(null(), 0, 0, null()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the function takes the event, which stays as long as it runs.
+    let thread = unsafe {
+        CreateThread(
+            null(),
+            64 << 10,
+            Some(end_after_a_while),
+            event,
+            STACK_SIZE_PARAM_IS_A_RESERVATION,
+            null_mut(),
+        )
+    };
+    if thread.is_null() {
+        let error = io::Error::last_os_error();
+        // SAFETY: ours, and nobody else has it.
+        unsafe { CloseHandle(event) };
+        return Err(error);
+    }
+    // SAFETY: the thread goes on without its handle.
+    unsafe { CloseHandle(thread) };
+    ENDS.store(event, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Needs no memory and no lock, as any of them may be what is broken.
+unsafe extern "system" fn end_after_a_while(event: *mut c_void) -> u32 {
+    // SAFETY: the event is never closed. A failed wait ends nothing.
+    if unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
+        // SAFETY: a time only.
+        unsafe { Sleep(TIME_TO_NOTE) };
+        die();
+    }
+    0
+}
+
 /// Ends the program at once. The usual ways to give up go through Windows
 /// error reporting, which may write part of our memory to disk.
 pub fn die() -> ! {
@@ -110,18 +164,24 @@ pub fn start_log(root: &Path, version: &'static str) -> bool {
 
 /// Notes the error and ends the program. Only the first to come here notes;
 /// any later one, in another thread or in the same one, ends the program at
-/// once. The end waits for one write to the local disk, and other threads go on
-/// until then, so an error of theirs that they handle themselves changes
-/// nothing. One that nobody handles comes here as well; the line may then be
-/// missing as a whole, but it is never half written, as each line is one write;
-/// that is on purpose. A panic within the panic hook does not come here: Rust
-/// aborts the program itself. The calls made there are ones that do not panic.
+/// once. The end waits for one write to the local disk, though not longer than
+/// `TIME_TO_NOTE`, and other threads go on until then, so an error of theirs
+/// that they handle themselves changes nothing. One that nobody handles comes
+/// here as well; the line may then be missing as a whole, but it is never half
+/// written, as each line is one write; that is on purpose. A panic within the
+/// panic hook does not come here: Rust aborts the program itself. The calls
+/// made there are ones that do not panic.
 pub(crate) fn end_with(note: impl FnOnce()) -> ! {
     // SAFETY: no arguments, and it cannot fail.
     let own = unsafe { GetCurrentThreadId() };
     // Relaxed: the number is all that is shared.
     let first = ENDING.compare_exchange(0, own, Ordering::Relaxed, Ordering::Relaxed);
     if first.is_ok() {
+        let ends = ENDS.load(Ordering::Relaxed);
+        if !ends.is_null() {
+            // SAFETY: never closed.
+            unsafe { SetEvent(ends) };
+        }
         note();
     }
     die()
@@ -219,7 +279,7 @@ mod tests {
     use super::*;
     use std::process::{Command, Output};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_CONTINUE_EXECUTION, RaiseException,
     };
@@ -324,5 +384,47 @@ mod tests {
         assert!(said.contains(READY), "{out:?}");
         assert!(said.contains(WENT_ON), "{out:?}");
         assert_eq!(out.status.code(), Some(1), "{out:?}");
+    }
+
+    /// Does nothing unless the test below starts it as a program of its own.
+    #[test]
+    fn child_whose_note_never_returns() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        protect().unwrap();
+        end_with(|| {
+            println!("{READY}");
+            std::thread::sleep(Duration::from_secs(60));
+        });
+    }
+
+    #[test]
+    fn noting_an_error_has_only_so_long() {
+        let start = Instant::now();
+        let out = run("child_whose_note_never_returns");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(READY), "{out:?}");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{out:?}");
+    }
+
+    /// Does nothing unless the test below starts it as a program of its own.
+    #[test]
+    fn child_without_an_error() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        protect().unwrap();
+        std::thread::sleep(Duration::from_millis(u64::from(TIME_TO_NOTE) + 1000));
+        println!("{READY}");
+    }
+
+    #[test]
+    fn without_an_error_the_time_does_not_run() {
+        let out = run("child_without_an_error");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(READY), "{out:?}");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
     }
 }
