@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null;
 
-use vault_store::disk::Disk;
+use vault_store::disk::{Disk, DiskError};
 use vault_win::disk::WinDisk;
 use vault_win::process::{protect, start_log};
 use windows_sys::Win32::System::Threading::{CreateThread, INFINITE, WaitForSingleObject};
@@ -24,6 +24,25 @@ fn endless(depth: u64) -> u64 {
 /// As in a thread that an extension of the file window has started.
 unsafe extern "system" fn endless_thread(_: *mut std::ffi::c_void) -> u32 {
     endless(1) as u32
+}
+
+/// Has Windows refuse the disk twice, once in a move and once elsewhere.
+fn refused_by_the_disk(root: &Path) {
+    let disk = WinDisk::new(root.into());
+    let refused = DiskError::Other(std::io::ErrorKind::PermissionDenied);
+    let (new, main) = (root.join("new"), root.join("main"));
+    disk.create_new(&new, b"new").unwrap();
+    disk.create_new(&main, b"old").unwrap();
+    let read_only = |yes| {
+        let mut about = std::fs::metadata(&main).unwrap().permissions();
+        about.set_readonly(yes);
+        std::fs::set_permissions(&main, about).unwrap();
+    };
+    read_only(true);
+    assert_eq!(disk.replace(&new, &main), Err(refused));
+    read_only(false);
+    // A folder cannot be read as a file.
+    assert_eq!(disk.read(&root.join("Logs"), 10), Err(refused));
 }
 
 /// Does nothing unless a test below starts it as a program of its own.
@@ -46,6 +65,10 @@ fn child_that_crashes() {
                 let thread = CreateThread(null(), 0, Some(endless_thread), null(), 0, &mut 0);
                 WaitForSingleObject(thread, INFINITE);
             }
+        }
+        "disk" => {
+            refused_by_the_disk(Path::new(&folder));
+            fast_log::end();
         }
         _ => fast_log::end(),
     }
@@ -124,6 +147,22 @@ fn a_full_stack_in_a_foreign_thread_is_told_now_or_at_the_next_start() {
     println!("foreign: {ending}");
     assert!(log.contains(wanted), "{log}");
     assert_eq!(log.lines().count(), 1, "{log}");
+}
+
+/// Elsewhere these errors are left out of the log, as the disk notes them.
+#[test]
+fn what_the_disk_refuses_is_noted_with_the_number_of_windows() {
+    let root = folder("disk");
+    let (code, log) = run(&root, "disk");
+    assert_eq!(code, Some(0));
+    assert_eq!(log.lines().count(), 2, "{log}");
+    for line in log.lines() {
+        assert!(line.contains(" kind=error stage=Disk "), "{log}");
+        assert!(line.contains(" at=vault-win/disk.rs:"), "{log}");
+        // Access denied.
+        assert!(line.contains(" code=0x00000005"), "{log}");
+    }
+    tells_nothing(&log, &root);
 }
 
 /// The SID of the current user, and those the rights of `path` are for. SIDs,

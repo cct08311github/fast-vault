@@ -1,29 +1,28 @@
 # FastVault 交接
 
-**接力棒：** 進行中（Claude，2026-12-27 台灣時間）。工作分支：claude/project-thread-o4c3qq；錯誤日誌在 claude/project-thread-rk9967 合入。
+**接力棒：** 進行中（Claude，2026-12-27 台灣時間）。工作分支：claude/project-thread-o4c3qq；錯誤日誌由 claude/project-thread-rk9967 合入。
 
-最後更新：2026-12-27 20:12，Claude。
+最後更新：2026-12-27 20:45，Claude。
 
 ## 現況
 
 - 功能都寫好了，還沒有發佈，也還沒給使用者測試。逐項的完成情形與設計差異在 [progress.md](progress.md)。
-- 測試：`db153db`（含錯誤日誌）在 Linux 289 項通過；Windows `check-release` 310 項全過，試用檔 `FastVault-trial` 與 `symbols` 都已產生（執行 [52104677858](https://github.com/cct08311github/fast-vault/actions/runs/52104677858)）。`cargo deny check` 通過。互通 5 項與 Wine 視窗測試最近一次通過是在 `4b81c10`。
+- 測試：`ae2b20b`（含錯誤日誌）在 Linux 290 項通過；Windows `check-release` 313 項全過，試用檔 `FastVault-trial` 與 `symbols` 都已產生（執行 [52107584433](https://github.com/cct08311github/fast-vault/actions/runs/52107584433)）。之後只加了一項測試，沒有改程式，較新的結果看 Actions。`cargo deny check` 通過。互通 5 項與 Wine 視窗測試最近一次通過是在 `4b81c10`。
 - 審查：全部程式碼到 `4b81c10` 為止，Fable 與 Gemini 都看完，沒有未處理的問題。紀錄在 [reviews/](reviews/)，最新的是 `fable-code-5.md` 與 `gemini-code-1-confirm.md`。
 - 錯誤日誌（原 PR 7）說明見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`；只收寫死的字與數字，不可加入任意文字，密碼打錯不記。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。
 - 日誌固定用 fast-common 的 `f40aa5c`，所以 fast-common 進 `main` 時要用 merge commit，不可 squash。
-- 日誌的差異（`348c010` 到 `3aecf4a`）由 Fable 看過，沒有高或中等的問題，低度意見已處理；之後的小修改還沒給 Fable 看。Gemini 看過日誌的早期版本，之後的修改待 Gemini 審查，正式發佈前要補。
+- 日誌的差異（`348c010` 到 `3aecf4a`）由 Fable 看過，沒有高或中等的問題，低度意見已處理；之後到 `ae2b20b` 的小修改待 Fable 審查，正式發佈前要補。Gemini 看過 `ae2b20b` 的日誌差異，沒有程式問題，只建議補一項測試，已補。
 
 ## 下一步
 
-1. 日誌的合併取得審查收據並合入工作分支。
-2. 真機檢查，只用虛構資料：
+1. 真機檢查，只用虛構資料：
    - 鎖定後取完整傾印，以 UTF-8 與 UTF-16 都搜不到主密碼與項目密碼；解鎖時的傾印先搜得到，證明搜尋有效。
    - Win+L、中斷遠端連線與閒置都會鎖定。輸入框複製後馬上鎖定、輸入框複製後馬上按複製按鈕，內容都按時清除，剪貼簿歷程記錄沒有留下。這段串接沒有自動測試。
    - 第二位置放在 exFAT 與不同帳號的網路共用：逐位元組相同，拿走再接上會補齊。
    - `fuzz.exe` 跑 24 小時（`FASTVAULT_FUZZ=86400`）。
    - 存檔中斷電 20 次。這要使用者另外同意。
-3. 請使用者測試一次：給下載連結與短清單，並問工作上的密碼能不能放進來。
-4. 正式發佈前，之後改過的程式要由 Fable 與 Gemini 各看差異，而且要使用者同意。發佈那一次的 `symbols` 要長期保存（GitHub 只留 90 天），否則日後讀不懂日誌的 `frames`。
+2. 請使用者測試一次：給下載連結與短清單，並問工作上的密碼能不能放進來。
+3. 正式發佈前，之後改過的程式要由 Fable 與 Gemini 各看差異，而且要使用者同意。發佈那一次的 `symbols` 要長期保存（GitHub 只留 90 天），否則日後讀不懂日誌的 `frames`。
 
 第 9 節（供應密碼給其他程式）不可動工，1.0 不含。
 
