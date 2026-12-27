@@ -6,7 +6,7 @@
 
 ## 現況
 
-- **錯誤日誌**（2026-12-27，分支 `claude/project-thread-pj7jzu`，PR 目標是工作分支）：見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`。用 fast-common 的 `fast-log`（固定用 `9f8e8ac`，在它的 PR 13），格式與「不記什麼」見它的 `log/SPEC.md`。只有 `words::error`、`vault-win` 的磁碟與程序部分，以及視窗會寫；只收寫死的字與數字，不可加入任意文字。密碼打錯不記。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。Fable 與 Gemini 看過 `aeecc28` 與 `6eb4471`，意見都已修正，還沒複查。
+- **錯誤日誌**（2026-12-27，分支 `claude/project-thread-pj7jzu`，PR 目標是工作分支）：見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`。用 fast-common 的 `fast-log`（固定用 `f40aa5c`，在它的 PR 13），格式與「不記什麼」見它的 `log/SPEC.md`。只有 `words::error`、`vault-win` 的磁碟與程序部分，以及視窗會寫；只收寫死的字與數字，不可加入任意文字。密碼打錯不記。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。Fable 與 Gemini 看過 `aeecc28` 與 `6eb4471`，意見都已修正，還沒複查。
 - 還不能使用。視窗與它底下的部分都寫好了。平時執行的測試在 Linux 全過；另外 5 項是互通測試，也通過。
 - Windows：提交 `ac04797` 的 `check-release` 全部通過（執行 [52062524297](https://github.com/cct08311github/fast-vault/actions/runs/52062524297)），包括全部測試、真正的視窗流程、clippy 與正式版建置。
 - Gemini 審查：全部程式碼與設計第 9 節分十份看過一輪（提交 `3b56205`），屬實的都已修正，每一項的處理在 [reviews/gemini-code-1.md](reviews/gemini-code-1.md)。Gemini 複查完六份，屬實的已修正，見 [reviews/gemini-code-1-recheck.md](reviews/gemini-code-1-recheck.md)；**其餘四份還沒複查，前六份的修正也還沒由 Gemini 確認**。具名對話都在 簽章專用的 Mac，複查要在同一個對話進行。

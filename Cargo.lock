@@ -391,7 +391,7 @@ dependencies = [
 [[package]]
 name = "fast-log"
 version = "0.1.0"
-source = "git+https://github.com/cct08311github/fast-common?rev=9f8e8acca1431dd24e900d07b151a04c0d834bf5#9f8e8acca1431dd24e900d07b151a04c0d834bf5"
+source = "git+https://github.com/cct08311github/fast-common?rev=f40aa5c8f0bda8ba8b1b92dcc7841e557195860e#f40aa5c8f0bda8ba8b1b92dcc7841e557195860e"
 dependencies = [
  "windows-sys",
 ]

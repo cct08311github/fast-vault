@@ -19,7 +19,7 @@ debug = "line-tables-only"
 
 [workspace.dependencies]
 # Shared by the Fast tools.
-fast-log = { git = "https://github.com/cct08311github/fast-common", rev = "9f8e8acca1431dd24e900d07b151a04c0d834bf5" }
+fast-log = { git = "https://github.com/cct08311github/fast-common", rev = "f40aa5c8f0bda8ba8b1b92dcc7841e557195860e" }
 fast-look = { git = "https://github.com/cct08311github/fast-common", rev = "e427e46250297fc8c85bba638f40404439ce7be1" }
 fast-ui = { git = "https://github.com/cct08311github/fast-common", rev = "e427e46250297fc8c85bba638f40404439ce7be1" }
 vault-core = { path = "crates/vault-core" }
