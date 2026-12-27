@@ -6,7 +6,7 @@
 
 ## 現況
 
-- 功能都寫好了，還沒有發佈。測試版（`94539ae`）已交給使用者測試；之後改的是當機日誌：啟動時會先等計時就緒（通常一瞬間，最多 2 秒），並處理幾種罕見的當機情況；使用方式與存檔都沒變，試用不必換，發佈前要用最終版重做啟動與真機檢查。逐項的完成情形與設計差異在 [progress.md](progress.md)。
+- 功能都寫好了，還沒有發佈。測試版（`94539ae`）已交給使用者測試；之後只改了當機日誌的罕見情況，啟動、使用方式與存檔都沒變，試用不必換，發佈前要用最終版重做啟動與真機檢查。逐項的完成情形與設計差異在 [progress.md](progress.md)。
 - 測試：`aa46c15` 在 Windows 的正式版檢查全過（執行 [52135060307](https://github.com/cct08311github/fast-vault/actions/runs/52135060307)）；之後的提交看 Actions 最新一次 Check。`check-release` 與手動執行會附試用檔與符號檔；`3a48492` 起名稱有來源（`main` 或 `branch`）與提交編號，只有 `main` 的可以用來發佈。試用檔的內容資訊與日誌都有建置的提交編號，找符號檔時對照它。Linux 290 項通過。`cargo deny check` 通過。互通 5 項最近一次通過是在 `4b81c10`；Wine 視窗測試不含日誌那一段（Wine 的程序都算提高權限，日誌會拒絕）。
 - 審查：全部程式碼到 `4b81c10` 為止，Fable 與 Gemini 都看完，沒有未處理的問題（沒送審的檔案見 [reviews/pending.md](reviews/pending.md)）。紀錄在 [reviews/](reviews/)，最新的是 `fable-code-6.md` 與 `gemini-code-1-confirm.md`。
 - 錯誤日誌（原 PR 7）說明見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`；只收寫死的字與數字，不可加入任意文字，密碼打錯不記。`frames` 要用同一次 `check-release` 留下的符號檔才看得懂。
