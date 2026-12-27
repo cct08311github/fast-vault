@@ -58,10 +58,7 @@ fn child_that_crashes() {
     let Some(folder) = std::env::var_os(FOLDER) else {
         return;
     };
-    protect().expect(
-        "not protected; maybe the build machine is so busy that the thread that keeps the time \
-         did not begin within 2 seconds",
-    );
+    protect().unwrap();
     assert!(
         start_log(Path::new(&folder), "9.8.7"),
         "the log did not start: is this process elevated, or the folder not on a local disk?"

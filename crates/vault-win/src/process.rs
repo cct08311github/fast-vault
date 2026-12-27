@@ -48,7 +48,8 @@ static ENDING: AtomicU32 = AtomicU32::new(0);
 /// That thread sets it itself, so that it is null unless the thread runs and
 /// will wait. Never closed.
 static ENDS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-/// The event by which that thread says that it runs. Never closed.
+/// The event by which that thread says that it runs; `end_in_time` waits for
+/// it, though only so long. Never closed.
 static BEGAN: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 /// The number of that thread, which cannot keep the time of its own errors;
 /// 0 until it runs.
@@ -130,10 +131,17 @@ fn end_in_time() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     KEEPER.store(thread, Ordering::Relaxed);
-    // SAFETY: the event is never closed.
-    match unsafe { WaitForSingleObject(began, TIME_TO_NOTE) } {
-        WAIT_OBJECT_0 => Ok(()),
-        _ => Err(io::ErrorKind::TimedOut.into()),
+    wait_to_begin(began, TIME_TO_NOTE)
+}
+
+/// Waits up to `limit` milliseconds for the thread of `end_in_time` to say that
+/// it runs. A time out is no failure: the thread is made and begins later, and
+/// an error before that ends the program without a note, as it should.
+fn wait_to_begin(began: *mut c_void, limit: u32) -> io::Result<()> {
+    // SAFETY: Windows only looks the handle up.
+    match unsafe { WaitForSingleObject(began, limit) } {
+        WAIT_OBJECT_0 | WAIT_TIMEOUT => Ok(()),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -157,7 +165,7 @@ unsafe extern "system" fn end_after_a_while(event: *mut c_void) -> u32 {
     ENDS.store(event, Ordering::Relaxed);
     let began = BEGAN.load(Ordering::Relaxed);
     if !began.is_null() {
-        // SAFETY: never closed. If it fails, `end_in_time` times out.
+        // SAFETY: never closed. If it fails, `end_in_time` waits out its limit.
         unsafe { SetEvent(began) };
     }
     // SAFETY: the event is never closed. A failed wait ends nothing, but no
@@ -333,8 +341,13 @@ mod tests {
     use std::process::{Command, Output};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+    use windows_sys::Win32::Storage::FileSystem::WriteFile;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_CONTINUE_EXECUTION, RaiseException,
+    };
+    use windows_sys::Win32::System::Threading::{
+        ExitProcess, FLS_OUT_OF_INDEXES, FlsAlloc, FlsSetValue,
     };
 
     const CHILD: &str = "FASTVAULT_TEST_NESTED";
@@ -346,9 +359,6 @@ mod tests {
     const HANDLED: u32 = 0xE000_0001;
     /// Says that an error was noted.
     const NOTED: &str = "the note ran";
-    /// Why a child may fail to protect itself.
-    const UNPROTECTED: &str = "not protected; maybe the build machine is so busy that the thread \
-        that keeps the time did not begin within 2 seconds";
     /// Says that the second error was about to happen.
     const FAILS_TOO: &str = "the other thread fails now";
 
@@ -366,7 +376,7 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             return;
         }
-        protect().expect(UNPROTECTED);
+        protect().unwrap();
         // SAFETY: the function stays for as long as the program runs.
         unsafe { SetUnhandledExceptionFilter(Some(fails_again)) };
         println!("{READY}");
@@ -374,14 +384,18 @@ mod tests {
         unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
     }
 
-    /// Runs one of the tests above as a program of its own.
-    fn run(child: &str) -> Output {
-        Command::new(std::env::current_exe().unwrap())
+    /// One of the tests above as a program of its own.
+    fn as_program(child: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", &format!("process::tests::{child}")])
             .arg("--nocapture")
-            .env(CHILD, "1")
-            .output()
-            .unwrap()
+            .env(CHILD, "1");
+        command
+    }
+
+    fn run(child: &str) -> Output {
+        as_program(child).output().unwrap()
     }
 
     #[test]
@@ -426,7 +440,7 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             return;
         }
-        protect().expect(UNPROTECTED);
+        protect().unwrap();
         // Last in line, so that `end_at_once` is asked before it.
         // SAFETY: the function stays for as long as the program runs.
         assert!(!unsafe { AddVectoredExceptionHandler(0, Some(handles_ours)) }.is_null());
@@ -499,7 +513,7 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             return;
         }
-        protect().expect(UNPROTECTED);
+        protect().unwrap();
         end_with(|| {
             println!("{READY}");
             std::thread::sleep(Duration::from_secs(60));
@@ -522,7 +536,7 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             return;
         }
-        protect().expect(UNPROTECTED);
+        protect().unwrap();
         // The thread that keeps the time runs by now.
         assert!(!ENDS.load(Ordering::Relaxed).is_null());
         std::thread::sleep(Duration::from_millis(u64::from(TIME_TO_NOTE) + 1000));
@@ -657,5 +671,90 @@ mod tests {
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(said.contains(NOTED), "{out:?}");
         assert_eq!(out.status.code(), Some(0), "{out:?}");
+    }
+
+    #[test]
+    fn a_thread_that_is_slow_to_begin_is_no_failure() {
+        let began = new_event().unwrap();
+        // Not set, so the time runs out.
+        assert!(wait_to_begin(began, 10).is_ok());
+        // SAFETY: ours, and never closed.
+        assert_ne!(unsafe { SetEvent(began) }, 0);
+        assert!(wait_to_begin(began, 10).is_ok());
+    }
+
+    /// Where the child below keeps its log.
+    const LOG_FOLDER: &str = "FASTVAULT_TEST_EXIT_LOG";
+    /// Says that the thread that keeps the time had ended before the error.
+    const KEEPER_GONE: &str = "the timer has ended";
+
+    /// Called by Windows within `ExitProcess`, after it has ended the other
+    /// threads.
+    unsafe extern "system" fn fails_as_the_process_ends(_: *const c_void) {
+        let keeper = KEEPER.load(Ordering::Relaxed);
+        // SAFETY: never closed.
+        if unsafe { WaitForSingleObject(keeper, 0) } == WAIT_OBJECT_0 {
+            // Not through `println`, whose lock a thread that is gone may hold.
+            let mut written = 0;
+            // SAFETY: the text and the count live through the call, and the
+            // handle is the one of this process.
+            unsafe {
+                WriteFile(
+                    GetStdHandle(STD_OUTPUT_HANDLE),
+                    KEEPER_GONE.as_ptr(),
+                    KEEPER_GONE.len() as u32,
+                    &mut written,
+                    null_mut(),
+                )
+            };
+        }
+        // SAFETY: none, this is the error.
+        unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
+    }
+
+    /// Does nothing unless the test below starts it as a program of its own.
+    #[test]
+    fn child_that_fails_as_the_process_ends() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let folder = std::env::var_os(LOG_FOLDER).unwrap();
+        protect().unwrap();
+        assert!(
+            start_log(Path::new(&folder), "9.8.7"),
+            "the log did not start: is this process elevated, or the folder not on a local disk?"
+        );
+        // So that only the end of that thread keeps the error from the log.
+        assert!(!ENDS.load(Ordering::Relaxed).is_null());
+        // SAFETY: the function stays for as long as the program runs.
+        let slot = unsafe { FlsAlloc(Some(fails_as_the_process_ends)) };
+        assert_ne!(slot, FLS_OUT_OF_INDEXES);
+        // Windows calls the function only for a value that is not null.
+        // SAFETY: the value is never read through.
+        let set = unsafe { FlsSetValue(slot, std::ptr::without_provenance(8)) };
+        assert_ne!(set, 0);
+        println!("{READY}");
+        // SAFETY: ends this program, which is here for that.
+        unsafe { ExitProcess(0) };
+    }
+
+    #[test]
+    fn an_error_while_the_process_ends_is_not_noted() {
+        // Next to the test program, so below the folder of the build.
+        let folder = std::env::current_exe()
+            .unwrap()
+            .with_file_name("log-at-exit");
+        let _ = std::fs::remove_dir_all(&folder);
+        let out = as_program("child_that_fails_as_the_process_ends")
+            .env(LOG_FOLDER, &folder)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(READY), "{out:?}");
+        assert!(said.contains(KEEPER_GONE), "{out:?}");
+        // What `die` gives, and not the 0 of `ExitProcess`.
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let log = std::fs::read_to_string(folder.join("Logs/errors.log")).unwrap();
+        assert!(!log.contains("kind=crash"), "{log}");
     }
 }
