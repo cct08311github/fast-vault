@@ -184,8 +184,9 @@ pub fn start_log(root: &Path, version: &'static str) -> bool {
 /// an open vault in memory. Once `main` has returned, Windows has ended that
 /// thread, so an error then has no time limit, but the window and the vault are
 /// closed by then. Nor is there a limit for an error in the thread that keeps
-/// the time, or before it has begun to wait; that is only while `protect` runs,
-/// when no vault is open yet.
+/// the time, or before it has begun to wait; that is usually only during the
+/// start, when no vault is open yet, but nothing waits for that thread to be
+/// ready, so this is not certain.
 pub(crate) fn end_with(note: impl FnOnce()) -> ! {
     // SAFETY: no arguments, and it cannot fail.
     let own = unsafe { GetCurrentThreadId() };
@@ -309,6 +310,8 @@ mod tests {
     const HANDLED: u32 = 0xE000_0001;
     /// Says that an error was noted.
     const NOTED: &str = "the note ran";
+    /// Says that the second error was about to happen.
+    const FAILS_TOO: &str = "the other thread fails now";
 
     /// Fails while it handles an error, as if the memory were damaged.
     unsafe extern "system" fn fails_again(_: *const EXCEPTION_POINTERS) -> i32 {
@@ -410,6 +413,7 @@ mod tests {
         end_with(|| {
             println!("{NOTED}");
             std::thread::spawn(|| {
+                println!("{FAILS_TOO}");
                 // SAFETY: none, this is the second error.
                 unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
             });
@@ -440,6 +444,7 @@ mod tests {
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(said.contains(READY), "{out:?}");
         assert!(said.contains(NOTED), "{out:?}");
+        assert!(said.contains(FAILS_TOO), "{out:?}");
         assert!(!said.contains(WENT_ON), "{out:?}");
         assert_eq!(out.status.code(), Some(1), "{out:?}");
     }

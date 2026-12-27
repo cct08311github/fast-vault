@@ -7,11 +7,11 @@
 ## 現況
 
 - 功能都寫好了，還沒有發佈。測試版（`94539ae`）已交給使用者測試；之後只改了當機日誌的罕見情況，不必換。逐項的完成情形與設計差異在 [progress.md](progress.md)。
-- 測試：`91369f7` 在 Windows 的正式版檢查 326 項全過（執行 [52125036678](https://github.com/cct08311github/fast-vault/actions/runs/52125036678)），附試用檔與 `symbols`；之後只改文件。試用檔的內容資訊與日誌都有建置的提交編號，找 `symbols` 時對照它。Linux 290 項通過。`cargo deny check` 通過。互通 5 項最近一次通過是在 `4b81c10`；Wine 視窗測試不含日誌那一段（Wine 的程序都算提高權限，日誌會拒絕）。
+- 測試：`91369f7` 在 Windows 的正式版檢查 326 項全過（執行 [52125036678](https://github.com/cct08311github/fast-vault/actions/runs/52125036678)），附試用檔與符號檔（名稱都帶提交編號）；之後只改一項測試、註解、產物名稱與文件，以 Actions 最新一次 Check 為準。試用檔的內容資訊與日誌都有建置的提交編號，找符號檔時對照它。Linux 290 項通過。`cargo deny check` 通過。互通 5 項最近一次通過是在 `4b81c10`；Wine 視窗測試不含日誌那一段（Wine 的程序都算提高權限，日誌會拒絕）。
 - 審查：全部程式碼到 `4b81c10` 為止，Fable 與 Gemini 都看完，沒有未處理的問題。紀錄在 [reviews/](reviews/)，最新的是 `fable-code-6.md` 與 `gemini-code-1-confirm.md`。
-- 錯誤日誌（原 PR 7）說明見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`；只收寫死的字與數字，不可加入任意文字，密碼打錯不記。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。
+- 錯誤日誌（原 PR 7）說明見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`；只收寫死的字與數字，不可加入任意文字，密碼打錯不記。`frames` 要用同一次 `check-release` 留下的符號檔才看得懂。
 - 日誌固定用 fast-common 的 `f40aa5c`，所以 fast-common 進 `main` 時要用 merge commit，不可 squash。
-- 日誌的差異：Fable 看完 `348c010` 到 `096dda7`，沒有高或中等的問題，低度意見的處理見 [fable-code-6.md](reviews/fable-code-6.md)。Gemini 看完 `348c010` 到 `94539ae`（訂閱版，請求型號 gemini-4-neon-medium，有收據）。之後的程式修正 Fable 複查到 `62f56f9`；再之後只改了一項測試的檢查、workflow 與文件，由外部審查涵蓋。
+- 日誌的差異：Fable 看完 `348c010` 到 `096dda7`，沒有高或中等的問題，低度意見的處理見 [fable-code-6.md](reviews/fable-code-6.md)。Gemini 看完 `348c010` 到 `94539ae`（訂閱版，請求型號 gemini-4-neon-medium，有收據）。之後的程式修正 Fable 複查到 `62f56f9`。`096dda7` 之後的差異用 `ai-review` 送審，每次的提交、結果與處理記在同一份紀錄；沒有寫到的提交一律視為**待審**。
 
 ## 下一步
 
@@ -23,7 +23,12 @@
    - 故意讓記憶體配置失敗，確認沒有留下傾印（這時程式不經過自己的當機處理）。
    - `fuzz.exe` 跑 24 小時（`FASTVAULT_FUZZ=86400`）。
    - 存檔中斷電 20 次。這要使用者另外同意。
-3. 正式發佈前，全部程式碼要用 `ai-review` 技能審過（含安全），而且要使用者同意。貼標籤的檢查只建置分支本身，所以發佈用的建置要在合併後的 `main` 上以 `workflow_dispatch` 執行。發佈那一次的 `symbols` 要長期保存（GitHub 只留 90 天），否則日後讀不懂日誌的 `frames`。
+3. 正式發佈前，全部程式碼要用 `ai-review` 技能審過（含安全），而且要使用者同意。2026-12-27 查過，**待審**的有：
+   - 固定使用的 fast-ui（`e427e46`，還沒送過）與 fast-look（只審過較新的 `65332d9`）。等 fast-common 審過的新提交定下來，換過去就一起解決。
+   - 沒有送審紀錄的檔案：`.githooks/pre-push`、`public-check.yml`、`.public-check-allow`、`.gitattributes`、`.gitignore`、Argon2 測試向量、兩個圖示檔、`check.yml` 打包試用檔的部分，以及一次 `Cargo.lock` 修改。
+   - 多數較早的收據還沒核實，最後要在發佈的提交上補齊。
+
+   貼標籤的檢查只建置分支本身，所以發佈用的建置要在合併後的 `main` 上以 `workflow_dispatch` 執行。發佈那一次的符號檔要長期保存（GitHub 只留 90 天），否則日後讀不懂日誌的 `frames`。
 
 第 9 節（供應密碼給其他程式）不可動工，1.0 不含。
 
