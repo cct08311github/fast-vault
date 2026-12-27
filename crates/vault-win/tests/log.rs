@@ -76,7 +76,6 @@ fn a_crash_leaves_its_place_and_no_contents() {
         ("panic", "kind=crash stage=Panic at="),
         ("fault", "kind=crash stage=Fault code=0xC0000005"),
         ("overflow", "kind=crash stage=Fault code=0xC00000FD"),
-        ("foreign", "kind=crash stage=Fault code=0xC00000FD"),
     ] {
         let root = folder(how);
         let (code, log) = run(&root, how);
@@ -84,12 +83,47 @@ fn a_crash_leaves_its_place_and_no_contents() {
         assert_eq!(code, Some(1), "{how}");
         assert!(log.contains(wanted), "{how}: {log}");
         assert_eq!(log.lines().count(), 1, "{how}: {log}");
-        assert!(!log.contains("tulip7") && !log.contains("saving"), "{log}");
-        // Places in the source are written with `/`, so a `\` is from a path
-        // of this computer.
-        assert!(!log.contains(root.to_str().unwrap()), "{log}");
-        assert!(!log.contains('\\'), "{log}");
+        tells_nothing(&log, &root);
     }
+}
+
+/// Neither what was worked on nor where.
+fn tells_nothing(log: &str, root: &Path) {
+    assert!(!log.contains("tulip7") && !log.contains("saving"), "{log}");
+    // Places in the source are written with `/`, so a `\` is from a path of
+    // this computer.
+    assert!(!log.contains(root.to_str().unwrap()), "{log}");
+    assert!(!log.contains('\\'), "{log}");
+}
+
+/// A thread that is not Rust's has no stack set aside for when it runs out,
+/// so Windows may end the program before anything of ours runs. The next
+/// start then tells.
+#[test]
+fn a_full_stack_in_a_foreign_thread_is_told_now_or_at_the_next_start() {
+    /// What Windows gives for a full stack.
+    const OVERFLOW: i32 = 0xC000_00FD_u32 as i32;
+    let root = folder("foreign");
+    let (code, log) = run(&root, "foreign");
+    tells_nothing(&log, &root);
+    let (ending, log, wanted) = match code {
+        Some(1) => (
+            "noted at once",
+            log,
+            "kind=crash stage=Fault code=0xC00000FD",
+        ),
+        Some(OVERFLOW) => {
+            assert!(log.is_empty(), "{log}");
+            let (code, log) = run(&root, "end");
+            assert_eq!(code, Some(0));
+            tells_nothing(&log, &root);
+            ("ended by Windows", log, "kind=interrupted")
+        }
+        _ => panic!("{code:?}: {log}"),
+    };
+    println!("foreign: {ending}");
+    assert!(log.contains(wanted), "{log}");
+    assert_eq!(log.lines().count(), 1, "{log}");
 }
 
 /// The SID of the current user, and those the rights of `path` are for. SIDs,
