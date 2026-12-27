@@ -78,12 +78,17 @@ fn a_crash_leaves_its_place_and_no_contents() {
         ("overflow", "kind=crash stage=Fault code=0xC00000FD"),
         ("foreign", "kind=crash stage=Fault code=0xC00000FD"),
     ] {
-        let (code, log) = run(&folder(how), how);
+        let root = folder(how);
+        let (code, log) = run(&root, how);
         // Ended by us, before Windows could write a dump.
         assert_eq!(code, Some(1), "{how}");
         assert!(log.contains(wanted), "{how}: {log}");
         assert_eq!(log.lines().count(), 1, "{how}: {log}");
         assert!(!log.contains("tulip7") && !log.contains("saving"), "{log}");
+        // Places in the source are written with `/`, so a `\` is from a path
+        // of this computer.
+        assert!(!log.contains(root.to_str().unwrap()), "{log}");
+        assert!(!log.contains('\\'), "{log}");
     }
 }
 
@@ -121,7 +126,7 @@ fn the_folder_is_private_when_the_log_makes_it() {
         .unwrap();
     assert!(shared.status.success(), "{shared:?}");
     let root = outer.join("vault");
-    run(&root, "end");
+    assert_eq!(run(&root, "end").0, Some(0));
     WinDisk::new(root.clone()).create_dir(&root).unwrap();
     for path in [
         root.clone(),
@@ -138,4 +143,28 @@ fn the_folder_is_private_when_the_log_makes_it() {
         // What is in the folder takes its rights over from it alone.
         assert!(path != root || !text.contains("(I)"), "{text}");
     }
+}
+
+/// Starts no log in this process, so nothing else here may do so either.
+#[test]
+fn there_is_no_log_unless_the_root_is_a_real_folder() {
+    let outer = folder("unreal");
+    std::fs::create_dir_all(&outer).unwrap();
+
+    let file = outer.join("file");
+    std::fs::write(&file, "as it was").unwrap();
+    assert!(!start_log(&file, "9.8.7"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "as it was");
+
+    let (link, elsewhere) = (outer.join("link"), outer.join("elsewhere"));
+    std::fs::create_dir(&elsewhere).unwrap();
+    // A junction, which anyone may make.
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&link, &elsewhere])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    assert!(!start_log(&link, "9.8.7"));
+    assert!(!elsewhere.join("Logs").exists());
 }

@@ -48,9 +48,11 @@ impl Page {
         // SAFETY: the page just made.
         if unsafe { VirtualLock(page.secret.as_ptr().cast(), SIZE) } == 0 {
             EXPOSED.store(true, Ordering::Relaxed);
+            fast_log::error("Keys", "Lock");
         }
         page.plain().copy_from_slice(secret);
         if !page.encrypt() {
+            fast_log::error("Keys", "Exposed");
             // It stays readable, but it has to be the right one.
             page.plain().copy_from_slice(secret);
         }

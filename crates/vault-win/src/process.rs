@@ -107,8 +107,9 @@ pub fn start_log(root: &Path, version: &'static str) -> bool {
     WinDisk::new(root.into()).create_dir(root).is_ok() && fast_log::start(root, version)
 }
 
-/// Notes the error and ends the program. Another error meanwhile ends it at
-/// once. If that one is in another thread, the line may be missing as a whole,
+/// Notes the error and ends the program. The end waits for one write to the
+/// local disk, and other threads go on until then. Another error meanwhile ends
+/// it at once. If that one is in another thread, the line may be missing as a whole,
 /// but it is never half written, as each line is one write; that is on purpose.
 /// A panic within the panic hook does not come through here: Rust aborts the
 /// program itself. The calls made there are ones that do not panic.

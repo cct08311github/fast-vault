@@ -306,7 +306,7 @@ impl Frame {
             let _ = target.Resize(&size);
             target.BeginDraw();
             let drawn = self.renderer.draw(&target, &shapes);
-            // After a failure the next frame makes a new target.
+            // If this fails, the next frame makes a new target.
             let ended = target.EndDraw(None, None);
             if ended.is_err() {
                 self.target = None;

@@ -12,6 +12,7 @@
 - `4b81c10` 之後，主程式沒有其他修改，只改了文件與 `.github/workflows/check.yml`（正式版建置後留下試用檔 `FastVault-trial`）。`348c010` 的 `check-release` 301 項全過，試用檔確實產生（執行 [52095949779](https://github.com/cct08311github/fast-vault/actions/runs/52095949779)），但還不含錯誤日誌。
 - 錯誤日誌（原 PR 7，`757ef47`）已在 claude/project-thread-rk9967 和工作分支合好，取得審查收據後合入。說明見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`；只收寫死的字與數字，不可加入任意文字，密碼打錯不記。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。
 - 日誌固定用 fast-common 的 `f40aa5c`，所以 fast-common 進 `main` 時要用 merge commit，不可 squash。
+- 日誌的差異（`348c010` 到 `3aecf4a`）由 Fable 看過，沒有高或中等的問題，低度意見已處理；之後的小修改還沒給 Fable 看。Gemini 看過日誌的早期版本，之後的修改待 Gemini 審查，正式發佈前要補。
 
 ## 下一步
 
@@ -24,7 +25,7 @@
    - `fuzz.exe` 跑 24 小時（`FASTVAULT_FUZZ=86400`）。
    - 存檔中斷電 20 次。這要使用者另外同意。
 4. 請使用者測試一次：給下載連結與短清單，並問工作上的密碼能不能放進來。
-5. 正式發佈前，之後改過的程式要由 Fable 與 Gemini 各看差異，而且要使用者同意。
+5. 正式發佈前，之後改過的程式要由 Fable 與 Gemini 各看差異，而且要使用者同意。發佈那一次的 `symbols` 要長期保存（GitHub 只留 90 天），否則日後讀不懂日誌的 `frames`。
 
 第 9 節（供應密碼給其他程式）不可動工，1.0 不含。
 
