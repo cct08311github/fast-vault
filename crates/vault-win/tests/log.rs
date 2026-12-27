@@ -26,6 +26,13 @@ unsafe extern "system" fn endless_thread(_: *mut std::ffi::c_void) -> u32 {
     endless(1) as u32
 }
 
+/// An access violation in such a thread.
+unsafe extern "system" fn faulting_thread(_: *mut std::ffi::c_void) -> u32 {
+    // SAFETY: none, this is the crash.
+    unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
+    0
+}
+
 /// Has Windows refuse the disk twice, once in a move and once elsewhere.
 fn refused_by_the_disk(root: &Path) {
     let disk = WinDisk::new(root.into());
@@ -52,17 +59,24 @@ fn child_that_crashes() {
         return;
     };
     protect().unwrap();
-    assert!(start_log(Path::new(&folder), "9.8.7"));
+    assert!(
+        start_log(Path::new(&folder), "9.8.7"),
+        "the log did not start: is this process elevated, or the folder not on a local disk?"
+    );
     match std::env::var(HOW).unwrap().as_str() {
         "panic" => panic!("while saving {SECRET}"),
         // SAFETY: none, this is the crash.
         "fault" => unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) },
         "overflow" => println!("{}", endless(1)),
-        "foreign" => {
+        how @ ("foreign" | "foreign-fault") => {
+            let start = match how {
+                "foreign" => endless_thread,
+                _ => faulting_thread,
+            };
             // SAFETY: the function takes nothing; the handle is not closed,
             // as the program ends.
             unsafe {
-                let thread = CreateThread(null(), 0, Some(endless_thread), null(), 0, &mut 0);
+                let thread = CreateThread(null(), 0, Some(start), null(), 0, &mut 0);
                 WaitForSingleObject(thread, INFINITE);
             }
         }
@@ -99,6 +113,7 @@ fn a_crash_leaves_its_place_and_no_contents() {
         ("panic", "kind=crash stage=Panic at="),
         ("fault", "kind=crash stage=Fault code=0xC0000005"),
         ("overflow", "kind=crash stage=Fault code=0xC00000FD"),
+        ("foreign-fault", "kind=crash stage=Fault code=0xC0000005"),
     ] {
         let root = folder(how);
         let (code, log) = run(&root, how);
@@ -119,34 +134,40 @@ fn tells_nothing(log: &str, root: &Path) {
     assert!(!log.contains('\\'), "{log}");
 }
 
-/// A thread that is not Rust's has no stack set aside for when it runs out,
-/// so Windows may end the program before anything of ours runs. The next
-/// start then tells.
+/// A thread that is not Rust's has no stack set aside for when it runs out.
+/// The guard page is gone by then, so if handling the error uses up the little
+/// stack that is left, Windows sees an access violation, not another overflow
+/// (see `_resetstkoflw` in its documentation), and ends the program at once.
+/// The next start then tells. How much is left differs from run to run, so
+/// this is tried several times.
 #[test]
 fn a_full_stack_in_a_foreign_thread_is_told_now_or_at_the_next_start() {
     /// What Windows gives for a full stack.
     const OVERFLOW: i32 = 0xC000_00FD_u32 as i32;
-    let root = folder("foreign");
-    let (code, log) = run(&root, "foreign");
-    tells_nothing(&log, &root);
-    let (ending, log, wanted) = match code {
-        Some(1) => (
-            "noted at once",
-            log,
-            "kind=crash stage=Fault code=0xC00000FD",
-        ),
-        Some(OVERFLOW) => {
-            assert!(log.is_empty(), "{log}");
-            let (code, log) = run(&root, "end");
-            assert_eq!(code, Some(0));
+    /// What Windows gives for an access violation.
+    const VIOLATION: i32 = 0xC000_0005_u32 as i32;
+    for turn in 1..=10 {
+        let root = folder("foreign");
+        let (code, log) = run(&root, "foreign");
+        let seen = format!("turn {turn}, code {code:?}: {log}");
+        assert!(matches!(code, Some(1 | OVERFLOW | VIOLATION)), "{seen}");
+        tells_nothing(&log, &root);
+        let (ending, log, wanted) = if log.is_empty() {
+            let (next, log) = run(&root, "end");
+            assert_eq!(next, Some(0), "{seen}, then {next:?}: {log}");
             tells_nothing(&log, &root);
-            ("ended by Windows", log, "kind=interrupted")
-        }
-        _ => panic!("{code:?}: {log}"),
-    };
-    println!("foreign: {ending}");
-    assert!(log.contains(wanted), "{log}");
-    assert_eq!(log.lines().count(), 1, "{log}");
+            ("told at the next start", log, "kind=interrupted")
+        } else {
+            (
+                "noted at once",
+                log,
+                "kind=crash stage=Fault code=0xC00000FD",
+            )
+        };
+        println!("foreign, turn {turn}: {code:?}, {ending}");
+        assert!(log.contains(wanted), "{seen}, then: {log}");
+        assert_eq!(log.lines().count(), 1, "{seen}, then: {log}");
+    }
 }
 
 /// Elsewhere these errors are left out of the log, as the disk notes them.

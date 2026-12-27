@@ -330,7 +330,10 @@ fn the_next_start_notes_a_damaged_copy(base: &Path, root: &Path) {
     // lacks.
     let folder = std::path::absolute(base.join("frame-log")).unwrap();
     let _ = std::fs::remove_dir_all(&folder);
-    assert!(fast_log::start(&folder, "9.8.7"));
+    assert!(
+        fast_log::start(&folder, "9.8.7"),
+        "the log did not start: is this process elevated, or the folder not on a local disk?"
+    );
     // New content that waits to take the place of the vault, but is no vault.
     let damaged = root.join("vault.pending-9-0123456789abcdef.kdbx");
     std::fs::write(damaged, "not a vault").unwrap();
