@@ -11,7 +11,7 @@
 - 審查：全部程式碼到 `4b81c10` 為止，Fable 與 Gemini 都看完，沒有未處理的問題。紀錄在 [reviews/](reviews/)，最新的是 `fable-code-5.md` 與 `gemini-code-1-confirm.md`。
 - 錯誤日誌（原 PR 7）說明見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`；只收寫死的字與數字，不可加入任意文字，密碼打錯不記。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。
 - 日誌固定用 fast-common 的 `f40aa5c`，所以 fast-common 進 `main` 時要用 merge commit，不可 squash。
-- 日誌的差異：Fable 看完 `348c010` 到 `096dda7`，沒有高或中等的問題，低度意見的處理見 [fable-code-6.md](reviews/fable-code-6.md)。Gemini 看完 `348c010` 到 `94539ae`（訂閱版，請求型號 gemini-4-neon-medium，有收據）。@@AFTER@@
+- 日誌的差異：Fable 看完 `348c010` 到 `096dda7`，沒有高或中等的問題，低度意見的處理見 [fable-code-6.md](reviews/fable-code-6.md)。Gemini 看完 `348c010` 到 `94539ae`（訂閱版，請求型號 gemini-4-neon-medium，有收據）。之後的修正 Fable 已複查，**待 Gemini 審查**。
 
 ## 下一步
 

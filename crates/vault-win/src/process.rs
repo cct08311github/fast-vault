@@ -27,9 +27,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateThread, GetCurrentProcess, GetCurrentThreadId, INFINITE,
-    ProcessImageLoadPolicy, STACK_SIZE_PARAM_IS_A_RESERVATION, SetEvent,
-    SetProcessMitigationPolicy, SetProcessWorkingSetSize, Sleep, TerminateProcess,
-    WaitForSingleObject,
+    ProcessImageLoadPolicy, SetEvent, SetProcessMitigationPolicy, SetProcessWorkingSetSize, Sleep,
+    TerminateProcess, WaitForSingleObject,
 };
 
 use crate::disk::WinDisk;
@@ -103,28 +102,32 @@ fn end_in_time() -> io::Result<()> {
     if event.is_null() {
         return Err(io::Error::last_os_error());
     }
+    // Before the thread is there, so that it clears this only afterwards if
+    // its wait fails.
+    ENDS.store(event, Ordering::Relaxed);
     // SAFETY: the function takes the event, which stays as long as it runs.
     let thread = unsafe {
         CreateThread(
             null(),
-            // Every loaded DLL uses this stack as the thread starts. Only
-            // address space is reserved, which takes no memory.
-            256 << 10,
+            // Committed in advance, as at the time of an error there may be no
+            // memory for the stack to grow. The reserve is left at its default,
+            // as every loaded DLL uses this stack as the thread starts.
+            64 << 10,
             Some(end_after_a_while),
             event,
-            STACK_SIZE_PARAM_IS_A_RESERVATION,
+            0,
             null_mut(),
         )
     };
     if thread.is_null() {
         let error = io::Error::last_os_error();
+        ENDS.store(null_mut(), Ordering::Relaxed);
         // SAFETY: ours, and nobody else has it.
         unsafe { CloseHandle(event) };
         return Err(error);
     }
     // SAFETY: the thread goes on without its handle.
     unsafe { CloseHandle(thread) };
-    ENDS.store(event, Ordering::Relaxed);
     Ok(())
 }
 
@@ -180,7 +183,9 @@ pub fn start_log(root: &Path, version: &'static str) -> bool {
 /// or when it cannot be woken, nothing is noted: a write that hangs would leave
 /// an open vault in memory. Once `main` has returned, Windows has ended that
 /// thread, so an error then has no time limit, but the window and the vault are
-/// closed by then.
+/// closed by then. Nor is there a limit for an error in the thread that keeps
+/// the time, or before it has begun to wait; that is only while `protect` runs,
+/// when no vault is open yet.
 pub(crate) fn end_with(note: impl FnOnce()) -> ! {
     // SAFETY: no arguments, and it cannot fail.
     let own = unsafe { GetCurrentThreadId() };

@@ -54,7 +54,7 @@ fn child_that_crashes() {
     protect().unwrap();
     assert!(
         start_log(Path::new(&folder), "9.8.7"),
-        "the log refuses an elevated process: run the tests without elevation"
+        "the log did not start: is this process elevated, or the folder not on a local disk?"
     );
     match std::env::var(HOW).unwrap().as_str() {
         "panic" => panic!("while saving {SECRET}"),

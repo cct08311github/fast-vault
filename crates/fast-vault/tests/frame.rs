@@ -332,7 +332,7 @@ fn the_next_start_notes_a_damaged_copy(base: &Path, root: &Path) {
     let _ = std::fs::remove_dir_all(&folder);
     assert!(
         fast_log::start(&folder, "9.8.7"),
-        "the log refuses an elevated process: run the tests without elevation"
+        "the log did not start: is this process elevated, or the folder not on a local disk?"
     );
     // New content that waits to take the place of the vault, but is no vault.
     let damaged = root.join("vault.pending-9-0123456789abcdef.kdbx");

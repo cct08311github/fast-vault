@@ -74,6 +74,8 @@ jobs:
           if (-not $version.EndsWith($commit)) { throw "version $version does not name $commit" }
       # Names the calls that a log from this very build has in it (see log/SPEC.md of fast-common).
       # Code of a fork must not be offered for download in the name of this repository.
+      # A fork can change this file in its own pull request, so look for changes
+      # to .github before putting the label on.
       - if: env.RELEASE == 'true' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
