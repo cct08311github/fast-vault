@@ -3,6 +3,7 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
 pub mod app;
+pub mod by_hand;
 pub mod form;
 pub mod lanes;
 pub mod lent;

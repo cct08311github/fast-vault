@@ -111,6 +111,8 @@ fn follow<T>(f: impl FnOnce(&mut Frame, bool) -> T) -> Option<T> {
             frame.app.lock();
             locked = true;
         }
+        // Before what may copy something else.
+        frame.by_hand();
         let result = f(frame, locked);
         frame.refresh();
         (result, frame.app.take_wants())
@@ -302,19 +304,29 @@ impl Frame {
         }
     }
 
+    /// Tells the app what was copied in an edit control. True if there was
+    /// something.
+    fn by_hand(&mut self) -> bool {
+        if self.app.session.is_none() {
+            // Just locked: clearing the clipboard takes it from there.
+            return false;
+        }
+        let (copied, failed) = edit::take_copied();
+        let news = copied.is_some() || failed;
+        if copied.is_some() {
+            (self.copied, self.clearing) = (copied, None);
+            self.app.copied_by_hand();
+        }
+        if failed {
+            self.app.say(crate::words::NO_COPY);
+        }
+        news
+    }
+
     /// True if there is something new to show.
     fn tick(&mut self) -> bool {
-        let mut news = false;
         // First of all, or the time of the copy before would end this one's.
-        if let Some(copied) = edit::take_copied() {
-            (self.copied, self.clearing) = (Some(copied), None);
-            self.app.copied_by_hand();
-            news = true;
-        }
-        if edit::take_failed() {
-            self.app.say(crate::words::NO_COPY);
-            news = true;
-        }
+        let mut news = self.by_hand();
         news |= self.app.tick();
         if let Some(until) = self.clearing {
             self.clearing = None;
@@ -327,7 +339,7 @@ impl Frame {
     /// tick. True if it is given up.
     fn clear(&mut self, until: u64) -> bool {
         // What was copied last is what may be there.
-        if let Some(copied) = edit::take_copied() {
+        if let (Some(copied), _) = edit::take_copied() {
             self.copied = Some(copied);
         }
         let Some(copied) = &self.copied else {
@@ -439,8 +451,6 @@ fn fulfil(want: Want) {
     match want {
         Want::Copy(text) => match copy(raw(hwnd), &text) {
             Ok(copied) => {
-                edit::take_copied();
-                edit::take_failed();
                 with(|f| (f.copied, f.clearing) = (Some(copied), None));
             }
             Err(_) => {
