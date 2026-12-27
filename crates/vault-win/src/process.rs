@@ -97,7 +97,12 @@ fn no_reports_about_us() -> io::Result<()> {
 
 /// For errors that are not Rust's, such as in the extensions a file window
 /// loads. It is not asked when Windows itself ends the program at once.
-unsafe extern "system" fn end_quietly(_: *const EXCEPTION_POINTERS) -> i32 {
+unsafe extern "system" fn end_quietly(about: *const EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: Windows hands over valid structures, or none.
+    if let Some(record) = unsafe { about.as_ref().and_then(|a| a.ExceptionRecord.as_ref()) } {
+        // Its code and place only, nothing from the memory.
+        fast_log::faulted(record.ExceptionCode, record.ExceptionAddress as usize);
+    }
     die()
 }
 
@@ -106,13 +111,15 @@ unsafe extern "system" fn end_quietly(_: *const EXCEPTION_POINTERS) -> i32 {
 fn no_crash_dumps() -> io::Result<()> {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |about| {
-        // The words may quote what was being worked on.
+        // The place in the source, and the words nowhere: they may quote what
+        // was being worked on.
+        fast_log::panicked(about.location());
         if cfg!(debug_assertions) {
             before(about);
         }
         die();
     }));
-    // SAFETY: the function ends the program and touches nothing.
+    // SAFETY: the function notes the error and ends the program.
     unsafe { SetUnhandledExceptionFilter(Some(end_quietly)) };
     // SAFETY: flags only.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };

@@ -6,6 +6,7 @@
 
 ## 現況
 
+- **錯誤日誌**（2026-12-27，分支 `claude/project-thread-pj7jzu`，PR 目標是工作分支）：見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`。用 fast-common 的 `fast-log`（固定用 `aeecc28`，在它的 PR 13），格式與「不記什麼」見它的 `log/SPEC.md`。只有 `words::error`、`vault-win` 的磁碟與程序部分，以及視窗會寫；只收寫死的字與數字，不可加入任意文字。密碼打錯不記。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。Linux 測試通過；Fable 與 Gemini 都還沒審。
 - 還不能使用。視窗與它底下的部分都寫好了。280 項測試中，275 項平時執行，在 Linux 全過；其餘 5 項是互通測試，也通過。
 - Windows：提交 `8ab82d2` 的全部測試通過（執行 [51728817877](https://github.com/cct08311github/fast-vault/actions/runs/51728817877)），包括真正的視窗從建立保險箱、輸入、存檔、鎖定到重開後找回草稿；實際畫面看過，排版、中文與圖示正常。clippy 與正式版建置在 `e0f2163` 通過。
 - Gemini 審查：全部程式碼與設計第 9 節分十份看過一輪（提交 `3b56205`），屬實的都已修正，每一項的處理在 [reviews/gemini-code-1.md](reviews/gemini-code-1.md)。Gemini 複查完五份（提交 `a061265`），屬實的已修正，見 [reviews/gemini-code-1-recheck.md](reviews/gemini-code-1-recheck.md)；**其餘五份還沒複查，這次的修正也還沒複查**。具名對話都在 Mac mini，複查要在同一個對話進行。

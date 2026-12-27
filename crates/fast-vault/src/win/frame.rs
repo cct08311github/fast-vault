@@ -295,7 +295,8 @@ impl Frame {
             let drawn = self.renderer.draw(&target, &shapes);
             // A lost device: the next frame makes a new target.
             let ended = target.EndDraw(None, None);
-            if ended.is_err() {
+            if let Err(e) = &ended {
+                fast_log::error("Draw", e.code().0);
                 self.target = None;
             }
             drawn.and(ended)
@@ -682,7 +683,10 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 lock(hwnd);
             }
         }
-        WM_ENDSESSION if wparam.0 != 0 => last_words(),
+        WM_ENDSESSION if wparam.0 != 0 => {
+            last_words();
+            fast_log::end();
+        }
         WM_CLOSE => {
             follow(|f, _| f.app.quit());
             return LRESULT(0);

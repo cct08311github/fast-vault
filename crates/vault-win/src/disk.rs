@@ -50,20 +50,27 @@ fn occupied(e: &io::Error) -> bool {
     is(e, &codes)
 }
 
+#[track_caller]
 fn told(e: io::Error) -> DiskError {
     match e.kind() {
         _ if occupied(&e) => DiskError::Busy,
         _ if is(&e, &[ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]) => DiskError::AlreadyExists,
         io::ErrorKind::NotFound => DiskError::NotFound,
-        kind => DiskError::Other(kind),
+        kind => {
+            // The number of Windows goes no further than here.
+            fast_log::error("Disk", &e);
+            DiskError::Other(kind)
+        }
     }
 }
 
 /// Moving over or away a file that somebody has open is reported as "access
 /// denied", just like missing rights.
+#[track_caller]
 fn told_of_move(e: io::Error, paths: &[&Path]) -> DiskError {
     match is(&e, &[ERROR_ACCESS_DENIED]) {
         true if paths.iter().any(|p| refused(p)) => {
+            fast_log::error("Disk", &e);
             DiskError::Other(io::ErrorKind::PermissionDenied)
         }
         true => DiskError::Busy,

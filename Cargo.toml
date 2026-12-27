@@ -14,9 +14,12 @@ lto = true
 codegen-units = 1
 # A lane that fails must not leave the window waiting for it for ever.
 panic = "abort"
+# Only the lines, in a file of their own next to the program: with it the calls in the log can be named.
+debug = "line-tables-only"
 
 [workspace.dependencies]
 # Shared by the Fast tools.
+fast-log = { git = "https://github.com/cct08311github/fast-common", rev = "aeecc284a81ef37e4114999bf9bcb56b2d98cb98" }
 fast-look = { git = "https://github.com/cct08311github/fast-common", rev = "e427e46250297fc8c85bba638f40404439ce7be1" }
 fast-ui = { git = "https://github.com/cct08311github/fast-common", rev = "e427e46250297fc8c85bba638f40404439ce7be1" }
 vault-core = { path = "crates/vault-core" }

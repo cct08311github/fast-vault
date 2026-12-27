@@ -1,5 +1,6 @@
 //! What is said to the user, where it does not belong to one page.
 
+use fast_log::Cause;
 use time::OffsetDateTime;
 use vault_core::error::Error as VaultError;
 use vault_core::import::ImportError;
@@ -9,7 +10,12 @@ use vault_store::Error as FileError;
 use vault_store::disk::DiskError;
 use zeroize::Zeroizing;
 
+/// Whoever tells of an error notes it in the log as well (design 6.4).
+#[track_caller]
 pub fn error(e: &Error) -> String {
+    if let Some((stage, cause)) = unexpected(e) {
+        fast_log::error(stage, cause);
+    }
     match e {
         Error::Vault(e) => vault(e).into(),
         Error::Files(e) => file(e).into(),
@@ -20,6 +26,51 @@ pub fn error(e: &Error) -> String {
         Error::NotInPlace => "最近的內容還沒換上正式檔，請等「已儲存」之後再試。".into(),
         Error::Unread => "有一份較新的內容現在讀不出來，可能正被防毒或其他程式使用。請稍候再試；先開舊的那份，之後會多出兩份不同的內容要選。".into(),
         Error::RecoveryCode => "復原碼有誤，請照紙上再輸入一次。".into(),
+    }
+}
+
+/// What to note of an error: names that are written here, and never what it is
+/// about. A mistyped password or a wrong choice is none.
+fn unexpected(e: &Error) -> Option<(&'static str, Cause)> {
+    let vault = |name: &'static str| Some(("Vault", name.into()));
+    let files = |name: &'static str| Some(("Files", name.into()));
+    match e {
+        Error::Vault(e) => match e {
+            VaultError::NotKdbx
+            | VaultError::UnsupportedVersion { .. }
+            | VaultError::Unsupported(_)
+            | VaultError::WrongKeyOrDamaged
+            | VaultError::WrongPassword
+            | VaultError::Placeholder => None,
+            VaultError::HeaderDamaged => vault("HeaderDamaged"),
+            VaultError::KdfLimits => vault("KdfLimits"),
+            VaultError::Damaged(_) => vault("Damaged"),
+            VaultError::TooLarge => vault("TooLarge"),
+            VaultError::BadXml => vault("BadXml"),
+            VaultError::Random => vault("Random"),
+            VaultError::SelfCheck => vault("SelfCheck"),
+            VaultError::ReadOnly => vault("ReadOnly"),
+            VaultError::NotFound => vault("NotFound"),
+        },
+        Error::Files(e) => match e {
+            FileError::Disk(DiskError::Other(kind)) => Some(("Files", (*kind).into())),
+            FileError::Disk(DiskError::NotFound) => files("NotFound"),
+            FileError::Disk(DiskError::AlreadyExists) => files("AlreadyExists"),
+            FileError::Disk(DiskError::Busy) => files("Busy"),
+            FileError::Random => files("Random"),
+            FileError::TooLarge | FileError::Disk(DiskError::TooLarge) => files("TooLarge"),
+            FileError::Verify => files("Verify"),
+            FileError::NotCovered => files("NotCovered"),
+            FileError::Missing => files("Missing"),
+            FileError::NotRecorded => files("NotRecorded"),
+        },
+        Error::Unread => files("Unread"),
+        Error::SaveInProgress
+        | Error::NewPasswordFirst
+        | Error::WrongPassword
+        | Error::WeakPassword(_)
+        | Error::NotInPlace
+        | Error::RecoveryCode => None,
     }
 }
 

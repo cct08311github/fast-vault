@@ -389,6 +389,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast-log"
+version = "0.1.0"
+source = "git+https://github.com/cct08311github/fast-common?rev=aeecc284a81ef37e4114999bf9bcb56b2d98cb98#aeecc284a81ef37e4114999bf9bcb56b2d98cb98"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "fast-look"
 version = "0.1.0"
 source = "git+https://github.com/cct08311github/fast-common?rev=e427e46250297fc8c85bba638f40404439ce7be1#e427e46250297fc8c85bba638f40404439ce7be1"
@@ -407,6 +415,7 @@ dependencies = [
 name = "fast-vault"
 version = "0.1.0"
 dependencies = [
+ "fast-log",
  "fast-look",
  "fast-ui",
  "sha2",
@@ -1083,6 +1092,7 @@ dependencies = [
 name = "vault-win"
 version = "0.1.0"
 dependencies = [
+ "fast-log",
  "getrandom",
  "vault-core",
  "vault-flow",

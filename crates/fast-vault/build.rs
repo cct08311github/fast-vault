@@ -31,6 +31,8 @@ fn main() {
         args.push(format!("/MANIFESTINPUT:{}", manifest.display()));
         // Libraries come from System32 only, never from next to the program.
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        // Names the file with the symbols without the folder it was built in.
+        println!("cargo:rustc-link-arg-bins=/PDBALTPATH:%_PDB%");
     } else {
         // For trying things out on Linux, with MinGW and Wine.
         res.extend(resource(24, 1, &std::fs::read(manifest).unwrap()));
