@@ -5,7 +5,7 @@
 use std::io;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use vault_store::disk::Disk;
 use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
@@ -24,7 +24,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     SetDllDirectoryW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, ProcessImageLoadPolicy, SetProcessMitigationPolicy,
+    GetCurrentProcess, GetCurrentThreadId, ProcessImageLoadPolicy, SetProcessMitigationPolicy,
     SetProcessWorkingSetSize, TerminateProcess,
 };
 
@@ -38,8 +38,9 @@ const FOR_OTHERS: &str = "0x101001";
 const FOR_THE_OWNER: &str = "0x20000";
 /// No images from the network or from files of low integrity; System32 first.
 static IMAGES: u32 = 0b111;
-/// The program is ending because of an error.
-static ENDING: AtomicBool = AtomicBool::new(false);
+/// The thread that is ending the program because of an error, by the number
+/// Windows gave it; 0, which no thread has, while none is.
+static ENDING: AtomicU32 = AtomicU32::new(0);
 
 /// To be called first thing in `main`. Each step is tried even if another one
 /// failed; the first failure is returned.
@@ -107,23 +108,32 @@ pub fn start_log(root: &Path, version: &'static str) -> bool {
     WinDisk::new(root.into()).create_dir(root).is_ok() && fast_log::start(root, version)
 }
 
-/// Notes the error and ends the program. The end waits for one write to the
-/// local disk, and other threads go on until then. Another error meanwhile ends
-/// it at once. If that one is in another thread, the line may be missing as a whole,
-/// but it is never half written, as each line is one write; that is on purpose.
-/// A panic within the panic hook does not come through here: Rust aborts the
-/// program itself. The calls made there are ones that do not panic.
+/// Notes the error and ends the program. Only the first to come here notes;
+/// any later one, in another thread or in the same one, ends the program at
+/// once. The end waits for one write to the local disk, and other threads go on
+/// until then, so an error of theirs that they handle themselves changes
+/// nothing. One that nobody handles comes here as well; the line may then be
+/// missing as a whole, but it is never half written, as each line is one write;
+/// that is on purpose. A panic within the panic hook does not come here: Rust
+/// aborts the program itself. The calls made there are ones that do not panic.
 pub(crate) fn end_with(note: impl FnOnce()) -> ! {
-    if !ENDING.swap(true, Ordering::Relaxed) {
+    // SAFETY: no arguments, and it cannot fail.
+    let own = unsafe { GetCurrentThreadId() };
+    // Relaxed: the number is all that is shared.
+    let first = ENDING.compare_exchange(0, own, Ordering::Relaxed, Ordering::Relaxed);
+    if first.is_ok() {
         note();
     }
     die()
 }
 
 /// Asked about every error before anything else is, also about those within
-/// `end_quietly`, for which Windows does not ask that function again.
+/// `end_quietly`, for which Windows does not ask that function again. It ends
+/// the program only if the error is in the thread that is ending it: errors of
+/// other threads are left to whoever handles them.
 unsafe extern "system" fn end_at_once(_: *mut EXCEPTION_POINTERS) -> i32 {
-    if ENDING.load(Ordering::Relaxed) {
+    // SAFETY: no arguments, and it cannot fail.
+    if ENDING.load(Ordering::Relaxed) == unsafe { GetCurrentThreadId() } {
         die();
     }
     EXCEPTION_CONTINUE_SEARCH
@@ -155,7 +165,7 @@ fn no_crash_dumps() -> io::Result<()> {
             }
         });
     }));
-    // SAFETY: the function does nothing unless the program is ending.
+    // SAFETY: the function does nothing unless this thread is ending the program.
     let watched =
         ok(unsafe { !AddVectoredExceptionHandler(1, Some(end_at_once)).is_null() }.into());
     // SAFETY: the function notes the error and ends the program.
@@ -207,11 +217,20 @@ fn limit_access() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::Diagnostics::Debug::RaiseException;
+    use std::process::{Command, Output};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        EXCEPTION_CONTINUE_EXECUTION, RaiseException,
+    };
 
     const CHILD: &str = "FASTVAULT_TEST_NESTED";
     /// Says that the child got as far as its first error.
     const READY: &str = "protected, failing now";
+    /// Says that the first error was still being noted after the other one.
+    const WENT_ON: &str = "noting went on";
+    /// A code of our own, for an error that is handled.
+    const HANDLED: u32 = 0xE000_0001;
 
     /// Fails while it handles an error, as if the memory were damaged.
     unsafe extern "system" fn fails_again(_: *const EXCEPTION_POINTERS) -> i32 {
@@ -235,18 +254,75 @@ mod tests {
         unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
     }
 
-    #[test]
-    fn an_error_while_ending_ends_the_program_too() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "process::tests::child_that_fails_twice"])
+    /// Runs one of the tests above as a program of its own.
+    fn run(child: &str) -> Output {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("process::tests::{child}")])
             .arg("--nocapture")
             .env(CHILD, "1")
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn an_error_while_ending_ends_the_program_too() {
+        let out = run("child_that_fails_twice");
         // A child that failed before its error would give the same code.
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(said.contains(READY), "{out:?}");
         // What `die` gives, and not the code of the error.
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+    }
+
+    unsafe extern "system" fn handles_ours(about: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: Windows hands over valid structures.
+        let code = unsafe { (*(*about).ExceptionRecord).ExceptionCode };
+        match code == HANDLED as i32 {
+            true => EXCEPTION_CONTINUE_EXECUTION,
+            false => EXCEPTION_CONTINUE_SEARCH,
+        }
+    }
+
+    /// Takes as long to note the first error as another thread needs for one
+    /// of its own, which it handles.
+    unsafe extern "system" fn waits_for_another(_: *const EXCEPTION_POINTERS) -> i32 {
+        end_with(|| {
+            let (done, wait) = mpsc::channel();
+            std::thread::spawn(move || {
+                // SAFETY: no arguments are handed over, and it may go on.
+                unsafe { RaiseException(HANDLED, 0, 0, null()) };
+                let _ = done.send(());
+            });
+            // Never for long: the program has to end.
+            if wait.recv_timeout(Duration::from_secs(10)).is_ok() {
+                println!("{WENT_ON}");
+            }
+        })
+    }
+
+    /// Does nothing unless the test below starts it as a program of its own.
+    #[test]
+    fn child_with_an_error_handled_elsewhere() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        protect().unwrap();
+        // Last in line, so that `end_at_once` is asked before it.
+        // SAFETY: the function stays for as long as the program runs.
+        assert!(!unsafe { AddVectoredExceptionHandler(0, Some(handles_ours)) }.is_null());
+        // SAFETY: as above.
+        unsafe { SetUnhandledExceptionFilter(Some(waits_for_another)) };
+        println!("{READY}");
+        // SAFETY: none, this is the first error.
+        unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
+    }
+
+    #[test]
+    fn an_error_that_another_thread_handles_does_not_end_the_noting() {
+        let out = run("child_with_an_error_handled_elsewhere");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(READY), "{out:?}");
+        assert!(said.contains(WENT_ON), "{out:?}");
         assert_eq!(out.status.code(), Some(1), "{out:?}");
     }
 }

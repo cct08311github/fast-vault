@@ -27,6 +27,14 @@ pub fn note(e: &Error) {
     }
 }
 
+/// The same for a file of the vault itself that cannot be read.
+#[track_caller]
+pub fn note_own(e: &VaultError) {
+    if let Some((stage, cause)) = unexpected_own(e) {
+        fast_log::error(stage, cause);
+    }
+}
+
 /// The words alone, for pages, which are built anew again and again.
 pub fn describe(e: &Error) -> String {
     match e {
@@ -86,6 +94,18 @@ fn unexpected(e: &Error) -> Option<(&'static str, Cause)> {
         | Error::NotInPlace
         | Error::RecoveryCode => None,
     }
+}
+
+/// A file a person picked may well be of another kind; one of the vault's own
+/// may not.
+fn unexpected_own(e: &VaultError) -> Option<(&'static str, Cause)> {
+    let name = match e {
+        VaultError::NotKdbx => "NotKdbx",
+        VaultError::UnsupportedVersion { .. } => "UnsupportedVersion",
+        VaultError::Unsupported(_) => "Unsupported",
+        _ => return unexpected(&Error::Vault(*e)),
+    };
+    Some(("Vault", name.into()))
 }
 
 fn vault(e: &VaultError) -> &'static str {
@@ -274,6 +294,22 @@ mod tests {
         ] {
             assert_eq!(unexpected(&e), Some((stage, Cause::Name(name))), "{e:?}");
         }
+    }
+
+    #[test]
+    fn a_file_of_the_vault_that_is_of_another_kind_is_noted() {
+        let version = VaultError::UnsupportedVersion { major: 3, minor: 1 };
+        for (e, name) in [
+            (VaultError::NotKdbx, "NotKdbx"),
+            (version, "UnsupportedVersion"),
+            (VaultError::Unsupported("a key file"), "Unsupported"),
+        ] {
+            let wanted = Some(("Vault", Cause::Name(name)));
+            assert_eq!(unexpected_own(&e), wanted, "{e:?}");
+            // Picked to be imported, it is a wrong choice.
+            assert_eq!(unexpected(&Error::Vault(e)), None, "{e:?}");
+        }
+        assert_eq!(unexpected_own(&VaultError::WrongPassword), None);
     }
 
     #[test]

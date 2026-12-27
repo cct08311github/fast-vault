@@ -509,6 +509,6 @@ impl App {
 #[track_caller]
 pub(super) fn note_unreadable(copies: &[Copy]) {
     for e in copies.iter().filter_map(|c| c.head.as_ref().err()) {
-        words::note(&Error::Vault(*e));
+        words::note_own(e);
     }
 }
