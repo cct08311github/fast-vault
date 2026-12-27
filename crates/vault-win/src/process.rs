@@ -13,8 +13,8 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    EXCEPTION_POINTERS, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
-    SetUnhandledExceptionFilter,
+    AddVectoredExceptionHandler, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode, SetUnhandledExceptionFilter,
 };
 use windows_sys::Win32::System::ErrorReporting::{
     WER_FAULT_REPORTING_FLAG_NOHEAP, WerAddExcludedApplication, WerSetFlags,
@@ -116,6 +116,15 @@ fn end_with(note: impl FnOnce()) -> ! {
     die()
 }
 
+/// Asked about every error before anything else is, also about those within
+/// `end_quietly`, for which Windows does not ask that function again.
+unsafe extern "system" fn end_at_once(_: *mut EXCEPTION_POINTERS) -> i32 {
+    if ENDING.load(Ordering::Relaxed) {
+        die();
+    }
+    EXCEPTION_CONTINUE_SEARCH
+}
+
 /// For errors that are not Rust's, such as in the extensions a file window
 /// loads. It is not asked when Windows itself ends the program at once.
 unsafe extern "system" fn end_quietly(about: *const EXCEPTION_POINTERS) -> i32 {
@@ -142,13 +151,16 @@ fn no_crash_dumps() -> io::Result<()> {
             }
         });
     }));
+    // SAFETY: the function does nothing unless the program is ending.
+    let watched =
+        ok(unsafe { !AddVectoredExceptionHandler(1, Some(end_at_once)).is_null() }.into());
     // SAFETY: the function notes the error and ends the program.
     unsafe { SetUnhandledExceptionFilter(Some(end_quietly)) };
     // SAFETY: flags only.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     // SAFETY: flags only.
     match unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) } {
-        0 => Ok(()),
+        0 => watched,
         error => Err(io::Error::from_raw_os_error(error)),
     }
 }
