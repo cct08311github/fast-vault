@@ -26,6 +26,13 @@ unsafe extern "system" fn endless_thread(_: *mut std::ffi::c_void) -> u32 {
     endless(1) as u32
 }
 
+/// An access violation in such a thread.
+unsafe extern "system" fn faulting_thread(_: *mut std::ffi::c_void) -> u32 {
+    // SAFETY: none, this is the crash.
+    unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
+    0
+}
+
 /// Has Windows refuse the disk twice, once in a move and once elsewhere.
 fn refused_by_the_disk(root: &Path) {
     let disk = WinDisk::new(root.into());
@@ -61,11 +68,15 @@ fn child_that_crashes() {
         // SAFETY: none, this is the crash.
         "fault" => unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) },
         "overflow" => println!("{}", endless(1)),
-        "foreign" => {
+        how @ ("foreign" | "foreign-fault") => {
+            let start = match how {
+                "foreign" => endless_thread,
+                _ => faulting_thread,
+            };
             // SAFETY: the function takes nothing; the handle is not closed,
             // as the program ends.
             unsafe {
-                let thread = CreateThread(null(), 0, Some(endless_thread), null(), 0, &mut 0);
+                let thread = CreateThread(null(), 0, Some(start), null(), 0, &mut 0);
                 WaitForSingleObject(thread, INFINITE);
             }
         }
@@ -102,6 +113,7 @@ fn a_crash_leaves_its_place_and_no_contents() {
         ("panic", "kind=crash stage=Panic at="),
         ("fault", "kind=crash stage=Fault code=0xC0000005"),
         ("overflow", "kind=crash stage=Fault code=0xC00000FD"),
+        ("foreign-fault", "kind=crash stage=Fault code=0xC0000005"),
     ] {
         let root = folder(how);
         let (code, log) = run(&root, how);

@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::io;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use vault_store::disk::Disk;
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -45,8 +45,16 @@ static IMAGES: u32 = 0b111;
 /// Windows gave it; 0, which no thread has, while none is.
 static ENDING: AtomicU32 = AtomicU32::new(0);
 /// The event that tells the thread of `end_in_time` that the program is ending.
-/// Null while there is no such thread. Never closed.
+/// That thread sets it itself, so that it is null unless the thread runs and
+/// will wait. Never closed.
 static ENDS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+/// The event by which that thread says that it runs. Never closed.
+static BEGAN: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+/// The number of that thread, which cannot keep the time of its own errors;
+/// 0 until it runs.
+static TIMER: AtomicU32 = AtomicU32::new(0);
+/// Set by `no_more_notes`, and never unset.
+static NO_MORE: AtomicBool = AtomicBool::new(false);
 /// How long the line of an error may take, in milliseconds. A write to the
 /// local disk takes far less, and the memory holds an open vault meanwhile.
 const TIME_TO_NOTE: u32 = 2000;
@@ -94,17 +102,14 @@ fn room_for_locked_pages() -> io::Result<()> {
 }
 
 /// Makes the thread that ends the program if noting an error does not come to
-/// an end. Made in advance: at the time of an error there may be no memory.
+/// an end, and waits until it runs, though not longer than `TIME_TO_NOTE`.
+/// Made in advance: at the time of an error there may be no memory. Neither
+/// event is ever closed, as the thread may still use them after a time out.
 fn end_in_time() -> io::Result<()> {
-    // SAFETY: no name and no rights of its own; resets itself, not set, and no
-    // other program inherits it.
-    let event = unsafe { CreateEventW(null(), 0, 0, null()) };
-    if event.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // Before the thread is there, so that it clears this only afterwards if
-    // its wait fails.
-    ENDS.store(event, Ordering::Relaxed);
+    let event = new_event()?;
+    let began = new_event()?;
+    // Before the thread is there, which reads it.
+    BEGAN.store(began, Ordering::Relaxed);
     // SAFETY: the function takes the event, which stays as long as it runs.
     let thread = unsafe {
         CreateThread(
@@ -120,18 +125,47 @@ fn end_in_time() -> io::Result<()> {
         )
     };
     if thread.is_null() {
-        let error = io::Error::last_os_error();
-        // The event is left open, so that it is never closed in any case.
-        ENDS.store(null_mut(), Ordering::Relaxed);
-        return Err(error);
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: the thread goes on without its handle.
     unsafe { CloseHandle(thread) };
-    Ok(())
+    // SAFETY: the event is never closed.
+    match unsafe { WaitForSingleObject(began, TIME_TO_NOTE) } {
+        WAIT_OBJECT_0 => Ok(()),
+        _ => Err(io::ErrorKind::TimedOut.into()),
+    }
+}
+
+/// An event without a name and with no rights of its own, not set, which resets
+/// itself and which no other program inherits.
+fn new_event() -> io::Result<*mut c_void> {
+    // SAFETY: no pointers are handed over.
+    let event = unsafe { CreateEventW(null(), 0, 0, null()) };
+    match event.is_null() {
+        true => Err(io::Error::last_os_error()),
+        false => Ok(event),
+    }
+}
+
+/// After this, errors end the program at once and are not noted. To be called
+/// before `main` returns: Windows then ends the thread that keeps the time, and
+/// a note would have no limit. It holds also if that thread only begins later.
+pub fn no_more_notes() {
+    NO_MORE.store(true, Ordering::Relaxed);
 }
 
 /// Needs no memory and no lock, as any of them may be what is broken.
 unsafe extern "system" fn end_after_a_while(event: *mut c_void) -> u32 {
+    // Before `ENDS`, as an error of this thread must not count as timed.
+    // SAFETY: no arguments, and it cannot fail.
+    TIMER.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+    // The event keeps a signal that comes before the wait.
+    ENDS.store(event, Ordering::Relaxed);
+    let began = BEGAN.load(Ordering::Relaxed);
+    if !began.is_null() {
+        // SAFETY: never closed. If it fails, `end_in_time` times out.
+        unsafe { SetEvent(began) };
+    }
     // SAFETY: the event is never closed. A failed wait ends nothing, but no
     // later error is noted, as nothing keeps its time.
     if unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
@@ -178,27 +212,30 @@ pub fn start_log(root: &Path, version: &'static str) -> bool {
 /// comes here as well; the line may then be missing as a whole, but it is never
 /// half written, as each line is one write; that is on purpose. A panic within
 /// the panic hook does not come here: Rust aborts the program itself. The calls
-/// made there are ones that do not panic. Without the thread of `end_in_time`,
-/// or when it cannot be woken, nothing is noted: a write that hangs would leave
-/// an open vault in memory. Once `main` has returned, Windows has ended that
-/// thread, so an error then has no time limit, but the window and the vault are
-/// closed by then. Nor is there a limit for an error in the thread that keeps
-/// the time, or before it has begun to wait; that is usually only during the
-/// start, when no vault is open yet, but nothing waits for that thread to be
-/// ready, so this is not certain.
+/// made there are ones that do not panic. Nothing is noted unless `is_timed`.
 pub(crate) fn end_with(note: impl FnOnce()) -> ! {
     // SAFETY: no arguments, and it cannot fail.
     let own = unsafe { GetCurrentThreadId() };
     // Relaxed: the number is all that is shared.
     let first = ENDING.compare_exchange(0, own, Ordering::Relaxed, Ordering::Relaxed);
-    if first.is_ok() {
-        let ends = ENDS.load(Ordering::Relaxed);
-        // SAFETY: never closed.
-        if !ends.is_null() && unsafe { SetEvent(ends) } != 0 {
-            note();
-        }
+    if first.is_ok() && is_timed(own) {
+        note();
     }
     die()
+}
+
+/// Starts the time limit for the thread `own`, and says whether it runs; only
+/// then may an error be noted, as a write that hangs would leave an open vault
+/// in memory. It does not run while the thread of `end_in_time` starts, for an
+/// error of that thread itself, after `no_more_notes`, or if that thread cannot
+/// be woken.
+fn is_timed(own: u32) -> bool {
+    if NO_MORE.load(Ordering::Relaxed) || own == TIMER.load(Ordering::Relaxed) {
+        return false;
+    }
+    let ends = ENDS.load(Ordering::Relaxed);
+    // SAFETY: never closed.
+    !ends.is_null() && unsafe { SetEvent(ends) } != 0
 }
 
 /// Asked about every error before anything else is, also about those within
@@ -484,6 +521,8 @@ mod tests {
             return;
         }
         protect().unwrap();
+        // The thread that keeps the time runs by now.
+        assert!(!ENDS.load(Ordering::Relaxed).is_null());
         std::thread::sleep(Duration::from_millis(u64::from(TIME_TO_NOTE) + 1000));
         println!("{READY}");
     }
@@ -510,6 +549,50 @@ mod tests {
     #[test]
     fn without_a_time_limit_nothing_is_noted() {
         let out = run("child_without_the_time_limit");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(READY), "{out:?}");
+        assert!(!said.contains(NOTED), "{out:?}");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+    }
+
+    /// Does nothing unless the test below starts it as a program of its own.
+    #[test]
+    fn child_after_the_last_note() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        protect().unwrap();
+        no_more_notes();
+        println!("{READY}");
+        end_with(|| println!("{NOTED}"));
+    }
+
+    #[test]
+    fn after_no_more_notes_nothing_is_noted() {
+        let out = run("child_after_the_last_note");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(READY), "{out:?}");
+        assert!(!said.contains(NOTED), "{out:?}");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+    }
+
+    /// Does nothing unless the test below starts it as a program of its own.
+    #[test]
+    fn child_that_fails_in_the_timer() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        // As if this were the thread that keeps the time.
+        // SAFETY: no arguments, and it cannot fail.
+        TIMER.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+        ENDS.store(new_event().unwrap(), Ordering::Relaxed);
+        println!("{READY}");
+        end_with(|| println!("{NOTED}"));
+    }
+
+    #[test]
+    fn an_error_of_the_timer_is_not_noted() {
+        let out = run("child_that_fails_in_the_timer");
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(said.contains(READY), "{out:?}");
         assert!(!said.contains(NOTED), "{out:?}");
@@ -547,7 +630,6 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             return;
         }
-        ENDS.store(no_event(), Ordering::Relaxed);
         // SAFETY: Windows refuses a handle of nothing.
         assert_eq!(unsafe { end_after_a_while(no_event()) }, 0);
         assert!(ENDS.load(Ordering::Relaxed).is_null());

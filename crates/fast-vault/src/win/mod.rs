@@ -49,6 +49,8 @@ pub fn run() {
     }
     window();
     fast_log::end();
+    // Windows ends the thread that limits the time of a note once `main` returns.
+    vault_win::process::no_more_notes();
 }
 
 fn window() {

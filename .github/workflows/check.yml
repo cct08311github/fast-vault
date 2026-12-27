@@ -29,6 +29,7 @@ jobs:
       # result of merging it into its target, so a build for a release is run
       # again on main, with workflow_dispatch.
       FASTVAULT_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+      BUILT_FROM: ${{ github.ref == 'refs/heads/main' && 'main' || 'branch' }}
       ONLY_WINDOW: ${{ github.event.label.name == 'check-window' }}
       RELEASE: ${{ github.event_name == 'workflow_dispatch' || github.event.label.name == 'check-release' }}
     steps:
@@ -79,8 +80,9 @@ jobs:
       - if: env.RELEASE == 'true' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          # Any branch can be built by hand, so the name carries the commit.
-          name: symbols-${{ env.FASTVAULT_COMMIT }}
+          # Any branch can be built by hand, so the name says where from and
+          # which commit. Only a build from main may be released.
+          name: symbols-${{ env.BUILT_FROM }}-${{ env.FASTVAULT_COMMIT }}
           path: |
             target/release/fast-vault.exe
             target/release/fast_vault.pdb
@@ -103,8 +105,9 @@ jobs:
       - if: env.RELEASE == 'true' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          # Any branch can be built by hand, so the name carries the commit.
-          name: FastVault-trial-${{ env.FASTVAULT_COMMIT }}
+          # Any branch can be built by hand, so the name says where from and
+          # which commit. Only a build from main may be released.
+          name: FastVault-trial-${{ env.BUILT_FROM }}-${{ env.FASTVAULT_COMMIT }}
           path: target/trial
           if-no-files-found: error
           retention-days: 30
