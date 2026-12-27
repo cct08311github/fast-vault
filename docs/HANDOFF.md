@@ -1,28 +1,28 @@
 # FastVault 交接
 
-**接力棒：** 進行中（Claude，2026-12-27 台灣時間）。工作分支：claude/project-thread-o4c3qq；補 Fable 審查在 claude/project-thread-s6z9d0。
+**接力棒：** 可接手（主責 Claude）。工作分支：claude/project-thread-o4c3qq。
 
-最後更新：2026-12-27 22:05，Claude。
+最後更新：2026-12-27 22:50，Claude。
 
 ## 現況
 
-- 功能都寫好了，還沒有發佈，也還沒給使用者測試。逐項的完成情形與設計差異在 [progress.md](progress.md)。
-- 測試：含錯誤日誌的 `ab7b05f` 在 Windows `check-release` 318 項全過，試用檔 `FastVault-trial` 與 `symbols` 都已產生（執行 [52114510788](https://github.com/cct08311github/fast-vault/actions/runs/52114510788)）。之後的修改以 Actions 最新一次 Check 為準；試用檔的內容資訊與日誌都有建置的提交編號，找 `symbols` 時對照它。Linux 290 項通過。`cargo deny check` 通過。互通 5 項最近一次通過是在 `4b81c10`；Wine 視窗測試不含日誌那一段（Wine 的程序都算提高權限，日誌會拒絕）。
-- 審查：全部程式碼到 `4b81c10` 為止，Fable 與 Gemini 都看完，沒有未處理的問題。紀錄在 [reviews/](reviews/)，最新的是 `fable-code-5.md` 與 `gemini-code-1-confirm.md`。
+- 功能都寫好了，還沒有發佈。測試版（`94539ae`）已交給使用者測試；之後只改了當機日誌的罕見情況，不必換。逐項的完成情形與設計差異在 [progress.md](progress.md)。
+- 測試：`62f56f9` 在 Windows 的正式版檢查 326 項全過（執行 [52122224768](https://github.com/cct08311github/fast-vault/actions/runs/52122224768)），附 `FastVault-trial` 與 `symbols`；之後只改文件。試用檔的內容資訊與日誌都有建置的提交編號，找 `symbols` 時對照它。Linux 290 項通過。`cargo deny check` 通過。互通 5 項最近一次通過是在 `4b81c10`；Wine 視窗測試不含日誌那一段（Wine 的程序都算提高權限，日誌會拒絕）。
+- 審查：全部程式碼到 `4b81c10` 為止，Fable 與 Gemini 都看完，沒有未處理的問題。紀錄在 [reviews/](reviews/)，最新的是 `fable-code-6.md` 與 `gemini-code-1-confirm.md`。
 - 錯誤日誌（原 PR 7）說明見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`；只收寫死的字與數字，不可加入任意文字，密碼打錯不記。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。
 - 日誌固定用 fast-common 的 `f40aa5c`，所以 fast-common 進 `main` 時要用 merge commit，不可 squash。
-- 日誌的差異：Fable 看完 `348c010` 到 `096dda7`，沒有高或中等的問題，低度意見的處理見 [fable-code-6.md](reviews/fable-code-6.md)。Gemini 看完 `348c010` 到 `94539ae`（訂閱版，請求型號 gemini-4-neon-medium，有收據）。之後的修正 Fable 已複查，**待 Gemini 審查**。
+- 日誌的差異：Fable 看完 `348c010` 到 `096dda7`，沒有高或中等的問題，低度意見的處理見 [fable-code-6.md](reviews/fable-code-6.md)。Gemini 看完 `348c010` 到 `94539ae`（訂閱版，請求型號 gemini-4-neon-medium，有收據）。之後的修正 Fable 已複查，**待 Gemini 審查**（`94539ae` 到 `62f56f9`）。
 
 ## 下一步
 
-1. 真機檢查，只用虛構資料：
+1. 使用者正在測試，問題修好後再審那段差異。工作上的密碼能不能放進來也在測試清單裡問了。
+2. 真機檢查，只用虛構資料：
    - 鎖定後取完整傾印，以 UTF-8 與 UTF-16 都搜不到主密碼與項目密碼；解鎖時的傾印先搜得到，證明搜尋有效。
    - Win+L、中斷遠端連線與閒置都會鎖定。輸入框複製後馬上鎖定、輸入框複製後馬上按複製按鈕，內容都按時清除，剪貼簿歷程記錄沒有留下。這段串接沒有自動測試。
    - 第二位置放在 exFAT 與不同帳號的網路共用：逐位元組相同，拿走再接上會補齊。
    - 故意讓記憶體配置失敗，確認沒有留下傾印（這時程式不經過自己的當機處理）。
    - `fuzz.exe` 跑 24 小時（`FASTVAULT_FUZZ=86400`）。
    - 存檔中斷電 20 次。這要使用者另外同意。
-2. 請使用者測試一次：給下載連結與短清單，並問工作上的密碼能不能放進來。
 3. 正式發佈前，之後改過的程式要由 Fable 與 Gemini 各看差異，而且要使用者同意。貼標籤的檢查只建置分支本身，所以發佈用的建置要在合併後的 `main` 上以 `workflow_dispatch` 執行。發佈那一次的 `symbols` 要長期保存（GitHub 只留 90 天），否則日後讀不懂日誌的 `frames`。
 
 第 9 節（供應密碼給其他程式）不可動工，1.0 不含。
