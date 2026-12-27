@@ -56,12 +56,13 @@ const TIME_TO_NOTE: u32 = 2000;
 /// failed; the first failure is returned.
 pub fn protect() -> io::Result<()> {
     let steps = [
+        // First, so that the time of every later error has its limit.
+        end_in_time(),
         load_only_from_safe_places(),
         no_crash_dumps(),
         no_reports_about_us(),
         limit_access(),
         room_for_locked_pages(),
-        end_in_time(),
     ];
     steps.into_iter().collect()
 }
@@ -170,7 +171,8 @@ pub fn start_log(root: &Path, version: &'static str) -> bool {
 /// here as well; the line may then be missing as a whole, but it is never half
 /// written, as each line is one write; that is on purpose. A panic within the
 /// panic hook does not come here: Rust aborts the program itself. The calls
-/// made there are ones that do not panic.
+/// made there are ones that do not panic. Without the thread of `end_in_time`
+/// nothing is noted: a write that hangs would leave an open vault in memory.
 pub(crate) fn end_with(note: impl FnOnce()) -> ! {
     // SAFETY: no arguments, and it cannot fail.
     let own = unsafe { GetCurrentThreadId() };
@@ -181,8 +183,8 @@ pub(crate) fn end_with(note: impl FnOnce()) -> ! {
         if !ends.is_null() {
             // SAFETY: never closed.
             unsafe { SetEvent(ends) };
+            note();
         }
-        note();
     }
     die()
 }
@@ -291,6 +293,8 @@ mod tests {
     const WENT_ON: &str = "noting went on";
     /// A code of our own, for an error that is handled.
     const HANDLED: u32 = 0xE000_0001;
+    /// Says that an error was noted.
+    const NOTED: &str = "the note ran";
 
     /// Fails while it handles an error, as if the memory were damaged.
     unsafe extern "system" fn fails_again(_: *const EXCEPTION_POINTERS) -> i32 {
@@ -426,5 +430,25 @@ mod tests {
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(said.contains(READY), "{out:?}");
         assert_eq!(out.status.code(), Some(0), "{out:?}");
+    }
+
+    /// Does nothing unless the test below starts it as a program of its own.
+    #[test]
+    fn child_without_the_time_limit() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        // No `protect`, so there is no thread that keeps the time.
+        println!("{READY}");
+        end_with(|| println!("{NOTED}"));
+    }
+
+    #[test]
+    fn without_a_time_limit_nothing_is_noted() {
+        let out = run("child_without_the_time_limit");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(READY), "{out:?}");
+        assert!(!said.contains(NOTED), "{out:?}");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
     }
 }

@@ -24,12 +24,15 @@ jobs:
     timeout-minutes: 30
     env:
       # Names the build in the log and in the properties of the program.
-      FASTVAULT_COMMIT: ${{ github.sha }}
+      # On a label run github.sha is a merge commit that is not kept, so the
+      # head of the pull request is built and named.
+      FASTVAULT_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
       ONLY_WINDOW: ${{ github.event.label.name == 'check-window' }}
       RELEASE: ${{ github.event_name == 'workflow_dispatch' || github.event.label.name == 'check-release' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - if: env.RELEASE == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
