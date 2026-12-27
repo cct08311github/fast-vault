@@ -134,6 +134,18 @@ pub fn parts(app: &App) -> Vec<Part> {
             ]),
         ],
     };
+    if !app.drafts_written && !matches!(app.screen, Screen::Main) {
+        parts.insert(
+            1,
+            card(
+                CardKind::Warning,
+                "有一筆草稿還沒寫入磁碟",
+                "程式會繼續重試，寫完之前請不要關機。",
+                "",
+                Vec::new(),
+            ),
+        );
+    }
     if let Some(problem) = &app.problem {
         let at = 1.min(parts.len());
         parts.insert(
@@ -220,15 +232,6 @@ fn costly(kdf: &KdfParams) -> Option<Part> {
 
 fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: bool) -> Vec<Part> {
     let mut parts = vec![title("FastVault")];
-    if !app.drafts_written {
-        parts.push(card(
-            CardKind::Warning,
-            "有一筆草稿還沒寫入磁碟",
-            "程式會繼續重試，寫完之前請不要關機。",
-            "",
-            Vec::new(),
-        ));
-    }
     if choose && pick.is_none() {
         parts.push(text(
             "請選擇要打開哪一份。沒選的不會刪除，會移進備份資料夾，之後還能再打開。",
@@ -716,7 +719,7 @@ fn other(
         parts.push(text("請輸入這份檔案當時的主密碼。"));
         parts.push(P::Input(Slot::Password));
         parts.push(P::Buttons(vec![
-            act(Act::OpenOther, "開啟", B::Primary),
+            act(Act::OpenOther, "開啟", B::Primary).disabled(app.busy.is_some()),
             act(Act::Back, "返回", B::Normal),
         ]));
         return parts;

@@ -625,6 +625,46 @@ fn a_late_rewrite_does_not_cost_the_older_draft() {
     assert_eq!((session.drafts().count(), other.len()), (2, 0));
 }
 
+/// The password is changed twice, and the disk is full at the first of them.
+#[test]
+fn a_draft_follows_the_last_of_two_new_passwords() {
+    const THREE: &str = "a third password for this vault";
+    let d = disk();
+    let (mut desk, session, id) = start(&d);
+    let mut drafts = DraftBox::new(desk.files());
+    let mine = draft(&session, id, "mine");
+    let bytes = session.lock(Some(&mine), w!()).unwrap().unwrap();
+    drafts.put(bytes, Replaces::Nothing).unwrap();
+    desk.lock();
+    let mut session = unlock(&mut desk, ONE);
+    load(&mut drafts, &mut session, ONE).unwrap();
+    for (n, (old, new)) in [(ONE, TWO), (TWO, THREE)].into_iter().enumerate() {
+        let kdf = kdf(n as u8 + 2);
+        let changed = session.with_new_password(Some(old), new, kdf, w!());
+        let (_, after) = save(&mut desk, &mut session, &changed.unwrap());
+        let After::Done(again) = after else {
+            panic!("not saved");
+        };
+        assert_eq!(again.len(), 1);
+        d.set_full(new == TWO);
+        for (old, bytes) in again {
+            assert_eq!(
+                drafts.put(bytes, Replaces::Same(old)).is_some(),
+                new == THREE
+            );
+        }
+        d.set_full(false);
+    }
+    assert!(drafts.retry());
+    drafts.tidy();
+    drafts.lock();
+    desk.lock();
+
+    let mut session = unlock(&mut desk, THREE);
+    assert_eq!(load(&mut drafts, &mut session, THREE), Ok(vec![]));
+    assert_eq!(session.drafts().count(), 1);
+}
+
 /// Two drafts from before two changes of password, opened one after the other.
 #[test]
 fn drafts_of_two_old_passwords_are_open_together() {
@@ -834,6 +874,17 @@ fn a_code_on_paper_works_even_if_it_was_never_confirmed() {
     let copies = ready(&mut desk);
     assert_eq!(*by_code(&desk, &copies, &third).unwrap(), ONE);
     assert!(by_code(&desk, &copies, &printed.code).is_err());
+}
+
+#[test]
+fn a_code_from_before_a_new_password_cannot_be_confirmed_after_it() {
+    let d = disk();
+    let (mut desk, mut session, _) = start(&d);
+    let code = code_at(&desk, &session, ONE, NOW).unwrap();
+    let changed = session.with_new_password(Some(ONE), TWO, kdf(2), w!());
+    saved(&mut desk, &mut session, &changed.unwrap());
+    let end = &code.code[code.code.len() - 9..];
+    assert!(code.confirm(&session, end, NOW).is_err());
 }
 
 #[test]

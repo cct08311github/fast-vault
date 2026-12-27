@@ -226,7 +226,8 @@ impl Vault {
         }
         let mut vault = self.clone();
         let revision = self.revision().max(self.seen);
-        let revision = revision.checked_add(1).ok_or(Error::SelfCheck)?;
+        let next = revision.checked_add(1).filter(|r| *r <= MAX_REVISION);
+        let revision = next.ok_or(Error::SelfCheck)?;
         vault.db.set_revision(revision, now)?;
         vault.db.touch_items(now)?;
         vault.seen = revision;

@@ -74,7 +74,15 @@ impl Vault {
             db.put(REPLACES, name, now)?;
         }
         // Locking must not lose an edit over a character no file can hold.
-        let fields: Vec<DraftField> = draft.fields.iter().map(DraftField::storable).collect();
+        let mut fields: Vec<DraftField> = Vec::with_capacity(draft.fields.len());
+        for field in &draft.fields {
+            let mut field = field.storable();
+            // Without it, its name may be that of another.
+            while fields.iter().any(|f| f.name == field.name) {
+                field.name.push('_');
+            }
+            fields.push(field);
+        }
         let edits: Vec<FieldEdit> = fields.iter().map(DraftField::edit).collect();
         db.add_entry(&draft.group, &draft.entry, &edits, now)?;
         let bytes = db.write(self.key(), rng)?;
