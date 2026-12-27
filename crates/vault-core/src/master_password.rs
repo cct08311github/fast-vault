@@ -47,9 +47,14 @@ pub fn generate(rng: &mut dyn Random) -> Result<Zeroizing<String>, Error> {
     Ok(password)
 }
 
+/// Whether there is something in it that nobody would see or could type.
+pub fn has_unseen(text: &str) -> bool {
+    text.contains(is_unseen)
+}
+
 /// Whether a password the user chose is strong enough, and can be typed again.
 pub fn check_new(password: &str) -> Result<(), WeakPassword> {
-    if password.contains(is_unseen) {
+    if has_unseen(password) {
         return Err(WeakPassword::Unseen);
     }
     if password.chars().count() < MIN_CHARS {

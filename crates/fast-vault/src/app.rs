@@ -805,11 +805,16 @@ impl App {
             _ => Replaces::Nothing,
         };
         self.tell(Job::Draft(DraftJob::Lock));
-        if let Some(session) = self.session.take()
-            && let Ok(Some(bytes)) = session.lock(draft.as_ref(), world!(self))
-        {
-            self.drafts_written = false;
-            self.job(Job::Draft(DraftJob::Put { bytes, replaces }));
+        let mut lost = false;
+        if let Some(session) = self.session.take() {
+            match session.lock(draft.as_ref(), world!(self)) {
+                Ok(Some(bytes)) => {
+                    self.drafts_written = false;
+                    self.job(Job::Draft(DraftJob::Put { bytes, replaces }));
+                }
+                Ok(None) => {}
+                Err(_) => lost = true,
+            }
         }
         self.saving = None;
         self.wants.push(Want::ClearCopy);
@@ -837,6 +842,9 @@ impl App {
         self.tell(Job::File(FileJob::Lock));
         self.look(false);
         self.open();
+        if lost {
+            self.problem = Some("編輯中的內容沒能存成草稿，解鎖後請重新輸入。".into());
+        }
     }
 
     /// Lock, finish what is under way, and go.

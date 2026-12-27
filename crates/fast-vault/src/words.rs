@@ -9,6 +9,8 @@ use vault_store::Error as FileError;
 use vault_store::disk::DiskError;
 use zeroize::Zeroizing;
 
+pub const NO_COPY: &str = "剪貼簿正被其他程式使用，沒有複製";
+
 pub fn error(e: &Error) -> String {
     match e {
         Error::Vault(e) => vault(e).into(),

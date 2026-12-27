@@ -295,20 +295,26 @@ fn detect(bytes: &[u8]) -> (bool, Decoded) {
         [0xef, 0xbb, 0xbf, ..] => return sure(Encoding::Utf8),
         [0xff, 0xfe, ..] => return sure(Encoding::Utf16Le),
         [0xfe, 0xff, ..] => return sure(Encoding::Utf16Be),
-        // A CSV starts with ASCII, so a zero byte gives UTF-16 away.
-        [a, 0, ..] if *a != 0 => return sure(Encoding::Utf16Le),
-        [0, b, ..] if *b != 0 => return sure(Encoding::Utf16Be),
+        // A CSV mostly starts with ASCII, so a zero byte gives UTF-16 away. Some
+        // Chinese characters have one too, on the other side.
+        [a, 0, ..] if *a != 0 => return (true, with(Encoding::Utf16Le)),
+        [0, b, ..] if *b != 0 => return (true, with(Encoding::Utf16Be)),
         _ => {}
     }
-    let (big5, gb) = (with(Encoding::Big5), with(Encoding::Gb18030));
+    let both = || (with(Encoding::Big5), with(Encoding::Gb18030));
     if let Ok(text) = std::str::from_utf8(bytes) {
         // Some common words of GB2312 are also valid UTF-8, of two bytes for
         // each letter. A longer one hardly ever comes about by chance.
         let short = !text.is_ascii() && text.chars().all(|c| c.len_utf8() < 3);
-        let either = short && (big5.1.is_ok() || gb.1.is_ok());
+        let (big5, gb) = if short {
+            both()
+        } else {
+            return sure(Encoding::Utf8);
+        };
+        let either = big5.1.is_ok() || gb.1.is_ok();
         return (either, with(Encoding::Utf8));
     }
-    match (big5, gb) {
+    match both() {
         // Both can often read the same bytes.
         (big5 @ (_, Ok(_)), gb @ (_, Ok(_))) => {
             (true, if looks_like_big5(bytes) { big5 } else { gb })

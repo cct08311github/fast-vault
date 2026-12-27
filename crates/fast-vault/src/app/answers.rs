@@ -409,7 +409,18 @@ impl App {
     pub(super) fn then(&mut self, then: Then, in_place: bool) {
         match then {
             Then::Nothing | Then::Said(_) => {}
-            Then::Leave(_) => self.go(Page::Entry),
+            Then::Leave(_) => {
+                let gone = |id: &Id| {
+                    let groups = self.vault().map(Vault::groups).unwrap_or_default();
+                    groups.iter().any(|g| g.id == *id && g.in_bin)
+                };
+                // The list showed the group that was just put into the bin.
+                if matches!(&self.page, Page::Group(id) if self.group == Some(*id) && gone(id)) {
+                    self.group = None;
+                    self.relist();
+                }
+                self.go(Page::Entry);
+            }
             Then::Group { id, into } => {
                 match &mut self.page {
                     Page::Edit(editor) if into => editor.group = id,
