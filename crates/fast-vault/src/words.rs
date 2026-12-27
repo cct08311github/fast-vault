@@ -15,9 +15,20 @@ pub const NO_COPY: &str = "剪貼簿正被其他程式使用，沒有複製";
 /// Whoever tells of an error notes it in the log as well (design 6.4).
 #[track_caller]
 pub fn error(e: &Error) -> String {
+    note(e);
+    describe(e)
+}
+
+/// For an error that a page shows: once, when it arrives.
+#[track_caller]
+pub fn note(e: &Error) {
     if let Some((stage, cause)) = unexpected(e) {
         fast_log::error(stage, cause);
     }
+}
+
+/// The words alone, for pages, which are built anew again and again.
+pub fn describe(e: &Error) -> String {
     match e {
         Error::Vault(e) => vault(e).into(),
         Error::Files(e) => file(e).into(),
@@ -55,7 +66,8 @@ fn unexpected(e: &Error) -> Option<(&'static str, Cause)> {
             VaultError::NotFound => vault("NotFound"),
         },
         Error::Files(e) => match e {
-            FileError::Disk(DiskError::Other(kind)) => Some(("Files", (*kind).into())),
+            // Noted where it happened, with the number of Windows.
+            FileError::Disk(DiskError::Other(_)) => None,
             FileError::Disk(DiskError::NotFound) => files("NotFound"),
             FileError::Disk(DiskError::AlreadyExists) => files("AlreadyExists"),
             FileError::Disk(DiskError::Busy) => files("Busy"),
@@ -228,6 +240,40 @@ mod tests {
         };
         assert_eq!(lines("-"), ["AB-CD-EF-", "GH-IJ-KL-", "MN"]);
         assert_eq!(lines(" - "), ["AB - CD - EF -", "GH - IJ - KL -", "MN"]);
+    }
+
+    #[test]
+    fn a_wrong_choice_is_not_noted() {
+        for e in [
+            Error::WrongPassword,
+            Error::WeakPassword(WeakPassword::Unseen),
+            Error::WeakPassword(WeakPassword::TooShort),
+            Error::WeakPassword(WeakPassword::TooGuessable),
+            Error::RecoveryCode,
+            Error::Vault(VaultError::WrongPassword),
+            Error::Vault(VaultError::WrongKeyOrDamaged),
+            // The disk has noted it already.
+            Error::Files(FileError::Disk(DiskError::Other(
+                std::io::ErrorKind::PermissionDenied,
+            ))),
+        ] {
+            assert_eq!(unexpected(&e), None, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn a_real_error_is_noted_by_name() {
+        for (e, stage, name) in [
+            (Error::Vault(VaultError::Damaged("")), "Vault", "Damaged"),
+            (Error::Files(FileError::Verify), "Files", "Verify"),
+            (
+                Error::Files(FileError::Disk(DiskError::Busy)),
+                "Files",
+                "Busy",
+            ),
+        ] {
+            assert_eq!(unexpected(&e), Some((stage, Cause::Name(name))), "{e:?}");
+        }
     }
 
     #[test]

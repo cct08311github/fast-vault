@@ -263,6 +263,17 @@ impl Frame {
     }
 
     fn paint(&mut self) -> Result<()> {
+        let painted = self.draw();
+        // A lost device is to be expected, and the next frame mends it.
+        if let Err(e) = &painted
+            && e.code() != D2DERR_RECREATE_TARGET
+        {
+            fast_log::error("Draw", e.code().0);
+        }
+        painted
+    }
+
+    fn draw(&mut self) -> Result<()> {
         let (w, h) = self.pixels();
         let size = D2D_SIZE_U {
             width: w as u32,
@@ -295,13 +306,13 @@ impl Frame {
             let _ = target.Resize(&size);
             target.BeginDraw();
             let drawn = self.renderer.draw(&target, &shapes);
-            // A lost device: the next frame makes a new target.
+            // After a failure the next frame makes a new target.
             let ended = target.EndDraw(None, None);
-            if let Err(e) = &ended {
-                fast_log::error("Draw", e.code().0);
+            if ended.is_err() {
                 self.target = None;
             }
-            drawn.and(ended)
+            // A lost device goes before what it caused.
+            ended.and(drawn)
         }
     }
 

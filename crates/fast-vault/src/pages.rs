@@ -42,7 +42,7 @@ pub fn parts(app: &App) -> Vec<Part> {
                 Error::Unread => "較新的內容讀不到",
                 _ => "保險箱的資料夾讀不到",
             }),
-            text(words::error(e)),
+            text(words::describe(e)),
             P::Buttons(match e {
                 Error::Unread => vec![
                     act(Act::Look, "再試一次", B::Primary),
@@ -207,7 +207,7 @@ fn named(app: &App, copy: &Copy) -> (String, String) {
     let when = copy.saved_at.map(|t| words::minute(app.now.local(t)));
     let revision = copy.revision.map(|r| format!("第 {r} 版"));
     let detail = match &copy.head {
-        Err(e) => words::error(&vault_flow::Error::Vault(*e)),
+        Err(e) => words::describe(&vault_flow::Error::Vault(*e)),
         Ok(_) => [when.clone(), revision]
             .into_iter()
             .flatten()
@@ -261,7 +261,7 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
         parts.push(card(
             CardKind::Error,
             "正式檔打不開",
-            &words::error(&vault_flow::Error::Vault(*e)),
+            &words::describe(&vault_flow::Error::Vault(*e)),
             "原檔會改名保留，不會刪除。",
             vec![act(Act::Copies, "改用備份", B::Primary)],
         ));

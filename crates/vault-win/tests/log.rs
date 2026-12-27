@@ -1,6 +1,7 @@
 //! What a crash leaves behind: one line that says where, and none of what was
 //! being worked on.
 #![cfg(windows)]
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null;
@@ -86,6 +87,27 @@ fn a_crash_leaves_its_place_and_no_contents() {
     }
 }
 
+/// The SID of the current user, and those the rights of `path` are for. SIDs,
+/// as names go by the language of Windows.
+fn who(path: &Path) -> (String, BTreeSet<String>) {
+    let script = "$ErrorActionPreference = 'Stop'
+        [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $sid = [System.Security.Principal.SecurityIdentifier]
+        (Get-Acl -LiteralPath $env:FASTVAULT_TEST_ACL).GetAccessRules($true, $true, $sid) |
+            ForEach-Object { $_.IdentityReference.Value }";
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("FASTVAULT_TEST_ACL", path)
+        // One from a newer PowerShell around us would hide `Get-Acl`.
+        .env_remove("PSModulePath")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut lines = text.lines().map(str::to_owned);
+    (lines.next().unwrap(), lines.collect())
+}
+
 /// The log is there before the vault is.
 #[test]
 fn the_folder_is_private_when_the_log_makes_it() {
@@ -110,6 +132,9 @@ fn the_folder_is_private_when_the_log_makes_it() {
         let text = String::from_utf8_lossy(&out.stdout).replace(path.to_str().unwrap(), "");
         let entries: Vec<_> = text.lines().filter(|l| l.contains(":(")).collect();
         assert_eq!(entries.len(), 3, "{text}");
+        let (user, found) = who(&path);
+        let wanted = [user.as_str(), "S-1-5-18", "S-1-5-32-544"].map(str::to_owned);
+        assert_eq!(found, BTreeSet::from(wanted), "{text}");
         // What is in the folder takes its rights over from it alone.
         assert!(path != root || !text.contains("(I)"), "{text}");
     }

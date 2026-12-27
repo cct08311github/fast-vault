@@ -5,6 +5,9 @@ use super::*;
 impl App {
     pub(super) fn backups(&mut self, copies: vault_flow::Result<Vec<Copy>>) {
         self.busy = None;
+        if let Ok(copies) = &copies {
+            answers::note_unreadable(copies);
+        }
         match copies {
             Ok(copies) if matches!(self.screen, Screen::Main) => {
                 self.page = Page::Backups(Some(Arc::new(copies)));

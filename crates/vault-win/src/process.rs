@@ -107,9 +107,12 @@ pub fn start_log(root: &Path, version: &'static str) -> bool {
     WinDisk::new(root.into()).create_dir(root).is_ok() && fast_log::start(root, version)
 }
 
-/// Notes the error and ends the program. Whatever goes wrong meanwhile, here
-/// or in another thread, ends it at once.
-fn end_with(note: impl FnOnce()) -> ! {
+/// Notes the error and ends the program. Another error meanwhile ends it at
+/// once. If that one is in another thread, the line may be missing as a whole,
+/// but it is never half written, as each line is one write; that is on purpose.
+/// A panic within the panic hook does not come through here: Rust aborts the
+/// program itself. The calls made there are ones that do not panic.
+pub(crate) fn end_with(note: impl FnOnce()) -> ! {
     if !ENDING.swap(true, Ordering::Relaxed) {
         note();
     }
@@ -203,13 +206,18 @@ fn limit_access() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::RaiseException;
 
     const CHILD: &str = "FASTVAULT_TEST_NESTED";
+    /// Says that the child got as far as its first error.
+    const READY: &str = "protected, failing now";
 
     /// Fails while it handles an error, as if the memory were damaged.
     unsafe extern "system" fn fails_again(_: *const EXCEPTION_POINTERS) -> i32 {
-        // SAFETY: none, this is the second error.
-        unsafe { end_quietly(std::ptr::without_provenance(8)) }
+        end_with(|| {
+            // SAFETY: no arguments are handed over.
+            unsafe { RaiseException(0xC000_0005, 0, 0, null()) }
+        })
     }
 
     /// Does nothing unless the test below starts it as a program of its own.
@@ -221,6 +229,7 @@ mod tests {
         protect().unwrap();
         // SAFETY: the function stays for as long as the program runs.
         unsafe { SetUnhandledExceptionFilter(Some(fails_again)) };
+        println!("{READY}");
         // SAFETY: none, this is the first error.
         unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
     }
@@ -229,9 +238,13 @@ mod tests {
     fn an_error_while_ending_ends_the_program_too() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "process::tests::child_that_fails_twice"])
+            .arg("--nocapture")
             .env(CHILD, "1")
             .output()
             .unwrap();
+        // A child that failed before its error would give the same code.
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(READY), "{out:?}");
         // What `die` gives, and not the code of the error.
         assert_eq!(out.status.code(), Some(1), "{out:?}");
     }
