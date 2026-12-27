@@ -122,34 +122,40 @@ fn tells_nothing(log: &str, root: &Path) {
     assert!(!log.contains('\\'), "{log}");
 }
 
-/// A thread that is not Rust's has no stack set aside for when it runs out,
-/// so Windows may end the program before anything of ours runs. The next
-/// start then tells.
+/// A thread that is not Rust's has no stack set aside for when it runs out.
+/// The guard page is gone by then, so if handling the error uses up the little
+/// stack that is left, Windows sees an access violation, not another overflow
+/// (see `_resetstkoflw` in its documentation), and ends the program at once.
+/// The next start then tells. How much is left differs from run to run, so
+/// this is tried several times.
 #[test]
 fn a_full_stack_in_a_foreign_thread_is_told_now_or_at_the_next_start() {
     /// What Windows gives for a full stack.
     const OVERFLOW: i32 = 0xC000_00FD_u32 as i32;
-    let root = folder("foreign");
-    let (code, log) = run(&root, "foreign");
-    tells_nothing(&log, &root);
-    let (ending, log, wanted) = match code {
-        Some(1) => (
-            "noted at once",
-            log,
-            "kind=crash stage=Fault code=0xC00000FD",
-        ),
-        Some(OVERFLOW) => {
-            assert!(log.is_empty(), "{log}");
-            let (code, log) = run(&root, "end");
-            assert_eq!(code, Some(0));
+    /// What Windows gives for an access violation.
+    const VIOLATION: i32 = 0xC000_0005_u32 as i32;
+    for turn in 1..=10 {
+        let root = folder("foreign");
+        let (code, log) = run(&root, "foreign");
+        let seen = format!("turn {turn}, code {code:?}: {log}");
+        assert!(matches!(code, Some(1 | OVERFLOW | VIOLATION)), "{seen}");
+        tells_nothing(&log, &root);
+        let (ending, log, wanted) = if log.is_empty() {
+            let (next, log) = run(&root, "end");
+            assert_eq!(next, Some(0), "{seen}, then {next:?}: {log}");
             tells_nothing(&log, &root);
-            ("ended by Windows", log, "kind=interrupted")
-        }
-        _ => panic!("{code:?}: {log}"),
-    };
-    println!("foreign: {ending}");
-    assert!(log.contains(wanted), "{log}");
-    assert_eq!(log.lines().count(), 1, "{log}");
+            ("told at the next start", log, "kind=interrupted")
+        } else {
+            (
+                "noted at once",
+                log,
+                "kind=crash stage=Fault code=0xC00000FD",
+            )
+        };
+        println!("foreign, turn {turn}: {code:?}, {ending}");
+        assert!(log.contains(wanted), "{seen}, then: {log}");
+        assert_eq!(log.lines().count(), 1, "{seen}, then: {log}");
+    }
 }
 
 /// Elsewhere these errors are left out of the log, as the disk notes them.
