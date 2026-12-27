@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | 拿到保險箱檔或備份 | Argon2id 加上夠強的主密碼 | 主密碼太弱仍會被猜出。舊備份永遠用當時的主密碼就能開 |
 | 改動保險箱檔 | 每一塊都有 HMAC，先驗證再解密 | 可以刪除檔案，或換回舊檔（第 7.4 節） |
-| 電腦遺失、硬碟被拆走 | 保險箱檔已加密，睡眠前鎖定 | 鎖定前的記憶體內容可能已進分頁檔。BitLocker 才能補上，由公司決定 |
+| 電腦遺失、硬碟被拆走 | 保險箱檔已加密，睡眠前鎖定 | 鎖定前的記憶體內容可能已進分頁檔。BitLocker 才能補上，由電腦的管理者決定 |
 | 旁人走近沒鎖的電腦 | 自動鎖定；密碼預設遮住 | 自動鎖定前的幾分鐘 |
 | 同帳號的一般程式順手讀到 | 剪貼簿標記與清除、限制讀取記憶體、停用當機傾印 | 複製後到清除前，任何程式都讀得到剪貼簿。限制讀取記憶體有繞過的方法（第 6.3 節），只能擋住沒有刻意針對保險箱的程式 |
 | 惡意的匯入檔或保險箱檔 | 核心禁用 unsafe、大小與深度上限、持續丟異常資料測試 | 解析錯誤可能使程式結束，不應造成執行程式碼 |
@@ -631,7 +631,7 @@ FastRemote 目前把密碼用 Windows 帳號加密（DPAPI）存在自己的檔�
 4. 第 9 節單獨通過評審、第 9.7 節的試驗成立後，才和 FastRemote 配合。
 5. 正式版前由 Fable 與 Gemini 各自完整審查程式碼。
 
-使用前還要由使用者確認：公司已同意加密儲存主機密碼，但其他系統的密碼能否放進來，尚未確認。
+工作上的密碼能否放進來，由使用者依所屬單位的規定決定。
 
 ## 14. 依據
 
@@ -647,7 +647,7 @@ FastRemote 目前把密碼用 Windows 帳號加密（DPAPI）存在自己的檔�
 | `keepass` 的四個問題 | 讀 0.18.9 原始碼 |
 | 完整性等級預設不擋讀取、`GetLastInputInfo` 的時間格式 | 微軟文件：[Mandatory Integrity Control](https://learn.microsoft.com/windows/win32/secauthz/mandatory-integrity-control)、[LASTINPUTINFO](https://learn.microsoft.com/windows/win32/api/winuser/ns-winuser-lastinputinfo) |
 | 剪貼簿標記、管道權限、`ReplaceFileW` 的部分失敗 | 微軟文件：[Clipboard Formats](https://learn.microsoft.com/windows/win32/dataxchg/clipboard-formats#cloud-clipboard-and-clipboard-history-formats)、[Named Pipe Security](https://learn.microsoft.com/windows/win32/ipc/named-pipe-security-and-access-rights)、[ReplaceFileW](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-replacefilew) |
-| Argon2id 256 MiB 的時間 | `argon2` 0.6.0，4 核心雲端主機：t=3、p=4 為 0.28 秒。不是公司電腦的數字 |
+| Argon2id 256 MiB 的時間 | `argon2` 0.6.0，4 核心雲端主機：t=3、p=4 為 0.28 秒。不是目標電腦的數字 |
 | FastRemote 現有做法 | `fast-remote` commit 3448fb9 的 `Secrets.cs`、`Store.cs`、`Model.cs`、`Tabs.cs`、`SshTab.cs`、`RdpTab.cs`、`RdpProcess.cs`、`Program.cs`、`HostKeys.cs` |
 
 還沒確認的：Windows 上的 KeePassXC 2.8.0 圖形版，以及 KeePass 2、KeePassDX、Strongbox 等其他工具對我們欄位的處理。KeyCheck 不依賴它們的行為，但第 12 節只保證測過的版本。

@@ -2,7 +2,7 @@
 
 Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只改這裡，不要在 `CLAUDE.md` 另外寫規則。
 
-> 這是私人儲存庫，內容不可轉貼到公開的 fast-pdf、fast-common、fast-files、fast-edit。
+> **這是公開儲存庫。** 程式、提交、PR、測試輸出與文件任何人都看得到。不可出現公司名稱、個人資料、使用者電腦的細節或內部路徑，也不可寫出未修正的安全問題。
 
 離線密碼保險箱，採用公開的 KDBX 4 格式。Rust，在 `crates/` 下分五層：`vault-core`（格式與加密，不碰檔案）、`vault-store`（存檔與備份，不碰金鑰）、`vault-flow`（把前兩者接成流程）、`vault-win`（檔案權限、程序與剪貼簿的 Windows 部分）、`fast-vault`（視窗；`src/win` 以外都能在 Linux 測試）。設計的唯一版本是工作分支的 `docs/design.md`（第 5 版），程式進度是 `docs/progress.md`。
 
@@ -17,11 +17,11 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 - `cargo fmt --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace --no-fail-fast`。
 - 在 Linux 或 Mac 上另外檢查 Windows 的程式碼（免費）：`cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`。
 - 視窗測試先在 Linux 用 Wine 跑：`scripts/wine-test.sh`。
-- 真正的 Windows 檢查在 `.github/workflows/check.yml`。它要花錢，額度由四個私人儲存庫共用，所以只在 PR 加上標籤時才跑（已有就先拿掉再加）：`check-window` 只跑視窗測試，`check` 跑全部測試，`check-release` 再加 clippy 與正式版建置。
+- 真正的 Windows 檢查在 `.github/workflows/check.yml`。只在 PR 加上標籤時才跑（已有就先拿掉再加）：`check-window` 只跑視窗測試，`check` 跑全部測試，`check-release` 再加 clippy 與正式版建置。
 
 ## 這個儲存庫要注意的事
 
-- 節省 GitHub 額度：同一輪的修改收齊、本機與 Wine 都通過後才貼標籤；只改文件或檢查設定時不貼；連續兩次失敗就先在本機查原因。Wine 通過不能代替 Windows。發佈的那個提交一定要通過 `check-release`。
+- 同一輪的修改收齊、本機與 Wine 都通過後才貼標籤；只改文件或檢查設定時不貼；連續兩次失敗就先在本機查原因。Wine 通過不能代替 Windows。發佈的那個提交一定要通過 `check-release`。
 - **設計第 9 節（供應密碼給 FastRemote）不可動工，要重新設計並再評審。**
 - 密碼學運算用現成套件，不自創。`keepass` 套件只當測試對照。
 - FastVault 自己的資料只能放 KDBX 的 CustomData：KeePassXC 存檔會丟掉不認得的 XML 元素；合併資料庫時，連 Meta 的 CustomData 也可能整組移除（實測 2.7.6 命令列版）。
@@ -37,12 +37,13 @@ Claude 與 Codex 輪流開發，只靠儲存庫內容交接。對話、記憶與
 
 **接手**
 
-1. `git fetch origin`，切到上面寫的工作分支。分支裡還沒有 `AGENTS.md` 時，先合併 `origin/main`。
-2. 讀工作分支上的 `docs/HANDOFF.md`。它和 `main` 上的不同時，以工作分支為準。
-3. 看最上面的「接力棒」：
+1. 先執行一次 `git config core.hooksPath .githooks`，推送前會檢查有沒有私人內容；被擋下時改掉那個提交，不可用 `--no-verify` 跳過。
+2. `git fetch origin`，切到上面寫的工作分支。分支裡還沒有 `AGENTS.md` 時，先合併 `origin/main`。
+3. 讀工作分支上的 `docs/HANDOFF.md`。它和 `main` 上的不同時，以工作分支為準。
+4. 看最上面的「接力棒」：
    - 「可接手」：把它改成「進行中」，寫上自己（Claude 或 Codex）與日期時間，單獨提交並立刻推送。推送被拒絕，代表對方先接了，停下來重讀。
    - 「進行中」而且不是自己：不要在這個分支提交。請使用者確認對方已停下，才可以接手。
-4. 跑一次測試，確認起點和交接文件寫的一樣；不一樣就先查原因，並寫進文件。
+5. 跑一次測試，確認起點和交接文件寫的一樣；不一樣就先查原因，並寫進文件。
 
 **進行中**
 
@@ -69,6 +70,12 @@ Claude 與 Codex 輪流開發，只靠儲存庫內容交接。對話、記憶與
 - 功能完整、介面精緻，而且審查完成後，才請使用者測試一次，並附一份短清單。
 - 架構保持簡潔：每件功能只有一個負責的工具，共用的放 `fast-common`，不重複做，也不預先做用不到的抽象。
 - 速度要用實測數字，並附上環境；沒有同機比較前，不說比某軟體快幾倍。
+- 回報完成前要實際驗證：照本檔「建置與測試」跑過，回報寫出跑了哪些指令與各自的結果。只能在 Windows 檢查的項目還沒跑時，寫「未在 Windows 驗證」，不可寫成完成。
+- 現況要實際去查（儲存庫、PR、檢查結果、交接文件），不憑記憶。判斷失準時，先確認缺了什麼資訊，並寫出來。
+- 有量化目標時，自己量測、修改、再量測，直到達標；達不到時寫明差多少、卡在哪裡。
+- 不因為困難就縮小範圍。先做完整的版本；確實做不到時，說明卡在哪裡、缺什麼，不可默默交付縮小後的版本。
+- 發現重複出現的維護工作（不穩定的測試、沒用到的程式、過期的文件、變慢的檢查），主動向使用者提出改成定期執行。
+- 使用者的任務通常只有一句：目標、依據、徹底程度、頻率（例行工作才有）。收到後照本節的規則直接進行，不回頭問步驟。
 - PR 說明與提交訊息不寫使用者的名字或電子郵件。提交用 GitHub 的 noreply 信箱。
 - 公司名稱、個人資料、主機位址、帳號、密碼、使用者貼過的工作內容，任何儲存庫都不可放。測試資料一律自造。
 - 所有操作都在專案目錄內，不用系統的暫存目錄。工具鏈與暫存放在不提交的 `.work/` 或 `artifacts/`。
@@ -82,9 +89,9 @@ Claude 與 Codex 輪流開發，只靠儲存庫內容交接。對話、記憶與
 | fast-files | 檔案管理 | C# | 是 |
 | fast-edit | 文字編輯，含大型表格檢視 | Rust | 是 |
 | fast-common | 溝通格式、外觀、隔離讀取程式、共用畫面元件 | Rust、C# | 是 |
-| fast-remote | 遠端桌面管理 | C# | 否 |
-| fast-notes | 離線筆記與部門工作管理 | Rust | 否 |
-| fast-hub | 啟動中心與安裝程式 FastSetup | Rust | 否 |
-| fast-vault | 離線密碼保險箱 | Rust | 否 |
+| fast-remote | 遠端桌面管理 | C# | 是 |
+| fast-notes | 離線筆記與部門工作管理 | Rust | 是 |
+| fast-hub | 啟動中心與安裝程式 FastSetup | Rust | 是 |
+| fast-vault | 離線密碼保險箱 | Rust | 是 |
 
-整體設計與各工具的完整計畫在私人儲存庫 fast-hub 的 `docs/suite.md` 與 `docs/plans/`。看不到時，依本儲存庫的文件進行。溝通格式只以 fast-common 的 `protocol/SPEC.md` 為準。
+整體設計與各工具的完整計畫在 fast-hub 的 `docs/suite.md` 與 `docs/plans/`。溝通格式只以 fast-common 的 `protocol/SPEC.md` 為準。
