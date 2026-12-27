@@ -136,7 +136,7 @@ pub fn parts(app: &App) -> Vec<Part> {
     };
     if !app.drafts_written && !matches!(app.screen, Screen::Main) {
         parts.insert(
-            1,
+            1.min(parts.len()),
             card(
                 CardKind::Warning,
                 "有一筆草稿還沒寫入磁碟",
