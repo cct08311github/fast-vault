@@ -47,7 +47,7 @@
 
 ## 下一步
 
-1. 請 Gemini 在原來的對話複查。五份已完成，剩 `vault-win`、視窗的三份與匯入。修正完後，連同 Fable 第 3 次的修正一起跑一次 Windows 檢查。
+1. 請 Gemini 在原來的對話複查。六份已完成，剩視窗的三份與匯入。
 2. 請 FastRemote 做設計第 9.7 節的實驗；成立並通過複查前，第 9 節不寫程式。
 3. 兩邊都沒有未處理的屬實問題後，請使用者測試一次。
 4. 設計第 12 節剩下的檢查：24 小時模糊測試（`FASTVAULT_FUZZ=86400 cargo test --release -p vault-core --test fuzz`）、500 次強制結束（貼 `check-release` 標籤時會跑）、虛擬機斷電、記憶體傾印掃描、第二位置在 NTFS 隨身碟、exFAT 與不同帳號的網路共用。
