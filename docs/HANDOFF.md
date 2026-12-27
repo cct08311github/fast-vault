@@ -7,17 +7,17 @@
 ## 現況
 
 - 還不能使用。視窗與它底下的部分都寫好了。280 項測試中，275 項平時執行，在 Linux 全過；其餘 5 項是互通測試，也通過。
-- Windows：提交 `8ab82d2` 的全部測試通過（執行 [51728817877](https://github.com/cct08311github/fast-vault/actions/runs/51728817877)），包括真正的視窗從建立保險箱、輸入、存檔、鎖定到重開後找回草稿；實際畫面看過，排版、中文與圖示正常。clippy 與正式版建置在 `e0f2163` 通過。
-- Gemini 審查：全部程式碼與設計第 9 節分十份看過一輪（提交 `3b56205`），屬實的都已修正，每一項的處理在 [reviews/gemini-code-1.md](reviews/gemini-code-1.md)。Gemini 複查完五份（提交 `a061265`），屬實的已修正，見 [reviews/gemini-code-1-recheck.md](reviews/gemini-code-1-recheck.md)；**其餘五份還沒複查，這次的修正也還沒複查**。具名對話都在 簽章專用的 Mac，複查要在同一個對話進行。
+- Windows：提交 `ac04797` 的 `check-release` 全部通過（執行 [52062524297](https://github.com/cct08311github/fast-vault/actions/runs/52062524297)），包括全部測試、真正的視窗流程、clippy 與正式版建置。
+- Gemini 審查：全部程式碼與設計第 9 節分十份看過一輪（提交 `3b56205`），屬實的都已修正，每一項的處理在 [reviews/gemini-code-1.md](reviews/gemini-code-1.md)。Gemini 複查完六份，屬實的已修正，見 [reviews/gemini-code-1-recheck.md](reviews/gemini-code-1-recheck.md)；**其餘四份還沒複查，這次的修正也還沒複查**。具名對話都在 簽章專用的 Mac，複查要在同一個對話進行。
 - 完成、未完成與設計第 5 版還沒寫進程式的部分，逐項列在 `docs/progress.md`，這裡不重複。
-- 審查：設計經 Fable 三輪、Gemini 三輪審查。之後補進設計的低風險細節還沒複查。**程式碼：Fable 看過兩次並複查，摘要在 `docs/reviews/`；第 3 次複查到 `9169a83`，發現的五個小項已修正，修正已由 Fable 複查有效，但還沒在 Windows 跑過（沒有改 Windows 專用的程式；等 Gemini 複查的修正收齊再一起跑）。**
+- 審查：設計經 Fable 三輪、Gemini 三輪審查。之後補進設計的低風險細節還沒複查。**程式碼：Fable 看過兩次並複查，摘要在 `docs/reviews/`；第 3 次複查到 `9169a83`，發現的五個小項已修正，修正已由 Fable 複查有效，也已在 Windows 跑過。**
 - 錯誤日誌在草稿 PR 7（目標是本分支），用到 fast-common 的草稿 PR 13。它納入這一輪的 Gemini 與 Fable 審查；審完前不合併。
 
 ## 下一步
 
-停下時工作區沒有未提交的內容，提交 `f883bc0` 的 Linux、Wine 與互通測試都通過，**但還沒在 Windows 跑過**。依序做：
+停下時工作區沒有未提交的內容，提交 `f883bc0` 的 Linux、Wine 與互通測試都通過，Windows 也通過。依序做：
 
-1. 其餘五份 Gemini 複查：`vault-win`、`vault-app`、`vault-window`、`vault-pages`、`vault-core-import`；`vault-win` 與 `vault-window` 兩份另附 PR 7。之後再請第一批的 `vault-flow`、`vault-store`、`vault-core-crypto`、`vault-core-tree` 確認這次的修正。2026-12-27 下午開始送出。只有 Claude 這邊能送；Codex 接手時先跳過，不可當成已審查。
+1. `vault-win` 已複查，程式沒有未解決的問題。其餘四份 Gemini 複查：`vault-app`、`vault-window`、`vault-pages`、`vault-core-import`；`vault-window` 另附 PR 7。之後再請第一批的 `vault-flow`、`vault-store`、`vault-core-crypto`、`vault-core-tree` 確認這次的修正。每週額度到了停止線，2026-12-28 10:00（台灣時間）重置後再送。只有 Claude 這邊能送；Codex 接手時先跳過，不可當成已審查。
 2. 逐項查證並修正，記在 `docs/reviews/gemini-code-1-recheck.md`。
 3. 請 Fable 複查提交「Refuse look-alike spaces in a new master password」起的所有修改，以及 PR 7。
 4. 修正收齊、本機與 Wine 都通過後，貼一次 `check` 標籤。
