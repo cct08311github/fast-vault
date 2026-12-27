@@ -121,9 +121,8 @@ fn end_in_time() -> io::Result<()> {
     };
     if thread.is_null() {
         let error = io::Error::last_os_error();
+        // The event is left open, so that it is never closed in any case.
         ENDS.store(null_mut(), Ordering::Relaxed);
-        // SAFETY: ours, and nobody else has it.
-        unsafe { CloseHandle(event) };
         return Err(error);
     }
     // SAFETY: the thread goes on without its handle.
@@ -417,9 +416,9 @@ mod tests {
                 // SAFETY: none, this is the second error.
                 unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
             });
-            // Less than `TIME_TO_NOTE`, so only the other error can end the
-            // program before this is over.
-            std::thread::sleep(Duration::from_millis(1500));
+            // No time limit runs, so only the other error can end the program
+            // before this is over.
+            std::thread::sleep(Duration::from_secs(10));
             println!("{WENT_ON}");
         })
     }
@@ -430,7 +429,13 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             return;
         }
-        protect().unwrap();
+        no_crash_dumps().unwrap();
+        // An event that nobody waits for, so that there is no time limit and
+        // only the second error can end the program early.
+        // SAFETY: as in `end_in_time`.
+        let event = unsafe { CreateEventW(null(), 0, 0, null()) };
+        assert!(!event.is_null());
+        ENDS.store(event, Ordering::Relaxed);
         // SAFETY: the function stays for as long as the program runs.
         unsafe { SetUnhandledExceptionFilter(Some(fails_elsewhere)) };
         println!("{READY}");
