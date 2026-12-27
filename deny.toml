@@ -1,0 +1,23 @@
+# Every third-party component must come from crates.io, have a known licence and no known flaw.
+# Run by hand before each release: `cargo deny check`.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+[advisories]
+yanked = "deny"
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0", "Unlicense"]
+[licenses.private]
+ignore = true
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+# Nothing that can talk to a network.
+deny = [
+  { crate = "reqwest" }, { crate = "hyper" }, { crate = "ureq" }, { crate = "curl" }, { crate = "tokio" },
+  { crate = "socket2" }, { crate = "mio" }, { crate = "rustls" }, { crate = "native-tls" }, { crate = "openssl" },
+]
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/cct08311github/fast-common"]

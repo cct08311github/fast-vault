@@ -1,0 +1,57 @@
+# Costs money on this private repository, so it runs only when asked: put a
+# label on the pull request (remove it first if it is already there).
+#   check-window   only the test of the real window
+#   check          all tests
+#   check-release  tests, clippy and the release build; a must before a release
+name: Check
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    if: github.event_name == 'workflow_dispatch' || contains(fromJSON('["check", "check-window", "check-release"]'), github.event.label.name)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      ONLY_WINDOW: ${{ github.event.label.name == 'check-window' }}
+      RELEASE: ${{ github.event_name == 'workflow_dispatch' || github.event.label.name == 'check-release' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - if: env.RELEASE == 'true'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - if: env.ONLY_WINDOW == 'false'
+        run: cargo test --locked --workspace --no-fail-fast
+        env:
+          # How often the program is killed while it saves.
+          FASTVAULT_KILLS: ${{ env.RELEASE == 'true' && '500' || '25' }}
+      - if: env.ONLY_WINDOW == 'true'
+        run: cargo test --locked -p fast-vault --test frame
+      # What the window looks like, taken by its own test. In the log, because
+      # not everyone who works on this can fetch artifacts.
+      - if: always()
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Get-ChildItem target/pictures/*.bmp -ErrorAction Ignore | ForEach-Object {
+            $picture = [System.Drawing.Image]::FromFile($_.FullName)
+            $png = New-Object System.IO.MemoryStream
+            $picture.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+            $text = [Convert]::ToBase64String($png.ToArray())
+            for ($at = 0; $at -lt $text.Length; $at += 4000) {
+              "PICTURE $($_.BaseName) " + $text.Substring($at, [Math]::Min(4000, $text.Length - $at))
+            }
+          }
+      - if: env.RELEASE == 'true'
+        run: cargo build --locked --release -p fast-vault

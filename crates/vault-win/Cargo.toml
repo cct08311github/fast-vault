@@ -1,0 +1,39 @@
+[package]
+name = "vault-win"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[target.'cfg(windows)'.dependencies]
+getrandom = { workspace = true }
+vault-core = { workspace = true }
+vault-store = { workspace = true }
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
+  "Win32_System_DataExchange",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_ErrorReporting",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_SystemInformation",
+  "Win32_System_Kernel",
+  "Win32_System_Threading",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }
+zeroize = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+vault-flow = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }

@@ -1,0 +1,349 @@
+//! Backups per master password period, their retention and the second location.
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use crate::disk::DiskError;
+use crate::names::{self, BackupName, DAY, parse_backup};
+use crate::{Error, Files, Hash, KeyId, MAX_FILE, hash};
+
+const LATEST: usize = 20;
+const DAYS: i64 = 30;
+const MONTHS: i64 = 12;
+pub(crate) const PARTIAL: &str = ".partial";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupKind {
+    Saved(BackupName),
+    Recovery,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Backup {
+    pub path: PathBuf,
+    pub kind: BackupKind,
+}
+
+fn kind(name: &str) -> Option<BackupKind> {
+    if names::is_recovery(name) {
+        return Some(BackupKind::Recovery);
+    }
+    parse_backup(name).map(BackupKind::Saved)
+}
+
+fn month(time: i64) -> i64 {
+    let (year, month, _) = names::civil(time.div_euclid(DAY));
+    year * 12 + month
+}
+
+/// Of the names in one period folder, those that retention no longer keeps.
+/// Names that are not saved backups are never returned.
+pub fn expired(names: &[String], now: i64) -> Vec<String> {
+    let mut all: Vec<(BackupName, &String)> = names
+        .iter()
+        .filter_map(|n| parse_backup(n).map(|b| (b, n)))
+        .collect();
+    all.sort_by_key(|&(b, n)| std::cmp::Reverse((b.time, b.revision, n)));
+    let since = now.saturating_sub(DAYS * DAY);
+    let first_month = month(now) - (MONTHS - 1);
+    let (mut days, mut months) = (BTreeSet::new(), BTreeSet::new());
+    let mut gone = Vec::new();
+    for (i, (b, name)) in all.into_iter().enumerate() {
+        // Both sets must see every file, so no short-circuit.
+        let daily = b.time > since && days.insert(b.time.div_euclid(DAY));
+        let monthly = month(b.time) >= first_month && months.insert(month(b.time));
+        if i >= LATEST && !daily && !monthly {
+            gone.push(name.clone());
+        }
+    }
+    gone
+}
+
+fn partial(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(PARTIAL);
+    name.into()
+}
+
+/// The file that something left by an interrupted write was to become.
+fn intended(name: &str) -> Option<&str> {
+    let name = name.strip_suffix(PARTIAL)?;
+    // With or without the random part.
+    Some(
+        name.split_once(".kdbx.")
+            .map_or(name, |(n, _)| &name[..n.len() + 5]),
+    )
+}
+
+/// What is left of earlier periods.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Removed {
+    /// Files that could not be removed.
+    pub stuck: usize,
+    /// Files of periods this vault knows nothing of.
+    pub unknown: usize,
+}
+
+impl Files<'_> {
+    fn put_in_period(&self, key_id: &KeyId, name: &str, bytes: &[u8]) -> Result<PathBuf, Error> {
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(Error::TooLarge);
+        }
+        let dir = self.layout.period(key_id);
+        self.disk.create_dir(&dir)?;
+        let path = dir.join(name);
+        self.write_verified(&partial(&path), &path, bytes)?;
+        Ok(path)
+    }
+
+    /// Writes a verified backup of one saved content.
+    pub fn backup(
+        &self,
+        key_id: &KeyId,
+        revision: u64,
+        now: i64,
+        bytes: &[u8],
+    ) -> Result<PathBuf, Error> {
+        self.put_in_period(key_id, &names::backup_name(now, revision)?, bytes)
+    }
+
+    pub fn write_recovery(&self, key_id: &KeyId, now: i64, bytes: &[u8]) -> Result<PathBuf, Error> {
+        self.put_in_period(key_id, &names::recovery_name(now)?, bytes)
+    }
+
+    /// The recovery files of one period, the local ones first. Places that
+    /// cannot be reached are left out.
+    pub fn recoveries(&self, key_id: &KeyId) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        for dir in self.period_everywhere(key_id) {
+            for item in self.list(&dir).unwrap_or_default() {
+                let path = dir.join(&item.name);
+                if !item.is_dir
+                    && names::is_recovery(&item.name)
+                    && let Ok(bytes) = self.read(&path)
+                {
+                    found.push((path, bytes));
+                }
+            }
+        }
+        found
+    }
+
+    fn period_everywhere(&self, key_id: &KeyId) -> Vec<PathBuf> {
+        let local = self.layout.period(key_id);
+        let name = local.file_name().map(PathBuf::from).unwrap_or_default();
+        let second = self.layout.second.iter().map(|s| s.join(&name));
+        std::iter::once(local.clone()).chain(second).collect()
+    }
+
+    /// Whether this recovery file is there, fetching it from the second
+    /// location if only that has it.
+    pub fn has_recovery(&self, key_id: &KeyId, wanted: &Hash, now: i64) -> bool {
+        let local = self.layout.period(key_id);
+        let found = self.recoveries(key_id).into_iter();
+        let mut found = found.filter(|(_, bytes)| hash(bytes) == *wanted);
+        let Some((path, bytes)) = found.next() else {
+            return false;
+        };
+        if path.parent() == Some(&local) {
+            return true;
+        }
+        // Under the name that is on the user's paper. A damaged file of that
+        // name would also keep the second location from ever being cleaned.
+        let name = path.file_name().and_then(|n| n.to_str());
+        name.is_some_and(|n| {
+            if let Ok(random) = names::random() {
+                let aside = local.join(format!("{n}.damaged-{random}"));
+                let _ = self.disk.rename(&local.join(n), &aside);
+            }
+            self.put_in_period(key_id, n, &bytes).is_ok()
+        }) || self.write_recovery(key_id, now, &bytes).is_ok()
+    }
+
+    /// Removes the other recovery files of the period, in each place that
+    /// holds a good copy of the one to keep.
+    ///
+    /// Those not older than `created`, the time of the wanted one, stay: their
+    /// code may already be on paper, though it was not confirmed.
+    pub fn keep_one_recovery(&self, key_id: &KeyId, wanted: &Hash, created: i64) {
+        let all = self.recoveries(key_id);
+        let earlier = |path: &Path| {
+            let name = path.file_name().and_then(|n| n.to_str());
+            name.and_then(names::parse_recovery)
+                .is_some_and(|made| made < created)
+        };
+        for dir in self.period_everywhere(key_id) {
+            let here = || all.iter().filter(|(path, _)| path.parent() == Some(&dir));
+            if here().any(|(_, bytes)| hash(bytes) == *wanted) {
+                let others = here().filter(|(_, bytes)| hash(bytes) != *wanted);
+                for (path, _) in others.filter(|(path, _)| earlier(path)) {
+                    let _ = self.disk.remove(path);
+                }
+            }
+        }
+    }
+
+    /// Removes the backups and recovery files of these earlier periods, only
+    /// on the user's word. Other folders may belong to another vault with the
+    /// same second location, or hold what was set aside when another file was
+    /// chosen; they stay and are counted. An unreachable second location is
+    /// an error.
+    pub fn remove_periods(&self, past: &[KeyId], keep: &KeyId) -> Result<Removed, Error> {
+        let folder = |id: &KeyId| self.layout.period(id).file_name().map(OsString::from);
+        let past: BTreeSet<_> = past.iter().filter_map(folder).collect();
+        let keep = folder(keep);
+        let mut removed = Removed::default();
+        if let Some(second) = &self.layout.second {
+            // Missing is not the same as empty here.
+            self.disk.list(second)?;
+        }
+        let roots = std::iter::once(self.layout.backups()).chain(self.layout.second.clone());
+        for root in roots {
+            for period in self.list(&root)? {
+                let name = OsString::from(&period.name);
+                if !period.is_dir || !names::is_period(&period.name) || Some(&name) == keep.as_ref()
+                {
+                    continue;
+                }
+                let is_past = past.contains(&name);
+                let count = match is_past {
+                    true => &mut removed.stuck,
+                    false => &mut removed.unknown,
+                };
+                let dir = root.join(name);
+                let Ok(items) = self.list(&dir) else {
+                    // Somebody else's, or as good as.
+                    *count += 1;
+                    continue;
+                };
+                for item in items.iter().filter(|i| !i.is_dir) {
+                    // Also what an interrupted write left behind.
+                    let ours = kind(intended(&item.name).unwrap_or(&item.name)).is_some();
+                    if ours && !(is_past && self.disk.remove(&dir.join(&item.name)).is_ok()) {
+                        *count += 1;
+                    }
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Our files in the period folders under `root`.
+    pub fn backups(&self, root: &Path) -> Result<Vec<Backup>, Error> {
+        let mut found = Vec::new();
+        for period in self.list(root)? {
+            if !period.is_dir || !names::is_period(&period.name) {
+                continue;
+            }
+            let dir = root.join(&period.name);
+            for item in self.list(&dir)? {
+                if let Some(kind) = kind(&item.name).filter(|_| !item.is_dir) {
+                    let path = dir.join(&item.name);
+                    found.push(Backup { path, kind });
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether this period folder already holds a saved backup of `wanted`.
+    pub fn backed_up(&self, key_id: &KeyId, wanted: &Hash) -> bool {
+        let dir = self.layout.period(key_id);
+        let mut names: Vec<(i64, u64, String)> = self
+            .list(&dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| !i.is_dir)
+            .filter_map(|i| parse_backup(&i.name).map(|b| (b.time, b.revision, i.name)))
+            .collect();
+        // The newest is the likely match.
+        names.sort();
+        names
+            .iter()
+            .rev()
+            .any(|(.., n)| self.read(&dir.join(n)).is_ok_and(|b| hash(&b) == *wanted))
+    }
+
+    /// Applies retention to one folder. `verified` is the backup just written
+    /// and read back; without one nothing may be removed. Failures only mean
+    /// that a file stays longer.
+    pub fn clean(&self, dir: &Path, verified: &Path, now: i64) {
+        let Ok(items) = self.list(dir) else { return };
+        let names: Vec<String> = items
+            .into_iter()
+            .filter(|i| !i.is_dir)
+            .map(|i| i.name)
+            .collect();
+        // Left by an interrupted write. Recovery files are left alone.
+        let partials = names
+            .iter()
+            .filter(|n| intended(n).is_some_and(|n| parse_backup(n).is_some()));
+        for name in expired(&names, now).iter().chain(partials) {
+            let path = dir.join(name);
+            if path != verified {
+                let _ = self.disk.remove(&path);
+            }
+        }
+    }
+
+    /// Copies what the second location lacks, reading each copy back, then
+    /// applies the same retention there. Existing copies are never
+    /// overwritten; returns how many differ from the local file.
+    pub fn sync_second(&self, now: i64) -> Result<u32, Error> {
+        let Some(second) = &self.layout.second else {
+            return Ok(0);
+        };
+        // Never create the location itself: an unplugged drive must not turn
+        // into a folder on the local disk.
+        self.disk.list(second)?;
+        let mut differs = 0;
+        // Newest verified copy of each folder.
+        let mut newest = std::collections::BTreeMap::new();
+        // Folders with a bad copy, which is no reason to remove good ones.
+        let mut bad = BTreeSet::new();
+        for backup in self.backups(&self.layout.backups())? {
+            let (Some(name), Some(period)) = (
+                backup.path.file_name(),
+                backup.path.parent().and_then(Path::file_name),
+            ) else {
+                continue;
+            };
+            let bytes = match self.read(&backup.path) {
+                // Removed by retention since it was listed.
+                Err(DiskError::NotFound) => continue,
+                other => other?,
+            };
+            let dir = second.join(period);
+            let copy = dir.join(name);
+            match self.read(&copy) {
+                Ok(there) if there == bytes => {}
+                Ok(_) | Err(DiskError::TooLarge) => {
+                    differs += 1;
+                    bad.insert(dir);
+                    continue;
+                }
+                Err(DiskError::NotFound) => {
+                    self.disk.create_dir(&dir)?;
+                    // Another name each time: one may have been left behind.
+                    let mut tmp = copy.clone().into_os_string();
+                    tmp.push(format!(".{}", names::random()?));
+                    self.write_verified(&partial(Path::new(&tmp)), &copy, &bytes)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if let BackupKind::Saved(b) = backup.kind {
+                let key = (b.time, b.revision);
+                let best = newest.entry(dir).or_insert((key, copy.clone()));
+                if key >= best.0 {
+                    *best = (key, copy);
+                }
+            }
+        }
+        newest.retain(|dir, _| !bad.contains(dir));
+        for (dir, (_, verified)) in newest {
+            self.clean(&dir, &verified, now);
+        }
+        Ok(differs)
+    }
+}

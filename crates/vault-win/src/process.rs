@@ -1,0 +1,159 @@
+//! Protection of the running program (design 6.3). It lessens accidental
+//! reading; it is no boundary against a program with the same rights that
+//! sets out to get in.
+
+use std::io;
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    EXCEPTION_POINTERS, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+    SetUnhandledExceptionFilter,
+};
+use windows_sys::Win32::System::ErrorReporting::{
+    WER_FAULT_REPORTING_FLAG_NOHEAP, WerAddExcludedApplication, WerSetFlags,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+    SetDllDirectoryW,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, ProcessImageLoadPolicy, SetProcessMitigationPolicy,
+    SetProcessWorkingSetSize, TerminateProcess,
+};
+
+use crate::rights::{Descriptor, user};
+use crate::{ok, wide};
+
+/// Synchronize, query limited information and terminate.
+const FOR_OTHERS: &str = "0x101001";
+/// Read the rights but not change them.
+const FOR_THE_OWNER: &str = "0x20000";
+/// No images from the network or from files of low integrity; System32 first.
+static IMAGES: u32 = 0b111;
+
+/// To be called first thing in `main`. Each step is tried even if another one
+/// failed; the first failure is returned.
+pub fn protect() -> io::Result<()> {
+    let steps = [
+        load_only_from_safe_places(),
+        no_crash_dumps(),
+        no_reports_about_us(),
+        limit_access(),
+        room_for_locked_pages(),
+    ];
+    steps.into_iter().collect()
+}
+
+fn load_only_from_safe_places() -> io::Result<()> {
+    // SAFETY: flags only.
+    let folders = ok(unsafe {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+    });
+    // Takes the current folder out of the older search order as well.
+    let nowhere = [0u16];
+    // SAFETY: an empty text that ends in zero.
+    let current = ok(unsafe { SetDllDirectoryW(nowhere.as_ptr()) });
+    // SAFETY: this policy is one 32-bit field of flags.
+    let images = ok(unsafe {
+        SetProcessMitigationPolicy(
+            ProcessImageLoadPolicy,
+            (&raw const IMAGES).cast(),
+            size_of::<u32>(),
+        )
+    });
+    folders.and(current).and(images)
+}
+
+/// How much may be kept out of the page file goes by the first number. The
+/// second leaves room for deriving a key next to a large vault.
+fn room_for_locked_pages() -> io::Result<()> {
+    // SAFETY: sizes only.
+    ok(unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), 8 << 20, 1 << 30) })
+}
+
+/// Ends the program at once. The usual ways to give up go through Windows
+/// error reporting, which may write part of our memory to disk.
+pub fn die() -> ! {
+    // SAFETY: ends this very process, so nothing can go wrong after it.
+    unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+    std::process::abort()
+}
+
+/// Windows remembers this for the user. It keeps the name of our program only.
+fn no_reports_about_us() -> io::Result<()> {
+    let path = std::env::current_exe()?;
+    let name = path.file_name().ok_or(io::ErrorKind::NotFound)?;
+    let name = wide(std::path::Path::new(name));
+    // SAFETY: the name ends in zero and lives through the call.
+    match unsafe { WerAddExcludedApplication(name.as_ptr(), 0) } {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+/// For errors that are not Rust's, such as in the extensions a file window
+/// loads. It is not asked when Windows itself ends the program at once.
+unsafe extern "system" fn end_quietly(_: *const EXCEPTION_POINTERS) -> i32 {
+    die()
+}
+
+/// A dump would hold what is in use at that moment. This leaves out dumps an
+/// administrator has set up for all programs.
+fn no_crash_dumps() -> io::Result<()> {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |about| {
+        // The words may quote what was being worked on.
+        if cfg!(debug_assertions) {
+            before(about);
+        }
+        die();
+    }));
+    // SAFETY: the function ends the program and touches nothing.
+    unsafe { SetUnhandledExceptionFilter(Some(end_quietly)) };
+    // SAFETY: flags only.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    // SAFETY: flags only.
+    match unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) } {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+/// Other programs of this user may not read our memory, nor give themselves
+/// back the right to.
+fn limit_access() -> io::Result<()> {
+    let user = user()?;
+    let sddl =
+        format!("D:P(A;;{FOR_OTHERS};;;{user})(A;;{FOR_OTHERS};;;SY)(A;;{FOR_THE_OWNER};;;OW)");
+    let descriptor = Descriptor::parse(&sddl)?;
+    let (mut present, mut defaulted, mut list) = (0, 0, null_mut());
+    // SAFETY: a valid descriptor; Windows fills in the rest, and the list
+    // points into the descriptor.
+    ok(unsafe {
+        GetSecurityDescriptorDacl(descriptor.as_ptr(), &mut present, &mut list, &mut defaulted)
+    })?;
+    if present == 0 || list.is_null() {
+        // Setting no list at all would allow everything.
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // SAFETY: the list lives as long as the descriptor.
+    let error = unsafe {
+        SetSecurityInfo(
+            GetCurrentProcess(),
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            list,
+            null(),
+        )
+    };
+    match error {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}

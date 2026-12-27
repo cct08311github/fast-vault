@@ -1,23 +1,29 @@
 # FastVault 交接
 
-**接力棒：** 可接手。上一棒：Claude（2026-12-24 暫停）。工作分支：claude/project-thread-o4c3qq。
+**接力棒：** 可接手（Claude 於 2026-12-25 15:05 台灣時間停下，用量將盡；預計 12-27 16:00 後接續）。工作分支：claude/project-thread-o4c3qq。
 
-最後更新：2026-12-24，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
+最後更新：2026-12-25，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
 
 ## 現況
 
-- 工作分支在 `803203e`，程式和 `94fa58d` 相同，還不能使用。
-- `vault-core` 54 項測試全過；`vault-store` 52 項通過、2 項失敗。兩項都在存檔流程，原因未查，可能是存檔邏輯的錯。2026-12-24 在 Linux 重跑，也是同樣這 2 項失敗。
+- 還不能使用。視窗與它底下的部分都寫好了。280 項測試中，275 項平時執行，在 Linux 全過；其餘 5 項是互通測試，也通過。
+- Windows：提交 `8ab82d2` 的全部測試通過（執行 [51728817877](https://github.com/cct08311github/fast-vault/actions/runs/51728817877)），包括真正的視窗從建立保險箱、輸入、存檔、鎖定到重開後找回草稿；實際畫面看過，排版、中文與圖示正常。clippy 與正式版建置在 `e0f2163` 通過。
+- Gemini 審查：全部程式碼與設計第 9 節分十份看過一輪（提交 `3b56205`），屬實的都已修正，每一項的處理在 [reviews/gemini-code-1.md](reviews/gemini-code-1.md)。Gemini 複查完五份（提交 `a061265`），屬實的已修正，見 [reviews/gemini-code-1-recheck.md](reviews/gemini-code-1-recheck.md)；**其餘五份還沒複查，這次的修正也還沒複查**。具名對話都在 Mac mini，複查要在同一個對話進行。
 - 完成、未完成與設計第 5 版還沒寫進程式的部分，逐項列在 `docs/progress.md`，這裡不重複。
-- 審查：設計經 Fable 三輪、Gemini 兩輪審查，意見都已併入第 5 版。Gemini 第 3 輪已回覆，還沒處理，原文在 `docs/reviews/gemini-design-v5-round3.md`；結論是核心與存檔可以動工，另有四點低風險細節待查證。程式碼完全沒審過。
+- 審查：設計經 Fable 三輪、Gemini 三輪審查。之後補進設計的低風險細節還沒複查。**程式碼：Fable 看過兩次並複查，摘要在 `docs/reviews/`；第 3 次複查到 `9169a83`，發現的五個小項已修正，修正已由 Fable 複查有效，但還沒在 Windows 跑過（沒有改 Windows 專用的程式；等 Gemini 複查的修正收齊再一起跑）。**
+- Windows 檢查要花錢，標籤與規則見 AGENTS.md。
 
 ## 下一步
 
-1. 查明 2 項失敗的測試並修正：`step_seven_failing_without_a_record_reports_the_change`、`saving_on_with_a_state_that_is_never_writable`。不可刪除或略過。
-2. 查證並處理 Gemini 第 3 輪的四點細節。
-3. 取回 `e468a29` 的檔案並接上，再照 `docs/progress.md` 的「下一步」。
-4. 加上 GitHub Actions，讓 Windows 與 Linux 都測。
-5. 重做設計第 9 節，方向見下方，完成後先送審再寫程式。
+停下時工作區沒有未提交的內容，提交 `f883bc0` 的 Linux、Wine 與互通測試都通過，**但還沒在 Windows 跑過**。依序做：
+
+1. 其餘五份 Gemini 複查：`vault-win`、`vault-app`、`vault-window`、`vault-pages`、`vault-core-import`；再請第一批的 `vault-flow`、`vault-store`、`vault-core-crypto`、`vault-core-tree` 確認這次的修正。材料已在 Mac mini 的專案目錄備好（`.work/gemini-code-1-r2c` 與 `r3`），還沒送出。只有 Claude 這邊能送；Codex 接手時先跳過，不可當成已審查。
+2. 逐項查證並修正，記在 `docs/reviews/gemini-code-1-recheck.md`。
+3. 請 Fable 複查 `4c3bf5e` 之後的修改。
+4. 修正收齊、本機與 Wine 都通過後，貼一次 `check` 標籤。
+
+
+照 `docs/progress.md` 的「下一步」。第 9 節依 Gemini 與 Fable 的意見改為第 8 版，待複查；通過評審與實驗前不寫程式。
 
 ## 已定案，不重議
 
@@ -30,10 +36,7 @@
 
 ## 未解決與待確認
 
-- 第 9 節重做的方向（建議，未定案），依據 FastRemote 的隔離實驗：
-  - 保險箱的檔案與程序也加上 NO_READ_UP 標籤；FAT32 設定會假成功，設定後一定要讀回確認。
-  - 主程式只取單次、單組密碼，經只繼承指定控制代碼的匿名管道交給連線程序。
-  - 該條連線的密碼仍會被攻破的連線程序看到；使用者的其他檔案、Windows 認證管理員、剪貼簿與畫面也擋不住。
-  - 受限權杖登入時會當掉；AppContainer 未證實。FastRemote 主程式內的 SSH 與終端解析還沒移出。
+- 第 9 節，憑證：FastRemote 已證實，憑證不符時密碼本身沒有送出，但登入的前半段已送到伺服器，可以拿去離線猜密碼，所以原來的做法不成立。在同一條連線上先核對憑證的做法，也因為 AppContainer 連不到容器外的本機位址而卡住（fast-remote `88c8875`）；剩下的候選寫在設計第 9.0 節條件 3。1.0 不含供應密碼。
+- 第 9 節，連線之間的隔離：每條連線一個 AppContainer 大致可行；掛鉤、按鍵、模擬輸入與剪貼簿還沒有定論，等 FastRemote 補測。
 - 另外要等 FastPdf 改用隔離的 FastPage，才開放供應密碼。
 - 使用者已確認公司同意加密儲存主機密碼；其他系統的密碼能否放進來，正式使用前要問。

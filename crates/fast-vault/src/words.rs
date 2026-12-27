@@ -1,0 +1,185 @@
+//! What is said to the user, where it does not belong to one page.
+
+use time::OffsetDateTime;
+use vault_core::error::Error as VaultError;
+use vault_core::import::ImportError;
+use vault_core::master_password::WeakPassword;
+use vault_flow::Error;
+use vault_store::Error as FileError;
+use vault_store::disk::DiskError;
+use zeroize::Zeroizing;
+
+pub fn error(e: &Error) -> String {
+    match e {
+        Error::Vault(e) => vault(e).into(),
+        Error::Files(e) => file(e).into(),
+        Error::SaveInProgress => "上一次儲存還沒完成，請稍候。".into(),
+        Error::NewPasswordFirst => "請先設定新的主密碼。".into(),
+        Error::WrongPassword => "主密碼不對，或這份檔案已損壞。".into(),
+        Error::WeakPassword(w) => weak(*w).into(),
+        Error::NotInPlace => "最近的內容還沒換上正式檔，請等「已儲存」之後再試。".into(),
+        Error::Unread => "有一份較新的內容現在讀不出來，可能正被防毒或其他程式使用。請稍候再試；先開舊的那份，之後會多出兩份不同的內容要選。".into(),
+        Error::RecoveryCode => "復原碼有誤，請照紙上再輸入一次。".into(),
+    }
+}
+
+fn vault(e: &VaultError) -> &'static str {
+    match e {
+        VaultError::NotKdbx => "這不是 KDBX 檔案。",
+        VaultError::UnsupportedVersion { .. } => {
+            "這是較舊或較新的 KDBX 版本，只能開啟 KDBX 4。可先用 KeePassXC 轉成 KDBX 4。"
+        }
+        VaultError::Unsupported(_) => "檔案用了這裡不支援的設定，例如金鑰檔。",
+        VaultError::HeaderDamaged | VaultError::Damaged(_) | VaultError::BadXml => {
+            "檔案已損壞，請改用備份。"
+        }
+        VaultError::KdfLimits => "開啟這份檔案需要的記憶體或計算量超過這台電腦的上限。",
+        VaultError::WrongKeyOrDamaged | VaultError::WrongPassword => {
+            "主密碼不對，或這份檔案已損壞。"
+        }
+        VaultError::TooLarge => "內容太大，超過上限。",
+        VaultError::Random => "系統的亂數產生器沒有回應，請重新開機後再試。",
+        VaultError::SelfCheck => "寫出的內容和畫面上的不一致，所以沒有儲存。請回報這個問題。",
+        VaultError::ReadOnly => "有項目共用同一個編號，修復之後才能更改。",
+        VaultError::NotFound => "找不到這個項目，它可能已經被移除。",
+        VaultError::Placeholder => "密碼裡有 {TITLE} 這類寫法，其他密碼軟體會換成別的內容。",
+    }
+}
+
+fn file(e: &FileError) -> &'static str {
+    match e {
+        FileError::Disk(DiskError::NotFound) => "找不到檔案或資料夾。",
+        FileError::Disk(DiskError::Busy) => "檔案正被其他程式使用，請稍後再試。",
+        FileError::Disk(_) => "磁碟讀寫失敗，請確認空間足夠、權限正常。",
+        FileError::Verify => "寫入後讀回的內容不一樣，這顆磁碟可能有問題。",
+        FileError::Random => "系統的亂數產生器沒有回應，請重新開機後再試。",
+        _ => "檔案在這段時間內改變了，請再試一次。",
+    }
+}
+
+pub fn weak(w: WeakPassword) -> &'static str {
+    match w {
+        WeakPassword::Unseen => "夾帶了看不見的字元，之後會打不出來。請用鍵盤輸入",
+        WeakPassword::TooShort => "至少要 12 個字",
+        WeakPassword::TooGuessable => "太容易猜到。建議使用「產生一組」",
+    }
+}
+
+pub fn import(e: &ImportError) -> String {
+    match e {
+        ImportError::TooLarge => "檔案超過 16 MB，請分成幾個檔再匯入。".into(),
+        ImportError::TooManyRows => "超過 2 萬列，請分成幾個檔再匯入。".into(),
+        ImportError::TooManyColumns => "欄位超過 256 欄。".into(),
+        ImportError::Undecodable { row } => {
+            format!("第 {row} 列有讀不出的文字，請改選其他編碼。")
+        }
+        ImportError::UnterminatedQuote { row } => {
+            format!("第 {row} 列的引號沒有結尾，請先修正檔案。")
+        }
+        ImportError::UnknownHeader => {
+            "認不出哪一欄是密碼。請把第一列的欄位名稱改成：名稱、帳號、密碼、網址、備註。".into()
+        }
+    }
+}
+
+/// An address that may be opened, as it will be. Names in it that hold a
+/// user or that no browser is for are refused.
+pub fn web(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#', '\\']).next()?;
+    let plain = |c: char| c.is_ascii_graphic() && !matches!(c, '"' | '<' | '>' | '\\' | '`' | '^');
+    let named = !host.is_empty() && !host.contains('@') && host.is_ascii();
+    (named && rest.chars().all(plain)).then(|| format!("{scheme}://{rest}"))
+}
+
+/// A recovery code in lines of three groups, which are easier to copy by hand.
+pub fn code_lines(code: &str, between: &str) -> Vec<Zeroizing<String>> {
+    let groups: Vec<&str> = code.split('-').collect();
+    let threes = groups.chunks(3).enumerate();
+    let line = |(n, part): (usize, &[&str])| {
+        // Of its full size at once, as growing would leave copies behind.
+        let size = code.len() + part.len() * between.len();
+        let mut line = Zeroizing::new(String::with_capacity(size));
+        for (m, group) in part.iter().enumerate() {
+            line.push_str(if m > 0 { between } else { "" });
+            line.push_str(group);
+        }
+        if (n + 1) * 3 < groups.len() {
+            line.push_str(between.trim_end());
+        }
+        line
+    };
+    threes.map(line).collect()
+}
+
+/// `local` counts from 1970 in local time.
+pub fn day(local: i64) -> String {
+    let Ok(t) = OffsetDateTime::from_unix_timestamp(local) else {
+        return "時間不明".into();
+    };
+    format!("{}-{:02}-{:02}", t.year(), u8::from(t.month()), t.day())
+}
+
+pub fn minute(local: i64) -> String {
+    let Ok(t) = OffsetDateTime::from_unix_timestamp(local) else {
+        return "時間不明".into();
+    };
+    format!("{} {:02}:{:02}", day(local), t.hour(), t.minute())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_web_addresses_are_opened() {
+        for good in [
+            "https://a.example/x?y=1#z",
+            " HTTP://a.example:8080 ",
+            "https://[::1]/",
+        ] {
+            assert!(web(good).is_some(), "{good}");
+        }
+        for bad in [
+            "",
+            "a.example",
+            "cmd://calc",
+            "file:///c:/x",
+            "javascript:alert(1)",
+            "https://",
+            "https:///x",
+            "https://bank.example@evil.example/",
+            "https://a.example\\@evil.example/",
+            "https://a.example/\" --x",
+            "https://a.example/\nx",
+            "https://ｅvil.example/",
+        ] {
+            assert_eq!(web(bad), None, "{bad}");
+        }
+        assert_eq!(
+            web("HTTP://x.example/A").as_deref(),
+            Some("http://x.example/A")
+        );
+    }
+
+    #[test]
+    fn a_code_in_lines() {
+        let lines = |between| -> Vec<String> {
+            let lines = code_lines("AB-CD-EF-GH-IJ-KL-MN", between);
+            lines.iter().map(|l| l.to_string()).collect()
+        };
+        assert_eq!(lines("-"), ["AB-CD-EF-", "GH-IJ-KL-", "MN"]);
+        assert_eq!(lines(" - "), ["AB - CD - EF -", "GH - IJ - KL -", "MN"]);
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(minute(1_798_117_227), "2026-12-24 13:00");
+        assert_eq!(minute(i64::MAX), "時間不明");
+    }
+}
