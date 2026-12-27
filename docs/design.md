@@ -629,7 +629,7 @@ FastRemote 目前把密碼用 Windows 帳號加密（DPAPI）存在自己的檔�
 2. `vault-core` 與 `vault-store`，在一般測試環境完成第 12 節的格式與存檔測試。
 3. `vault-win` 與視窗，需要 `fast-common` 的共用部分。這時 FastVault 可以單獨使用。
 4. 第 9 節單獨通過評審、第 9.7 節的試驗成立後，才和 FastRemote 配合。
-5. 正式版前由 Claude、Fable、Gemini 至少一方完整審查程式碼（含安全）。
+5. 正式版前用 `ai-review` 技能審完全部程式碼（含安全）並通過。
 
 工作上的密碼能否放進來，由使用者依所屬單位的規定決定。
 
