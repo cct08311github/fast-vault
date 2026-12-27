@@ -2,25 +2,28 @@
 
 **接力棒：** 進行中，Claude（2026-12-27 13:55 台灣時間起）。工作分支：claude/project-thread-o4c3qq。
 
-最後更新：2026-12-27，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
+最後更新：2026-12-27 17:40，Claude。
 
 ## 現況
 
-- 還不能使用。視窗與它底下的部分都寫好了。平時執行的測試在 Linux 全過；另外 5 項是互通測試，也通過。
-- Windows：提交 `ac04797` 的 `check-release` 全部通過（執行 [52062524297](https://github.com/cct08311github/fast-vault/actions/runs/52062524297)），包括全部測試、真正的視窗流程、clippy 與正式版建置。
-- Gemini 審查：全部程式碼第二輪在 2026-12-27 看完（提交 `975958b`），沒有高嚴重度的問題；屬實的都已修正，每一項見 [reviews/gemini-code-1-confirm.md](reviews/gemini-code-1-confirm.md)。`975958b` 到 `4b81c10` 的修正也由 Fable 與 Gemini 看過，沒有未處理的問題。
-- 完成、未完成與設計第 5 版還沒寫進程式的部分，逐項列在 `docs/progress.md`，這裡不重複。
-- 審查：設計經 Fable 三輪、Gemini 三輪審查。之後補進設計的低風險細節還沒複查。程式碼由 Fable 看過五次，摘要在 `docs/reviews/`。
-- 錯誤日誌在草稿 PR 7（目標是本分支），用到 fast-common 的草稿 PR 13。Fable 與 Gemini 都已複查，沒有高或中等的未處理問題。PR 13 已用 merge commit 合進 fast-common 的開發分支；使用者 2026-12-27 同意 PR 7 合入本分支。fast-common 進 `main` 要另外同意，也不可用 squash，否則固定的提交會找不到。
+- 功能都寫好了，還沒有發佈，也還沒給使用者測試。逐項的完成情形與設計差異在 [progress.md](progress.md)。
+- 測試：`4b81c10` 在 Linux 287 項、互通 5 項與 Wine 視窗測試都通過；Windows `check-release` 301 項全過（執行 [52081520094](https://github.com/cct08311github/fast-vault/actions/runs/52081520094)）。`cargo deny check` 通過。
+- 審查：全部程式碼到 `4b81c10` 為止，Fable 與 Gemini 都看完，沒有未處理的問題。紀錄在 [reviews/](reviews/)，最新的是 `fable-code-5.md` 與 `gemini-code-1-confirm.md`。
+- 錯誤日誌在草稿 PR 7（目標是本分支），由另一個工作負責；使用者已同意合入，等它取得審查收據。它固定用 fast-common 的一個提交，所以 fast-common 進 `main` 時要用 merge commit，不可 squash。
 
 ## 下一步
 
-依序做：
+1. PR 7 合入後，在 Linux 與 Wine 各跑一次，再貼 `check-release`。這個檢查會留下 `FastVault-trial`（程式、`fuzz.exe` 與雜湊值），第一次用要確認它真的產生。
+2. 真機檢查，只用虛構資料：
+   - 鎖定後取完整傾印，以 UTF-8 與 UTF-16 都搜不到主密碼與項目密碼；解鎖時的傾印先搜得到，證明搜尋有效。
+   - Win+L、中斷遠端連線與閒置都會鎖定。輸入框複製後馬上鎖定、輸入框複製後馬上按複製按鈕，內容都按時清除，剪貼簿歷程記錄沒有留下。這段串接沒有自動測試。
+   - 第二位置放在 exFAT 與不同帳號的網路共用：逐位元組相同，拿走再接上會補齊。
+   - `fuzz.exe` 跑 24 小時（`FASTVAULT_FUZZ=86400`）。
+   - 存檔中斷電 20 次。這要使用者另外同意。
+3. 請使用者測試一次：給下載連結與短清單，並問工作上的密碼能不能放進來。
+4. 正式發佈前，之後改過的程式要由 Fable 與 Gemini 各看差異，而且要使用者同意。
 
-1. 把日誌的 PR 7 合入工作分支。
-2. 合入後在 Linux、Wine 與 Windows（`check-release` 標籤）各跑一次。
-
-照 `docs/progress.md` 的「下一步」。第 9 節依 Gemini 與 Fable 的意見改為第 8 版，待複查；通過評審與實驗前不寫程式。
+第 9 節（供應密碼給其他程式）不可動工，1.0 不含。
 
 ## 已定案，不重議
 
