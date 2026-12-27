@@ -314,6 +314,17 @@ fn encodings_are_detected() {
     }
 }
 
+/// Without its mark, UTF-16 can be taken for the other kind.
+#[test]
+fn utf16_without_its_mark_is_only_a_guess() {
+    for big in [false, true] {
+        let bytes = utf16("title,password\n甲,x-Password-1\n", big, false);
+        assert!(read(&bytes).guessed);
+        let bytes = utf16("title,password\n甲,x-Password-1\n", big, true);
+        assert!(!read(&bytes).guessed);
+    }
+}
+
 #[test]
 fn chinese_is_told_apart_by_its_characters() {
     let big5 = [

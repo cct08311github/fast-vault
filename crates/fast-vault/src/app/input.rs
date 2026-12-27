@@ -68,7 +68,7 @@ impl App {
         if over && !self.leave_page() {
             return true;
         }
-        if let Event::Down(x, y) = *event
+        if let Event::Down(x, y) | Event::DoubleClick(x, y) = *event
             && self.inputs.get(&Slot::Search).is_some_and(|i| i.over(x, y))
         {
             self.search();
@@ -355,6 +355,9 @@ impl App {
             }
             if parts().count() > 1 {
                 self.say("貼上的內容有換行或其他看不見的字元，已經去掉");
+            } else if vault_core::master_password::has_unseen(text) {
+                // It may belong to a password that is in use somewhere.
+                self.say("貼上的內容夾帶看不見的字元，已照原樣貼上。若不是刻意的，請改用鍵盤輸入");
             }
             self.refresh();
         }

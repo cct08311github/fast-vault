@@ -6,7 +6,9 @@ use crate::disk::DiskError;
 use crate::{Error, Files, Hash, KeyId, Store, names};
 
 const VERSION: u32 = 1;
-const MAX_STATE: u64 = 64 << 10;
+/// Room for thousands of files that are still to be removed: a record too
+/// large to be read again would be lost.
+const MAX_STATE: u64 = 1 << 20;
 /// As for the vault itself (design 7.4).
 const MAX_REVISION: u64 = 1 << 62;
 

@@ -105,6 +105,10 @@ fn already_running() -> bool {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         let _ = SetForegroundWindow(hwnd);
+        // Windows lets nobody move the window of a program with more rights.
+        if IsIconic(hwnd).as_bool() {
+            failed("FastVault 已經以系統管理員身分執行，請從工作列開啟它的視窗。");
+        }
         true
     }
 }

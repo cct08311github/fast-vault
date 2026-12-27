@@ -160,8 +160,9 @@ fn a_file_that_exists_is_never_removed_by_a_failed_write() {
     let name = path.file_name().unwrap().to_str().unwrap();
     let other = path.with_file_name(format!("{name}.partial"));
     d.put(&other, b"being written");
-    // Fetched back all the same, under a name of its own.
+    // Fetched back all the same, under the name on the paper.
     assert!(s.has_recovery(&K1, &vault_store::hash(b"recovery"), NOW));
+    assert_eq!(d.get(&path).unwrap(), b"recovery");
     assert_eq!(d.get(&other).unwrap(), b"being written");
 }
 

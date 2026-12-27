@@ -172,6 +172,7 @@ impl App {
                     && let Some(name) = vault.attachment_names(&id).get(n)
                 {
                     let want = Want::SaveFile(id, name.clone());
+                    self.asked = Some(self.epoch);
                     self.wants.push(want);
                 }
             }
@@ -368,7 +369,6 @@ impl App {
             Act::BinGroup => {
                 if let Page::Group(id) = self.page {
                     let now = self.now.secs;
-                    self.group = None;
                     let then = Then::Leave("群組與裡面的項目都移到回收筒了");
                     self.change(then, |v, rng| v.recycle(&id, now, rng));
                 }
@@ -614,6 +614,9 @@ impl App {
     /// The user picked where an attachment goes. Nothing happens if it was
     /// locked meanwhile.
     pub fn save_attachment(&mut self, entry: &Id, name: &str, path: PathBuf) {
+        if self.asked.take() != Some(self.epoch) {
+            return;
+        }
         if let Some(bytes) = self.vault().and_then(|v| v.attachment(entry, name)) {
             let bytes = self.loans.lend(bytes);
             self.job(Job::Outside(OutsideJob::Write(path, bytes)));
@@ -646,7 +649,7 @@ impl App {
         } else {
             // The one before may still be there, and has to go in time.
             self.clip_until = self.clip_before;
-            self.say("剪貼簿正被其他程式使用，沒有複製");
+            self.say(words::NO_COPY);
         }
     }
 }

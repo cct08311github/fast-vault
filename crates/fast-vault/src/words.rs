@@ -10,6 +10,8 @@ use vault_store::Error as FileError;
 use vault_store::disk::DiskError;
 use zeroize::Zeroizing;
 
+pub const NO_COPY: &str = "剪貼簿正被其他程式使用，沒有複製";
+
 /// Whoever tells of an error notes it in the log as well (design 6.4).
 #[track_caller]
 pub fn error(e: &Error) -> String {

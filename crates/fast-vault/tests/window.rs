@@ -606,6 +606,67 @@ fn an_attachment_goes_to_the_entry_it_was_picked_for() {
     let path = PathBuf::from("/x/att.bin");
     s.app.picked(Browse::Attachment(asked), path);
     assert!(s.app.busy.is_none());
+
+    // Nor is one written that was asked for before a lock.
+    s.unlock(ONE);
+    s.app.search();
+    while s.app.selected() != Some(asked) {
+        s.app.key(Key::Down, false);
+    }
+    s.act(Act::SaveAttachment(0));
+    let path = || PathBuf::from("/x/out.bin");
+    s.lock();
+    s.unlock(ONE);
+    s.app.save_attachment(&asked, "att.bin", path());
+    assert!(!s.app.is_waiting());
+    while s.app.selected() != Some(asked) {
+        s.app.key(Key::Down, false);
+    }
+    s.act(Act::SaveAttachment(0));
+    s.app.save_attachment(&asked, "att.bin", path());
+    assert!(s.app.is_waiting());
+}
+
+/// The list goes on showing a group until it is really in the bin.
+#[test]
+fn a_group_stays_on_show_until_it_is_gone() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "x");
+    s.click(Act::EditGroup);
+    s.type_into(Slot::Menu, "伺服器");
+    s.key(Key::Enter);
+    s.click(Act::Save);
+    let groups = s.app.vault().unwrap().groups();
+    let id = groups.iter().find(|g| g.name == "伺服器").unwrap().id;
+    s.app.group = Some(id);
+    s.app.page = Page::Group(id);
+    disk.set_full(true);
+    s.act(Act::BinGroup);
+    s.sees("沒有存入");
+    assert_eq!(s.app.group, Some(id));
+    disk.set_full(false);
+    s.act(Act::BinGroup);
+    assert_eq!(s.app.group, None);
+    assert!(s.app.lines.0.is_empty());
+}
+
+#[test]
+fn a_double_click_leaves_the_keyboard_in_the_search_box() {
+    use fast_ui::input::Event;
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let search = &s.app.inputs[&Slot::Search];
+    let (x, y) = (0..200u8)
+        .map(|n| (100.0, f32::from(n)))
+        .find(|(x, y)| search.over(*x, *y))
+        .unwrap();
+    s.click_at(x, y);
+    s.view.mouse(&mut s.app, &Event::DoubleClick(x, y));
+    assert_eq!(s.app.editing(), Some(Slot::Search));
 }
 
 #[test]
@@ -820,6 +881,10 @@ fn what_cannot_be_typed_is_not_pasted() {
     s.app.paste(&"x".repeat(5000));
     assert_eq!(s.app.typed(Slot::New), "onetwo");
     s.sees("貼上的內容太長");
+    // What can only not be seen may be meant.
+    s.app.paste("three\u{200b}");
+    assert_eq!(s.app.typed(Slot::New), "onetwothree\u{200b}");
+    s.sees("看不見的字元");
 }
 
 #[test]
