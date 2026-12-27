@@ -65,3 +65,23 @@ jobs:
             target/release/fast_vault.pdb
           if-no-files-found: error
           retention-days: 90
+      # To be tried by hand on another computer. Not a release.
+      - if: env.RELEASE == 'true'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked --release --no-run -p vault-core --test fuzz
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory target/trial | Out-Null
+          Copy-Item target/release/fast-vault.exe target/trial/FastVault.exe
+          Copy-Item (Get-Item target/release/deps/fuzz-*.exe | Select-Object -First 1) target/trial/fuzz.exe
+          Get-FileHash target/trial/*.exe | ForEach-Object {
+            "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)"
+          } | Tee-Object target/trial/sha256.txt
+      - if: env.RELEASE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: FastVault-trial
+          path: target/trial
+          if-no-files-found: error
+          retention-days: 30

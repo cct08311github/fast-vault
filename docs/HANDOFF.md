@@ -1,28 +1,32 @@
 # FastVault 交接
 
-**接力棒：** 進行中，Claude（2026-12-27 13:55 台灣時間起）。工作分支：claude/project-thread-o4c3qq。
+**接力棒：** 進行中（Claude，2026-12-27 19:20 台灣時間）。工作分支：claude/project-thread-o4c3qq；目前在 claude/project-thread-rk9967 合入錯誤日誌。
 
-最後更新：2026-12-27，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
+最後更新：2026-12-27 19:20，Claude。
 
 ## 現況
 
-- **錯誤日誌**（2026-12-27，分支 `claude/project-thread-pj7jzu`，PR 目標是工作分支）：見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`。用 fast-common 的 `fast-log`（固定用 `f40aa5c`，在它的 PR 13），格式與「不記什麼」見它的 `log/SPEC.md`。只有 `words::error`、`vault-win` 的磁碟與程序部分，以及視窗會寫；只收寫死的字與數字，不可加入任意文字。密碼打錯不記。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。Fable 與 Gemini 看過 `aeecc28` 與 `6eb4471`，意見都已修正，還沒複查。
-- 還不能使用。視窗與它底下的部分都寫好了。平時執行的測試在 Linux 全過；另外 5 項是互通測試，也通過。
-- Windows：提交 `ac04797` 的 `check-release` 全部通過（執行 [52062524297](https://github.com/cct08311github/fast-vault/actions/runs/52062524297)），包括全部測試、真正的視窗流程、clippy 與正式版建置。
-- Gemini 審查：全部程式碼第二輪在 2026-12-27 看完（提交 `975958b`），沒有高嚴重度的問題；屬實的都已修正，每一項見 [reviews/gemini-code-1-confirm.md](reviews/gemini-code-1-confirm.md)。`975958b` 之後的修正已由 Fable 看過，Gemini 還要看一次差異。
-- 完成、未完成與設計第 5 版還沒寫進程式的部分，逐項列在 `docs/progress.md`，這裡不重複。
-- 審查：設計經 Fable 三輪、Gemini 三輪審查。之後補進設計的低風險細節還沒複查。程式碼由 Fable 看過五次，摘要在 `docs/reviews/`。
-- 錯誤日誌在草稿 PR 7（目標是本分支），用到 fast-common 的草稿 PR 13。Fable 與 Gemini 都已複查，沒有高或中等的未處理問題。要先以 merge commit 合併 PR 13，那要使用者同意。
+- 功能都寫好了，還沒有發佈，也還沒給使用者測試。逐項的完成情形與設計差異在 [progress.md](progress.md)。
+- 測試：`4b81c10` 在 Linux 287 項、互通 5 項與 Wine 視窗測試都通過；Windows `check-release` 301 項全過（執行 [52081520094](https://github.com/cct08311github/fast-vault/actions/runs/52081520094)）。`cargo deny check` 通過。
+- 審查：全部程式碼到 `4b81c10` 為止，Fable 與 Gemini 都看完，沒有未處理的問題。紀錄在 [reviews/](reviews/)，最新的是 `fable-code-5.md` 與 `gemini-code-1-confirm.md`。
+- `4b81c10` 之後，主程式沒有其他修改，只改了文件與 `.github/workflows/check.yml`（正式版建置後留下試用檔 `FastVault-trial`）。`348c010` 的 `check-release` 301 項全過，試用檔確實產生（執行 [52095949779](https://github.com/cct08311github/fast-vault/actions/runs/52095949779)），但還不含錯誤日誌。
+- 錯誤日誌（原 PR 7，`757ef47`）已在 claude/project-thread-rk9967 和工作分支合好，取得審查收據後合入。說明見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`；只收寫死的字與數字，不可加入任意文字，密碼打錯不記。`frames` 要用同一次 `check-release` 留下的 `symbols` 才看得懂。
+- 日誌固定用 fast-common 的 `f40aa5c`，所以 fast-common 進 `main` 時要用 merge commit，不可 squash。
 
 ## 下一步
 
-依序做：
+1. 日誌的合併取得審查收據並合入。
+2. 合入後貼 `check-release`，取得含日誌的 `FastVault-trial`。
+3. 真機檢查，只用虛構資料：
+   - 鎖定後取完整傾印，以 UTF-8 與 UTF-16 都搜不到主密碼與項目密碼；解鎖時的傾印先搜得到，證明搜尋有效。
+   - Win+L、中斷遠端連線與閒置都會鎖定。輸入框複製後馬上鎖定、輸入框複製後馬上按複製按鈕，內容都按時清除，剪貼簿歷程記錄沒有留下。這段串接沒有自動測試。
+   - 第二位置放在 exFAT 與不同帳號的網路共用：逐位元組相同，拿走再接上會補齊。
+   - `fuzz.exe` 跑 24 小時（`FASTVAULT_FUZZ=86400`）。
+   - 存檔中斷電 20 次。這要使用者另外同意。
+4. 請使用者測試一次：給下載連結與短清單，並問工作上的密碼能不能放進來。
+5. 正式發佈前，之後改過的程式要由 Fable 與 Gemini 各看差異，而且要使用者同意。
 
-1. `975958b` 之後的修正：Fable 已看過，見 [第 5 次](reviews/fable-code-5.md)；Gemini 送審中。Gemini 照使用者的 ai-review 技能送，額度用完就換技能的下一層，不等重置；只有 Claude 這邊能送。由 Claude 代審的要標明，正式發佈前仍要 Gemini 看過。
-2. 屬實的修正後，貼一次 `check-release` 標籤。
-3. 使用者同意後合併 fast-common PR 13，再合併 PR 7。
-
-照 `docs/progress.md` 的「下一步」。第 9 節依 Gemini 與 Fable 的意見改為第 8 版，待複查；通過評審與實驗前不寫程式。
+第 9 節（供應密碼給其他程式）不可動工，1.0 不含。
 
 ## 已定案，不重議
 
