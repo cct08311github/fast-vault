@@ -794,6 +794,9 @@ impl App {
             }
             return;
         }
+        // Locked again, as when the display goes off some time after: what is
+        // told there may not have been read yet.
+        let again = self.session.is_none();
         let draft = match &self.page {
             Page::Edit(editor) => self.changed(editor).then(|| self.draft(editor)),
             _ => None,
@@ -834,7 +837,9 @@ impl App {
         self.notices = Notices::default();
         self.group = None;
         self.code_ok = None;
-        self.problem = None;
+        if !again {
+            self.problem = None;
+        }
         self.busy = None;
         self.relist();
         // Answers to earlier questions no longer count.

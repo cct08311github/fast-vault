@@ -372,19 +372,20 @@ impl Database {
 
     /// Whether fields, attachments and place of an entry are the same.
     pub(crate) fn same_entry(&self, mine: &Placed, other: &Self, theirs: &Placed) -> bool {
-        fn fields(e: &Element, sealer: &Sealer) -> BTreeMap<String, Zeroizing<String>> {
-            // Of fields with the same name the first counts, as on show.
-            let strings = e.elements().filter(|e| is(e, "String"));
-            let all =
-                strings.filter_map(|e| Some((e.text_of("Key")?, open(e.child("Value")?, sealer))));
-            all.fold(BTreeMap::new(), |mut fields, (name, value)| {
-                fields.entry(name).or_insert(value);
-                fields
+        // Of those with the same name the first counts, as on show.
+        fn first<T>(all: impl Iterator<Item = (String, T)>) -> BTreeMap<String, T> {
+            all.fold(BTreeMap::new(), |mut first, (name, value)| {
+                first.entry(name).or_insert(value);
+                first
             })
         }
+        fn fields(e: &Element, sealer: &Sealer) -> BTreeMap<String, Option<Zeroizing<String>>> {
+            let strings = e.elements().filter(|e| is(e, "String"));
+            let value = |e: &Element| e.child("Value").map(|v| open(v, sealer));
+            first(strings.filter_map(|e| Some((e.text_of("Key")?, value(e)))))
+        }
         fn files(e: &Element, db: &Database) -> BTreeMap<String, Zeroizing<Vec<u8>>> {
-            let all = attached(e, db);
-            all.map(|(name, b)| (name, b.data(&db.sealer))).collect()
+            first(attached(e, db).map(|(name, b)| (name, b.data(&db.sealer))))
         }
         (mine.group, mine.in_bin) == (theirs.group, theirs.in_bin)
             && fields(mine.entry, &self.sealer) == fields(theirs.entry, &other.sealer)

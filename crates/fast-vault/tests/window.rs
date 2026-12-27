@@ -543,6 +543,10 @@ fn a_change_that_was_not_saved_before_a_lock_is_told() {
     s.app.quit();
     s.settle();
     s.sees("鎖定前最後一次變更沒有存入");
+    // The display goes off, which locks again.
+    s.app.lock();
+    s.settle();
+    s.sees("鎖定前最後一次變更沒有存入");
     assert!(!s.app.is_quitting());
     assert!(!s.wants.iter().any(|w| matches!(w, Want::Quit)));
     disk.set_full(false);
@@ -884,7 +888,9 @@ fn what_cannot_be_typed_is_not_pasted() {
     // What can only not be seen may be meant.
     s.app.paste("three\u{200b}");
     assert_eq!(s.app.typed(Slot::New), "onetwothree\u{200b}");
-    s.sees("看不見的字元");
+    s.sees("已照原樣貼上");
+    s.app.paste("four\u{200b}\nfive");
+    s.sees("已經去掉；另有看不見的字元，照原樣貼上");
 }
 
 #[test]

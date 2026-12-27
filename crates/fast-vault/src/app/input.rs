@@ -353,11 +353,16 @@ impl App {
             for part in parts() {
                 input.text.push(part);
             }
-            if parts().count() > 1 {
-                self.say("貼上的內容有換行或其他看不見的字元，已經去掉");
-            } else if vault_core::master_password::has_unseen(text) {
-                // It may belong to a password that is in use somewhere.
-                self.say("貼上的內容夾帶看不見的字元，已照原樣貼上。若不是刻意的，請改用鍵盤輸入");
+            let cut = parts().count() > 1;
+            // It may belong to a password that is in use somewhere.
+            let kept = parts().any(vault_core::master_password::has_unseen);
+            match (cut, kept) {
+                (true, false) => self.say("貼上的內容有換行或控制字元，已經去掉"),
+                (false, true) => self
+                    .say("貼上的內容夾帶看不見的字元，已照原樣貼上。若不是刻意的，請改用鍵盤輸入"),
+                (true, true) => self
+                    .say("貼上的內容有換行，已經去掉；另有看不見的字元，照原樣貼上。若不是刻意的，請改用鍵盤輸入"),
+                (false, false) => {}
             }
             self.refresh();
         }
