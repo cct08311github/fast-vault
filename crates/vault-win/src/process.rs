@@ -3,8 +3,11 @@
 //! sets out to get in.
 
 use std::io;
+use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use vault_store::disk::Disk;
 use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -25,6 +28,7 @@ use windows_sys::Win32::System::Threading::{
     SetProcessWorkingSetSize, TerminateProcess,
 };
 
+use crate::disk::WinDisk;
 use crate::rights::{Descriptor, user};
 use crate::{ok, wide};
 
@@ -34,6 +38,8 @@ const FOR_OTHERS: &str = "0x101001";
 const FOR_THE_OWNER: &str = "0x20000";
 /// No images from the network or from files of low integrity; System32 first.
 static IMAGES: u32 = 0b111;
+/// The program is ending because of an error.
+static ENDING: AtomicBool = AtomicBool::new(false);
 
 /// To be called first thing in `main`. Each step is tried even if another one
 /// failed; the first failure is returned.
@@ -87,7 +93,7 @@ pub fn die() -> ! {
 fn no_reports_about_us() -> io::Result<()> {
     let path = std::env::current_exe()?;
     let name = path.file_name().ok_or(io::ErrorKind::NotFound)?;
-    let name = wide(std::path::Path::new(name));
+    let name = wide(Path::new(name));
     // SAFETY: the name ends in zero and lives through the call.
     match unsafe { WerAddExcludedApplication(name.as_ptr(), 0) } {
         0 => Ok(()),
@@ -95,15 +101,31 @@ fn no_reports_about_us() -> io::Result<()> {
     }
 }
 
+/// Starts the log below the folder of the vault. That folder is made private
+/// first, as the vault itself would (design 7.1); without it there is no log.
+pub fn start_log(root: &Path, version: &'static str) -> bool {
+    WinDisk::new(root.into()).create_dir(root).is_ok() && fast_log::start(root, version)
+}
+
+/// Notes the error and ends the program. Whatever goes wrong meanwhile, here
+/// or in another thread, ends it at once.
+fn end_with(note: impl FnOnce()) -> ! {
+    if !ENDING.swap(true, Ordering::Relaxed) {
+        note();
+    }
+    die()
+}
+
 /// For errors that are not Rust's, such as in the extensions a file window
 /// loads. It is not asked when Windows itself ends the program at once.
 unsafe extern "system" fn end_quietly(about: *const EXCEPTION_POINTERS) -> i32 {
-    // SAFETY: Windows hands over valid structures, or none.
-    if let Some(record) = unsafe { about.as_ref().and_then(|a| a.ExceptionRecord.as_ref()) } {
-        // Its code and place only, nothing from the memory.
-        fast_log::faulted(record.ExceptionCode, record.ExceptionAddress as usize);
-    }
-    die()
+    end_with(|| {
+        // SAFETY: Windows hands over valid structures, or none.
+        if let Some(record) = unsafe { about.as_ref().and_then(|a| a.ExceptionRecord.as_ref()) } {
+            // Its code and place only, nothing from the memory.
+            fast_log::faulted(record.ExceptionCode, record.ExceptionAddress as usize);
+        }
+    })
 }
 
 /// A dump would hold what is in use at that moment. This leaves out dumps an
@@ -111,13 +133,14 @@ unsafe extern "system" fn end_quietly(about: *const EXCEPTION_POINTERS) -> i32 {
 fn no_crash_dumps() -> io::Result<()> {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |about| {
-        // The place in the source, and the words nowhere: they may quote what
-        // was being worked on.
-        fast_log::panicked(about.location());
-        if cfg!(debug_assertions) {
-            before(about);
-        }
-        die();
+        end_with(|| {
+            // The place in the source, and the words nowhere: they may quote
+            // what was being worked on.
+            fast_log::panicked(about.location());
+            if cfg!(debug_assertions) {
+                before(about);
+            }
+        });
     }));
     // SAFETY: the function notes the error and ends the program.
     unsafe { SetUnhandledExceptionFilter(Some(end_quietly)) };
@@ -162,5 +185,42 @@ fn limit_access() -> io::Result<()> {
     match error {
         0 => Ok(()),
         error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHILD: &str = "FASTVAULT_TEST_NESTED";
+
+    /// Fails while it handles an error, as if the memory were damaged.
+    unsafe extern "system" fn fails_again(_: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: none, this is the second error.
+        unsafe { end_quietly(std::ptr::without_provenance(8)) }
+    }
+
+    /// Does nothing unless the test below starts it as a program of its own.
+    #[test]
+    fn child_that_fails_twice() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        protect().unwrap();
+        // SAFETY: the function stays for as long as the program runs.
+        unsafe { SetUnhandledExceptionFilter(Some(fails_again)) };
+        // SAFETY: none, this is the first error.
+        unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
+    }
+
+    #[test]
+    fn an_error_while_ending_ends_the_program_too() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "process::tests::child_that_fails_twice"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        // What `die` gives, and not the code of the error.
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
     }
 }

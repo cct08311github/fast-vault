@@ -41,7 +41,7 @@ pub fn run() {
     let protected = vault_win::process::protect();
     // The hooks for crashes are set by now and need no more than this.
     if let Ok(root) = folder() {
-        fast_log::start(&root.join("FastVault"), env!("CARGO_PKG_VERSION"));
+        vault_win::process::start_log(&root.join("FastVault"), env!("CARGO_PKG_VERSION"));
     }
     if let Err(e) = protected {
         fast_log::error("Protect", &e);
