@@ -52,7 +52,10 @@ fn child_that_crashes() {
         return;
     };
     protect().unwrap();
-    assert!(start_log(Path::new(&folder), "9.8.7"));
+    assert!(
+        start_log(Path::new(&folder), "9.8.7"),
+        "the log refuses an elevated process: run the tests without elevation"
+    );
     match std::env::var(HOW).unwrap().as_str() {
         "panic" => panic!("while saving {SECRET}"),
         // SAFETY: none, this is the crash.

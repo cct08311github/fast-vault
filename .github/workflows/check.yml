@@ -25,7 +25,9 @@ jobs:
     env:
       # Names the build in the log and in the properties of the program.
       # On a label run github.sha is a merge commit that is not kept, so the
-      # head of the pull request is built and named.
+      # head of the pull request is built and named. That does not test the
+      # result of merging it into its target, so a build for a release is run
+      # again on main, with workflow_dispatch.
       FASTVAULT_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
       ONLY_WINDOW: ${{ github.event.label.name == 'check-window' }}
       RELEASE: ${{ github.event_name == 'workflow_dispatch' || github.event.label.name == 'check-release' }}
@@ -71,7 +73,8 @@ jobs:
           $commit = $env:FASTVAULT_COMMIT.Substring(0, 8)
           if (-not $version.EndsWith($commit)) { throw "version $version does not name $commit" }
       # Names the calls that a log from this very build has in it (see log/SPEC.md of fast-common).
-      - if: env.RELEASE == 'true'
+      # Code of a fork must not be offered for download in the name of this repository.
+      - if: env.RELEASE == 'true' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: symbols
@@ -93,7 +96,8 @@ jobs:
           Get-FileHash target/trial/*.exe | ForEach-Object {
             "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)"
           } | Tee-Object target/trial/sha256.txt
-      - if: env.RELEASE == 'true'
+      # Code of a fork must not be offered for download in the name of this repository.
+      - if: env.RELEASE == 'true' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: FastVault-trial

@@ -107,7 +107,9 @@ fn end_in_time() -> io::Result<()> {
     let thread = unsafe {
         CreateThread(
             null(),
-            64 << 10,
+            // Every loaded DLL uses this stack as the thread starts. Only
+            // address space is reserved, which takes no memory.
+            256 << 10,
             Some(end_after_a_while),
             event,
             STACK_SIZE_PARAM_IS_A_RESERVATION,
@@ -128,12 +130,14 @@ fn end_in_time() -> io::Result<()> {
 
 /// Needs no memory and no lock, as any of them may be what is broken.
 unsafe extern "system" fn end_after_a_while(event: *mut c_void) -> u32 {
-    // SAFETY: the event is never closed. A failed wait ends nothing.
+    // SAFETY: the event is never closed. A failed wait ends nothing, but no
+    // later error is noted, as nothing keeps its time.
     if unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
         // SAFETY: a time only.
         unsafe { Sleep(TIME_TO_NOTE) };
         die();
     }
+    ENDS.store(null_mut(), Ordering::Relaxed);
     0
 }
 
@@ -165,14 +169,18 @@ pub fn start_log(root: &Path, version: &'static str) -> bool {
 
 /// Notes the error and ends the program. Only the first to come here notes;
 /// any later one, in another thread or in the same one, ends the program at
-/// once. The end waits for one write to the local disk, though not longer than
-/// `TIME_TO_NOTE`, and other threads go on until then, so an error of theirs
-/// that they handle themselves changes nothing. One that nobody handles comes
-/// here as well; the line may then be missing as a whole, but it is never half
-/// written, as each line is one write; that is on purpose. A panic within the
-/// panic hook does not come here: Rust aborts the program itself. The calls
-/// made there are ones that do not panic. Without the thread of `end_in_time`
-/// nothing is noted: a write that hangs would leave an open vault in memory.
+/// once. The end waits for the writing of one line of the log, which may take
+/// a walk of the stack and the lock of the log, though not longer than
+/// `TIME_TO_NOTE` in all, and other threads go on until then, so an error of
+/// theirs that they handle themselves changes nothing. One that nobody handles
+/// comes here as well; the line may then be missing as a whole, but it is never
+/// half written, as each line is one write; that is on purpose. A panic within
+/// the panic hook does not come here: Rust aborts the program itself. The calls
+/// made there are ones that do not panic. Without the thread of `end_in_time`,
+/// or when it cannot be woken, nothing is noted: a write that hangs would leave
+/// an open vault in memory. Once `main` has returned, Windows has ended that
+/// thread, so an error then has no time limit, but the window and the vault are
+/// closed by then.
 pub(crate) fn end_with(note: impl FnOnce()) -> ! {
     // SAFETY: no arguments, and it cannot fail.
     let own = unsafe { GetCurrentThreadId() };
@@ -180,9 +188,8 @@ pub(crate) fn end_with(note: impl FnOnce()) -> ! {
     let first = ENDING.compare_exchange(0, own, Ordering::Relaxed, Ordering::Relaxed);
     if first.is_ok() {
         let ends = ENDS.load(Ordering::Relaxed);
-        if !ends.is_null() {
-            // SAFETY: never closed.
-            unsafe { SetEvent(ends) };
+        // SAFETY: never closed.
+        if !ends.is_null() && unsafe { SetEvent(ends) } != 0 {
             note();
         }
     }
@@ -214,7 +221,9 @@ unsafe extern "system" fn end_quietly(about: *const EXCEPTION_POINTERS) -> i32 {
 }
 
 /// A dump would hold what is in use at that moment. This leaves out dumps an
-/// administrator has set up for all programs.
+/// administrator has set up for all programs. Rust ends with an abort when it
+/// cannot get memory itself, and Windows asks none of these functions then, so
+/// there is no line of it; the next start only notes the interruption.
 fn no_crash_dumps() -> io::Result<()> {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |about| {
@@ -357,8 +366,8 @@ mod tests {
                 unsafe { RaiseException(HANDLED, 0, 0, null()) };
                 let _ = done.send(());
             });
-            // Never for long: the program has to end.
-            if wait.recv_timeout(Duration::from_secs(10)).is_ok() {
+            // If this takes too long, the time limit ends the program.
+            if wait.recv().is_ok() {
                 println!("{WENT_ON}");
             }
         })
@@ -387,6 +396,44 @@ mod tests {
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(said.contains(READY), "{out:?}");
         assert!(said.contains(WENT_ON), "{out:?}");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+    }
+
+    /// Has another thread fail, with nobody to handle it, while the first
+    /// error is being noted.
+    unsafe extern "system" fn fails_elsewhere(_: *const EXCEPTION_POINTERS) -> i32 {
+        end_with(|| {
+            std::thread::spawn(|| {
+                // SAFETY: none, this is the second error.
+                unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
+            });
+            // Less than `TIME_TO_NOTE`, so only the other error can end the
+            // program before this is over.
+            std::thread::sleep(Duration::from_millis(1500));
+            println!("{WENT_ON}");
+        })
+    }
+
+    /// Does nothing unless the test below starts it as a program of its own.
+    #[test]
+    fn child_with_an_error_not_handled_elsewhere() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        protect().unwrap();
+        // SAFETY: the function stays for as long as the program runs.
+        unsafe { SetUnhandledExceptionFilter(Some(fails_elsewhere)) };
+        println!("{READY}");
+        // SAFETY: none, this is the first error.
+        unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
+    }
+
+    #[test]
+    fn an_error_that_nobody_handles_ends_the_noting() {
+        let out = run("child_with_an_error_not_handled_elsewhere");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(READY), "{out:?}");
+        assert!(!said.contains(WENT_ON), "{out:?}");
         assert_eq!(out.status.code(), Some(1), "{out:?}");
     }
 
@@ -450,5 +497,51 @@ mod tests {
         assert!(said.contains(READY), "{out:?}");
         assert!(!said.contains(NOTED), "{out:?}");
         assert_eq!(out.status.code(), Some(1), "{out:?}");
+    }
+
+    /// Not null, but no handle of anything.
+    fn no_event() -> *mut c_void {
+        std::ptr::without_provenance_mut(0x7FFF_FFF0)
+    }
+
+    /// Does nothing unless the test below starts it as a program of its own.
+    #[test]
+    fn child_that_cannot_wake_the_timer() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        ENDS.store(no_event(), Ordering::Relaxed);
+        println!("{READY}");
+        end_with(|| println!("{NOTED}"));
+    }
+
+    #[test]
+    fn nothing_is_noted_if_the_timer_cannot_be_woken() {
+        let out = run("child_that_cannot_wake_the_timer");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(READY), "{out:?}");
+        assert!(!said.contains(NOTED), "{out:?}");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+    }
+
+    /// Does nothing unless the test below starts it as a program of its own.
+    #[test]
+    fn child_whose_wait_fails() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        ENDS.store(no_event(), Ordering::Relaxed);
+        // SAFETY: Windows refuses a handle of nothing.
+        assert_eq!(unsafe { end_after_a_while(no_event()) }, 0);
+        assert!(ENDS.load(Ordering::Relaxed).is_null());
+        println!("{NOTED}");
+    }
+
+    #[test]
+    fn a_failed_wait_turns_off_the_noting() {
+        let out = run("child_whose_wait_fails");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(NOTED), "{out:?}");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
     }
 }
