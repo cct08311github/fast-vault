@@ -408,6 +408,7 @@ mod tests {
     /// error is being noted.
     unsafe extern "system" fn fails_elsewhere(_: *const EXCEPTION_POINTERS) -> i32 {
         end_with(|| {
+            println!("{NOTED}");
             std::thread::spawn(|| {
                 // SAFETY: none, this is the second error.
                 unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
@@ -438,6 +439,7 @@ mod tests {
         let out = run("child_with_an_error_not_handled_elsewhere");
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(said.contains(READY), "{out:?}");
+        assert!(said.contains(NOTED), "{out:?}");
         assert!(!said.contains(WENT_ON), "{out:?}");
         assert_eq!(out.status.code(), Some(1), "{out:?}");
     }
