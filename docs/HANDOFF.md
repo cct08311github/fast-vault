@@ -2,7 +2,7 @@
 
 **接力棒：** 進行中，Claude（2026-12-27 13:25 台灣時間起）。工作分支：claude/project-thread-o4c3qq。
 
-最後更新：2026-12-25，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
+最後更新：2026-12-27，Claude。接手與交棒的步驟見 [AGENTS.md](../AGENTS.md)。
 
 ## 現況
 
@@ -11,15 +11,15 @@
 - Gemini 審查：全部程式碼與設計第 9 節分十份看過一輪（提交 `3b56205`），屬實的都已修正，每一項的處理在 [reviews/gemini-code-1.md](reviews/gemini-code-1.md)。Gemini 複查完五份（提交 `a061265`），屬實的已修正，見 [reviews/gemini-code-1-recheck.md](reviews/gemini-code-1-recheck.md)；**其餘五份還沒複查，這次的修正也還沒複查**。具名對話都在 簽章專用的 Mac，複查要在同一個對話進行。
 - 完成、未完成與設計第 5 版還沒寫進程式的部分，逐項列在 `docs/progress.md`，這裡不重複。
 - 審查：設計經 Fable 三輪、Gemini 三輪審查。之後補進設計的低風險細節還沒複查。**程式碼：Fable 看過兩次並複查，摘要在 `docs/reviews/`；第 3 次複查到 `9169a83`，發現的五個小項已修正，修正已由 Fable 複查有效，但還沒在 Windows 跑過（沒有改 Windows 專用的程式；等 Gemini 複查的修正收齊再一起跑）。**
-- Windows 檢查要花錢，標籤與規則見 AGENTS.md。
+- 錯誤日誌在草稿 PR 7（目標是本分支），用到 fast-common 的草稿 PR 13。它納入這一輪的 Gemini 與 Fable 審查；審完前不合併。
 
 ## 下一步
 
 停下時工作區沒有未提交的內容，提交 `f883bc0` 的 Linux、Wine 與互通測試都通過，**但還沒在 Windows 跑過**。依序做：
 
-1. 其餘五份 Gemini 複查：`vault-win`、`vault-app`、`vault-window`、`vault-pages`、`vault-core-import`；再請第一批的 `vault-flow`、`vault-store`、`vault-core-crypto`、`vault-core-tree` 確認這次的修正。材料已在 簽章專用的 Mac 的專案目錄備好（`.work/gemini-code-1-r2c` 與 `r3`），還沒送出。只有 Claude 這邊能送；Codex 接手時先跳過，不可當成已審查。
+1. 其餘五份 Gemini 複查：`vault-win`、`vault-app`、`vault-window`、`vault-pages`、`vault-core-import`；`vault-win` 與 `vault-window` 兩份另附 PR 7。之後再請第一批的 `vault-flow`、`vault-store`、`vault-core-crypto`、`vault-core-tree` 確認這次的修正。2026-12-27 下午開始送出。只有 Claude 這邊能送；Codex 接手時先跳過，不可當成已審查。
 2. 逐項查證並修正，記在 `docs/reviews/gemini-code-1-recheck.md`。
-3. 請 Fable 複查 `4c3bf5e` 之後的修改。
+3. 請 Fable 複查提交「Refuse look-alike spaces in a new master password」起的所有修改，以及 PR 7。
 4. 修正收齊、本機與 Wine 都通過後，貼一次 `check` 標籤。
 
 

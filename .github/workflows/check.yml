@@ -1,4 +1,4 @@
-# Costs money on this private repository, so it runs only when asked: put a
+# Takes long, so it runs only when asked: put a
 # label on the pull request (remove it first if it is already there).
 #   check-window   only the test of the real window
 #   check          all tests
