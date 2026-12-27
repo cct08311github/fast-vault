@@ -48,9 +48,11 @@ impl Page {
         // SAFETY: the page just made.
         if unsafe { VirtualLock(page.secret.as_ptr().cast(), SIZE) } == 0 {
             EXPOSED.store(true, Ordering::Relaxed);
+            fast_log::error("Keys", "Lock");
         }
         page.plain().copy_from_slice(secret);
         if !page.encrypt() {
+            fast_log::error("Keys", "Exposed");
             // It stays readable, but it has to be the right one.
             page.plain().copy_from_slice(secret);
         }
@@ -83,7 +85,7 @@ impl Page {
             };
         if !done {
             // What is there now is no key. Saving with it would destroy the vault.
-            crate::process::die();
+            crate::process::end_with(|| fast_log::error("Keys", "Decrypt"));
         }
         self.encrypted = false;
     }
@@ -107,7 +109,9 @@ impl Drop for InUse<'_> {
         // Nobody says what is there after a failure, so the key is not used
         // again. If it never worked, it was not tried either.
         if self.1 && !self.0.encrypt() {
-            crate::process::die();
+            // The page still holds the key as it is.
+            self.0.plain().zeroize();
+            crate::process::end_with(|| fast_log::error("Keys", "Encrypt"));
         }
     }
 }
@@ -127,7 +131,7 @@ pub fn keep(secret: &Secret) -> Arc<dyn Guard> {
     match Page::new(secret) {
         Some(page) => Arc::new(Guarded(Mutex::new(page))),
         // Not even one page is left; nothing would work any more.
-        None => crate::process::die(),
+        None => crate::process::end_with(|| fast_log::error("Keys", "NoMemory")),
     }
 }
 

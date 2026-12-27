@@ -23,11 +23,16 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     env:
+      # Names the build in the log and in the properties of the program.
+      # On a label run github.sha is a merge commit that is not kept, so the
+      # head of the pull request is built and named.
+      FASTVAULT_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
       ONLY_WINDOW: ${{ github.event.label.name == 'check-window' }}
       RELEASE: ${{ github.event_name == 'workflow_dispatch' || github.event.label.name == 'check-release' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - if: env.RELEASE == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -55,6 +60,26 @@ jobs:
           }
       - if: env.RELEASE == 'true'
         run: cargo build --locked --release -p fast-vault
+      # The upload below fails only if both are missing.
+      - if: env.RELEASE == 'true'
+        shell: powershell
+        run: |
+          foreach ($file in 'target/release/fast-vault.exe', 'target/release/fast_vault.pdb') {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "$file is missing" }
+          }
+          $version = (Get-Item target/release/fast-vault.exe).VersionInfo.ProductVersion
+          $commit = $env:FASTVAULT_COMMIT.Substring(0, 8)
+          if (-not $version.EndsWith($commit)) { throw "version $version does not name $commit" }
+      # Names the calls that a log from this very build has in it (see log/SPEC.md of fast-common).
+      - if: env.RELEASE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: symbols
+          path: |
+            target/release/fast-vault.exe
+            target/release/fast_vault.pdb
+          if-no-files-found: error
+          retention-days: 90
       # To be tried by hand on another computer. Not a release.
       - if: env.RELEASE == 'true'
         shell: powershell

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Runs the test of the real window on Linux, under Wine, in seconds and for free.
 # It does not replace the check on Windows, and the pictures it takes stay black.
+# Under Wine the test leaves out its checks of the log, which refuses Wine.
 #
 #   scripts/wine-test.sh [options for the test program]
 #

@@ -188,6 +188,7 @@ impl App {
         let problem = self.problem.take();
         match look {
             Err(e) => {
+                words::note(&e);
                 self.screen = Screen::Stuck(e);
                 self.open();
             }
@@ -195,8 +196,14 @@ impl App {
                 self.state = state;
                 match look {
                     Look::New => self.start_new(),
-                    Look::Ready(copies) => self.gate(Arc::new(copies), false, None, false),
-                    Look::Choose(copies) => self.gate(Arc::new(copies), true, None, false),
+                    Look::Ready(copies) => {
+                        note_unreadable(&copies);
+                        self.gate(Arc::new(copies), false, None, false);
+                    }
+                    Look::Choose(copies) => {
+                        note_unreadable(&copies);
+                        self.gate(Arc::new(copies), true, None, false);
+                    }
                 }
             }
         }
@@ -494,5 +501,14 @@ impl App {
         } else {
             self.go(Page::Entry);
         }
+    }
+}
+
+/// Notes why copies cannot be opened as they arrive, not each time a page
+/// shows it.
+#[track_caller]
+pub(super) fn note_unreadable(copies: &[Copy]) {
+    for e in copies.iter().filter_map(|c| c.head.as_ref().err()) {
+        words::note_own(e);
     }
 }

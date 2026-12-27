@@ -13,6 +13,7 @@ unsafe_op_in_unsafe_fn = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [target.'cfg(windows)'.dependencies]
+fast-log = { workspace = true }
 getrandom = { workspace = true }
 vault-core = { workspace = true }
 vault-store = { workspace = true }
@@ -36,4 +37,8 @@ zeroize = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 vault-flow = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = [
+  "Win32_Security",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }

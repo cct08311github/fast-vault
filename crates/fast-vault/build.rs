@@ -2,13 +2,15 @@
 //! of this century, in the program and in the test of its window. Written out
 //! here so that building needs no third-party tool.
 
-use std::env::var;
+use std::env::{var, var_os};
 use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=fast-vault.manifest");
     println!("cargo:rerun-if-changed=fast-vault.ico");
+    println!("cargo:rerun-if-env-changed=FASTVAULT_COMMIT");
+    println!("cargo:rustc-env=FASTVAULT_BUILD={}", build());
     if var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -31,6 +33,8 @@ fn main() {
         args.push(format!("/MANIFESTINPUT:{}", manifest.display()));
         // Libraries come from System32 only, never from next to the program.
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        // Names the file with the symbols without the folder it was built in.
+        println!("cargo:rustc-link-arg-bins=/PDBALTPATH:%_PDB%");
     } else {
         // For trying things out on Linux, with MinGW and Wine.
         res.extend(resource(24, 1, &std::fs::read(manifest).unwrap()));
@@ -79,6 +83,23 @@ fn icon(res: &mut Vec<u8>, ico: &[u8]) {
     res.extend(resource(14, 1, &list));
 }
 
+/// The version, with the commit it was built from where the build is told of
+/// one: every trial has the same version.
+fn build() -> String {
+    let version = var("CARGO_PKG_VERSION").unwrap();
+    let commit = var_os("FASTVAULT_COMMIT").unwrap_or_default();
+    if commit.is_empty() {
+        return version;
+    }
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    let commit = commit
+        .to_str()
+        .filter(|c| c.len() >= 8 && c.bytes().all(hex));
+    let commit = commit.expect("FASTVAULT_COMMIT is no commit");
+    // The log keeps a `-` as it is.
+    format!("{version}-{}", &commit[..8])
+}
+
 /// What the properties of the file show.
 fn version() -> Vec<u8> {
     let version = var("CARGO_PKG_VERSION").unwrap();
@@ -112,7 +133,7 @@ fn version() -> Vec<u8> {
         text("InternalName", "fast-vault"),
         text("OriginalFilename", "FastVault.exe"),
         text("ProductName", "FastVault"),
-        text("ProductVersion", &version),
+        text("ProductVersion", &build()),
     ];
     let table = block("040404b0", 0, 1, &[], &texts);
     let texts = block("StringFileInfo", 0, 1, &[], &[table]);

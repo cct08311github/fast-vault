@@ -10,8 +10,10 @@ use fast_vault::win::frame::{create, dispatch, end, look};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{s, w};
 
 const ONE: &str = "tulip7 Kanban glacier ox";
 
@@ -282,7 +284,14 @@ fn a_vault_from_its_making_to_the_next_start() {
     until("the draft", |a| matches!(a.page, Page::Drafts));
     w.picture("7-draft");
 
-    // Closing waits for what is under way.
+    close(hwnd);
+    assert!(root.join("drafts").read_dir().unwrap().next().is_some());
+
+    the_next_start_notes_a_damaged_copy(&base, &root);
+}
+
+/// Closing waits for what is under way.
+fn close(hwnd: HWND) {
     // SAFETY: no pointers are passed.
     unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
     let start = Instant::now();
@@ -296,5 +305,66 @@ fn a_vault_from_its_making_to_the_next_start() {
         }
     }
     end();
-    assert!(root.join("drafts").read_dir().unwrap().next().is_some());
+}
+
+/// Only Wine has this in its `ntdll`.
+fn under_wine() -> bool {
+    // SAFETY: both names end in zero, and every process has this library.
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).unwrap();
+        GetProcAddress(ntdll, s!("wine_get_version")).is_some()
+    }
+}
+
+/// The log, which can be started once in a process, has a copy that cannot be
+/// read noted as it arrives, and knows when Windows ends the session.
+fn the_next_start_notes_a_damaged_copy(base: &Path, root: &Path) {
+    if under_wine() {
+        println!(
+            "left out: the checks of the log. Wine gives every process raised \
+             rights, and the log refuses those."
+        );
+        return;
+    }
+    // With a drive, which the log asks for and a path of a build on Linux
+    // lacks.
+    let folder = std::path::absolute(base.join("frame-log")).unwrap();
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(fast_log::start(&folder, "9.8.7"));
+    // New content that waits to take the place of the vault, but is no vault.
+    let damaged = root.join("vault.pending-9-0123456789abcdef.kdbx");
+    std::fs::write(damaged, "not a vault").unwrap();
+
+    let hwnd = create(root.into()).unwrap();
+    // SAFETY: a window of this thread.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetFocus(Some(hwnd));
+    }
+    until("the choice", |a| matches!(a.screen, Screen::Gate { .. }));
+    // Pages are built anew each time. The log writes a repeated error the
+    // 1st and 10th time, so more often than that.
+    for _ in 0..12 {
+        // SAFETY: a window of this thread, and no pointers.
+        unsafe {
+            SendMessageW(hwnd, WM_SIZE, None, None);
+            let _ = UpdateWindow(hwnd);
+        }
+        pump();
+    }
+    let log = std::fs::read_to_string(folder.join("Logs/errors.log")).unwrap();
+    let noted = log
+        .lines()
+        .filter(|l| l.contains(" kind=error stage=Vault ") && l.contains(" cause=NotKdbx"));
+    assert_eq!(noted.count(), 1, "{log}");
+
+    // Holds the time of the start until the program ends as it should. Only
+    // its size is asked for, as the log keeps the file locked.
+    let running = folder.join("Logs/running");
+    let size = || std::fs::metadata(&running).unwrap().len();
+    assert!(size() > 0);
+    // SAFETY: a window of this thread, and no pointers.
+    unsafe { SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(1)), Some(LPARAM(0))) };
+    assert_eq!(size(), 0);
+    close(hwnd);
 }

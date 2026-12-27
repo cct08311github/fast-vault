@@ -50,20 +50,28 @@ fn occupied(e: &io::Error) -> bool {
     is(e, &codes)
 }
 
+/// To be called by name: handed over as it is, it would note its own place.
+#[track_caller]
 fn told(e: io::Error) -> DiskError {
     match e.kind() {
         _ if occupied(&e) => DiskError::Busy,
         _ if is(&e, &[ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]) => DiskError::AlreadyExists,
         io::ErrorKind::NotFound => DiskError::NotFound,
-        kind => DiskError::Other(kind),
+        kind => {
+            // The number of Windows goes no further than here.
+            fast_log::error("Disk", &e);
+            DiskError::Other(kind)
+        }
     }
 }
 
 /// Moving over or away a file that somebody has open is reported as "access
 /// denied", just like missing rights.
+#[track_caller]
 fn told_of_move(e: io::Error, paths: &[&Path]) -> DiskError {
     match is(&e, &[ERROR_ACCESS_DENIED]) {
         true if paths.iter().any(|p| refused(p)) => {
+            fast_log::error("Disk", &e);
             DiskError::Other(io::ErrorKind::PermissionDenied)
         }
         true => DiskError::Busy,
@@ -194,14 +202,14 @@ impl WinDisk {
 
 impl Disk for WinDisk {
     fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
-        let (file, about) = open(path, false, self.is_ours(path)).map_err(told)?;
+        let (file, about) = open(path, false, self.is_ours(path)).map_err(|e| told(e))?;
         if about.len() > max {
             return Err(DiskError::TooLarge);
         }
         let mut bytes = Vec::with_capacity(usize::try_from(about.len()).unwrap_or(0));
         file.take(max.saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(told)?;
+            .map_err(|e| told(e))?;
         if bytes.len() as u64 > max {
             return Err(DiskError::TooLarge);
         }
@@ -210,7 +218,7 @@ impl Disk for WinDisk {
 
     fn create_new(&self, path: &Path, bytes: &[u8]) -> Result<(), DiskError> {
         let written = Self::create(path, self.is_ours(path))
-            .map_err(told)?
+            .map_err(|e| told(e))?
             .write_all(bytes);
         written.map_err(|e| {
             let _ = fs::remove_file(path);
@@ -227,8 +235,8 @@ impl Disk for WinDisk {
             synced = file.sync_all();
             Ok(())
         })
-        .map_err(told)?;
-        synced.map_err(told)
+        .map_err(|e| told(e))?;
+        synced.map_err(|e| told(e))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<(), DiskError> {
@@ -245,15 +253,15 @@ impl Disk for WinDisk {
 
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError> {
         if self.is_ours(dir) {
-            let about = fs::symlink_metadata(dir).map_err(told)?;
-            no_link(&about).map_err(told)?;
+            let about = fs::symlink_metadata(dir).map_err(|e| told(e))?;
+            no_link(&about).map_err(|e| told(e))?;
         }
         let mut found = Vec::new();
-        for item in fs::read_dir(dir).map_err(told)? {
-            let item = item.map_err(told)?;
+        for item in fs::read_dir(dir).map_err(|e| told(e))? {
+            let item = item.map_err(|e| told(e))?;
             // Our own names are all plain text; others do not concern us.
             if let Ok(name) = item.file_name().into_string() {
-                let is_dir = item.file_type().map_err(told)?.is_dir();
+                let is_dir = item.file_type().map_err(|e| told(e))?.is_dir();
                 found.push(DirItem { name, is_dir });
             }
         }
@@ -261,7 +269,7 @@ impl Disk for WinDisk {
     }
 
     fn create_dir(&self, path: &Path) -> Result<(), DiskError> {
-        self.make_dir(path).map_err(told)
+        self.make_dir(path).map_err(|e| told(e))
     }
 
     fn wait(&self, millis: u64) {

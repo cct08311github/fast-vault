@@ -1,5 +1,6 @@
 //! What is said to the user, where it does not belong to one page.
 
+use fast_log::Cause;
 use time::OffsetDateTime;
 use vault_core::error::Error as VaultError;
 use vault_core::import::ImportError;
@@ -11,7 +12,31 @@ use zeroize::Zeroizing;
 
 pub const NO_COPY: &str = "剪貼簿正被其他程式使用，沒有複製";
 
+/// Whoever tells of an error notes it in the log as well (design 6.4).
+#[track_caller]
 pub fn error(e: &Error) -> String {
+    note(e);
+    describe(e)
+}
+
+/// For an error that a page shows: once, when it arrives.
+#[track_caller]
+pub fn note(e: &Error) {
+    if let Some((stage, cause)) = unexpected(e) {
+        fast_log::error(stage, cause);
+    }
+}
+
+/// The same for a file of the vault itself that cannot be read.
+#[track_caller]
+pub fn note_own(e: &VaultError) {
+    if let Some((stage, cause)) = unexpected_own(e) {
+        fast_log::error(stage, cause);
+    }
+}
+
+/// The words alone, for pages, which are built anew again and again.
+pub fn describe(e: &Error) -> String {
     match e {
         Error::Vault(e) => vault(e).into(),
         Error::Files(e) => file(e).into(),
@@ -23,6 +48,64 @@ pub fn error(e: &Error) -> String {
         Error::Unread => "有一份較新的內容現在讀不出來，可能正被防毒或其他程式使用。請稍候再試；先開舊的那份，之後會多出兩份不同的內容要選。".into(),
         Error::RecoveryCode => "復原碼有誤，請照紙上再輸入一次。".into(),
     }
+}
+
+/// What to note of an error: names that are written here, and never what it is
+/// about. A mistyped password or a wrong choice is none.
+fn unexpected(e: &Error) -> Option<(&'static str, Cause)> {
+    let vault = |name: &'static str| Some(("Vault", name.into()));
+    let files = |name: &'static str| Some(("Files", name.into()));
+    match e {
+        Error::Vault(e) => match e {
+            VaultError::NotKdbx
+            | VaultError::UnsupportedVersion { .. }
+            | VaultError::Unsupported(_)
+            | VaultError::WrongKeyOrDamaged
+            | VaultError::WrongPassword
+            | VaultError::Placeholder => None,
+            VaultError::HeaderDamaged => vault("HeaderDamaged"),
+            VaultError::KdfLimits => vault("KdfLimits"),
+            VaultError::Damaged(_) => vault("Damaged"),
+            VaultError::TooLarge => vault("TooLarge"),
+            VaultError::BadXml => vault("BadXml"),
+            VaultError::Random => vault("Random"),
+            VaultError::SelfCheck => vault("SelfCheck"),
+            VaultError::ReadOnly => vault("ReadOnly"),
+            VaultError::NotFound => vault("NotFound"),
+        },
+        Error::Files(e) => match e {
+            // Noted where it happened, with the number of Windows.
+            FileError::Disk(DiskError::Other(_)) => None,
+            FileError::Disk(DiskError::NotFound) => files("NotFound"),
+            FileError::Disk(DiskError::AlreadyExists) => files("AlreadyExists"),
+            FileError::Disk(DiskError::Busy) => files("Busy"),
+            FileError::Random => files("Random"),
+            FileError::TooLarge | FileError::Disk(DiskError::TooLarge) => files("TooLarge"),
+            FileError::Verify => files("Verify"),
+            FileError::NotCovered => files("NotCovered"),
+            FileError::Missing => files("Missing"),
+            FileError::NotRecorded => files("NotRecorded"),
+        },
+        Error::Unread => files("Unread"),
+        Error::SaveInProgress
+        | Error::NewPasswordFirst
+        | Error::WrongPassword
+        | Error::WeakPassword(_)
+        | Error::NotInPlace
+        | Error::RecoveryCode => None,
+    }
+}
+
+/// A file a person picked may well be of another kind; one of the vault's own
+/// may not.
+fn unexpected_own(e: &VaultError) -> Option<(&'static str, Cause)> {
+    let name = match e {
+        VaultError::NotKdbx => "NotKdbx",
+        VaultError::UnsupportedVersion { .. } => "UnsupportedVersion",
+        VaultError::Unsupported(_) => "Unsupported",
+        _ => return unexpected(&Error::Vault(*e)),
+    };
+    Some(("Vault", name.into()))
 }
 
 fn vault(e: &VaultError) -> &'static str {
@@ -177,6 +260,56 @@ mod tests {
         };
         assert_eq!(lines("-"), ["AB-CD-EF-", "GH-IJ-KL-", "MN"]);
         assert_eq!(lines(" - "), ["AB - CD - EF -", "GH - IJ - KL -", "MN"]);
+    }
+
+    #[test]
+    fn a_wrong_choice_is_not_noted() {
+        for e in [
+            Error::WrongPassword,
+            Error::WeakPassword(WeakPassword::Unseen),
+            Error::WeakPassword(WeakPassword::TooShort),
+            Error::WeakPassword(WeakPassword::TooGuessable),
+            Error::RecoveryCode,
+            Error::Vault(VaultError::WrongPassword),
+            Error::Vault(VaultError::WrongKeyOrDamaged),
+            // The disk has noted it already.
+            Error::Files(FileError::Disk(DiskError::Other(
+                std::io::ErrorKind::PermissionDenied,
+            ))),
+        ] {
+            assert_eq!(unexpected(&e), None, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn a_real_error_is_noted_by_name() {
+        for (e, stage, name) in [
+            (Error::Vault(VaultError::Damaged("")), "Vault", "Damaged"),
+            (Error::Files(FileError::Verify), "Files", "Verify"),
+            (
+                Error::Files(FileError::Disk(DiskError::Busy)),
+                "Files",
+                "Busy",
+            ),
+        ] {
+            assert_eq!(unexpected(&e), Some((stage, Cause::Name(name))), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_the_vault_that_is_of_another_kind_is_noted() {
+        let version = VaultError::UnsupportedVersion { major: 3, minor: 1 };
+        for (e, name) in [
+            (VaultError::NotKdbx, "NotKdbx"),
+            (version, "UnsupportedVersion"),
+            (VaultError::Unsupported("a key file"), "Unsupported"),
+        ] {
+            let wanted = Some(("Vault", Cause::Name(name)));
+            assert_eq!(unexpected_own(&e), wanted, "{e:?}");
+            // Picked to be imported, it is a wrong choice.
+            assert_eq!(unexpected(&Error::Vault(e)), None, "{e:?}");
+        }
+        assert_eq!(unexpected_own(&VaultError::WrongPassword), None);
     }
 
     #[test]

@@ -38,10 +38,22 @@ fn expose() {
 pub fn run() {
     // Lessens accidental reading only, so a step an old Windows does not
     // know is no reason not to start.
-    if vault_win::process::protect().is_err() {
+    let protected = vault_win::process::protect();
+    // The hooks for crashes are set by now and need no more than this.
+    if let Ok(root) = folder() {
+        vault_win::process::start_log(&root.join("FastVault"), env!("FASTVAULT_BUILD"));
+    }
+    if let Err(e) = protected {
+        fast_log::error("Protect", &e);
         expose();
     }
+    window();
+    fast_log::end();
+}
+
+fn window() {
     if !vault_core::guard::keep_keys_with(vault_win::memory::keep) {
+        fast_log::error("Protect", "Keys");
         return failed("無法保護記憶體中的金鑰。");
     }
     if already_running() {
@@ -63,7 +75,10 @@ pub fn run() {
             }
             frame::end();
         }
-        Err(e) => failed(&e.to_string()),
+        Err(e) => {
+            fast_log::error("Window", e.code().0);
+            failed(&e.to_string());
+        }
     }
 }
 
