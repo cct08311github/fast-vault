@@ -104,7 +104,7 @@ impl Menu {
             add("開啟網址", "Ctrl+U", Pick::Act(Act::OpenUrl));
         }
         if there {
-            add("看舊版本", "", Pick::Act(Act::History));
+            add("看修改歷程", "", Pick::Act(Act::History));
         }
         add("匯入", "", Pick::Act(Act::ImportFile));
         add("從備份還原", "", Pick::Act(Act::Copies));

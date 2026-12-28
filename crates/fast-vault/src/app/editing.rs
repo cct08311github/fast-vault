@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// The box of a field of the user's own, with its value in it. The one-line
+/// control may cut or change a text with line breaks.
+pub(super) fn custom_box(name: &str, protected: bool, value: &str) -> Input {
+    let kind = if protected {
+        Kind::Secret
+    } else if value.contains(['\r', '\n']) {
+        Kind::Lines
+    } else {
+        Kind::Line
+    };
+    Input::new(kind, name, "").with(value)
+}
+
 impl App {
     pub(super) fn edit(&mut self, editor: Editor, fields: Vec<DraftField>) {
         self.drop_inputs();
@@ -13,18 +26,13 @@ impl App {
         self.put(Slot::Notes, Input::new(Kind::Lines, "備註", ""));
         self.put(Slot::CustomName, line("新增自訂欄位", "欄位名稱"));
         for (n, (name, protected)) in editor.custom.iter().enumerate() {
-            let kind = if *protected { Kind::Secret } else { Kind::Line };
-            self.put(Slot::Custom(n), Input::new(kind, name, ""));
+            let value = fields.iter().find(|f| f.name == *name);
+            let value = value.map_or("", |f| &f.value);
+            self.put(Slot::Custom(n), custom_box(name, *protected, value));
         }
-        for field in &fields {
-            let slot = match STANDARD.iter().find(|(name, _)| *name == field.name) {
-                Some((_, slot)) => Some(*slot),
-                None => {
-                    let at = editor.custom.iter().position(|(n, _)| *n == field.name);
-                    at.map(Slot::Custom)
-                }
-            };
-            if let Some(input) = slot.and_then(|s| self.inputs.get_mut(&s)) {
+        for (name, slot) in STANDARD {
+            let field = fields.iter().find(|f| f.name == name);
+            if let (Some(field), Some(input)) = (field, self.inputs.get_mut(&slot)) {
                 input.text.set(&field.value);
             }
         }

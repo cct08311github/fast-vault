@@ -1128,11 +1128,87 @@ fn a_field_can_be_protected_without_changing_it() {
     assert!(!is(&vault));
     vault.edit_entry(&a, &[pin(true)], NOW).unwrap();
     assert!(is(&vault));
-    // Once protected it stays so, and that is no change.
+    // The same again is no change.
     let versions = vault.version_times(&a).len();
-    vault.edit_entry(&a, &[pin(false)], NOW).unwrap();
-    assert!(is(&vault));
+    vault.edit_entry(&a, &[pin(true)], NOW).unwrap();
     assert_eq!(vault.version_times(&a).len(), versions);
+    // Opened up again, which is one.
+    vault.edit_entry(&a, &[pin(false)], NOW).unwrap();
+    assert!(!is(&vault));
+    assert_eq!(vault.version_times(&a).len(), versions + 1);
+    let (again, _) = unlock(&prepare(&vault).bytes, "one", None);
+    assert!(!is(&again));
+    // A standard field stays as the file protects it.
+    let open = set("Password", "x1");
+    vault.edit_entry(&a, &[open], NOW).unwrap();
+    assert!(vault.field_names(&a).contains(&("Password".into(), true)));
+}
+
+#[test]
+fn each_change_adds_one_version_which_is_told_by_names() {
+    let mut vault = create();
+    let a = add(&mut vault, "a", "x1");
+    let count = |vault: &Vault| vault.version_times(&a).len();
+    let pin = |value, protected| FieldEdit {
+        protected,
+        ..set("PIN", value)
+    };
+    let gone = FieldEdit {
+        name: "PIN",
+        value: None,
+        protected: false,
+    };
+    let steps = [
+        vec![set("Password", "x2"), set("Notes", "n")],
+        vec![pin("1234", false)],
+        vec![pin("1234", true)],
+        vec![pin("5678", true)],
+        vec![gone],
+        vec![set("Title", "b"), set("UserName", "u"), set("URL", "w")],
+    ];
+    for (n, edits) in steps.iter().enumerate() {
+        vault.edit_entry(&a, edits, NOW).unwrap();
+        assert_eq!(count(&vault), n + 1);
+        vault.edit_entry(&a, edits, NOW).unwrap();
+        assert_eq!(count(&vault), n + 1);
+    }
+    vault.attach(&a, "f", b"data", NOW).unwrap();
+    let told: [&[&str]; 7] = [
+        &["Password", "Notes"],
+        &["PIN"],
+        &["PIN"],
+        &["PIN"],
+        &["PIN"],
+        &["Title", "UserName", "URL"],
+        &[],
+    ];
+    for (n, fields) in told.iter().enumerate() {
+        let changes = vault.version_changes(&a, n).unwrap();
+        assert_eq!(changes.fields, *fields, "{n}");
+        assert_eq!(changes.attachments, n == 6, "{n}");
+    }
+    assert!(vault.version_changes(&a, 7).is_none());
+    // Ten are kept, the oldest going first.
+    for n in 0..5 {
+        let password = format!("y{n}");
+        vault
+            .edit_entry(&a, &[set("Password", &password)], NOW)
+            .unwrap();
+    }
+    assert_eq!(count(&vault), 10);
+    assert_eq!(vault.history_limit(), Some(10));
+
+    // As another program may set it.
+    for (set_to, limit, kept) in [("-1", None, 11), ("3", Some(3), 3), ("0", Some(0), 0)] {
+        let bytes = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+            let meta = db.root.child_mut("Meta").unwrap();
+            meta.set_text("HistoryMaxItems", set_to);
+        });
+        let (mut other, _) = unlock(&bytes, "one", None);
+        assert_eq!(other.history_limit(), limit);
+        other.edit_entry(&a, &[set("Password", "z")], NOW).unwrap();
+        assert_eq!(other.version_times(&a).len(), kept, "{set_to}");
+    }
 }
 
 #[test]

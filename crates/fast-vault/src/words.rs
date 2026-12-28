@@ -142,11 +142,15 @@ fn file(e: &FileError) -> &'static str {
     }
 }
 
+/// Said once before a new master password that is only modest is taken.
+pub const MODEST: &str =
+    "這個主密碼可以用，但檔案萬一外流，比較容易被猜出。加長會更安全；要照用，請再按一次。";
+
 pub fn weak(w: WeakPassword) -> &'static str {
     match w {
         WeakPassword::Unseen => "夾帶了看不見的字元，之後會打不出來。請用鍵盤輸入",
-        WeakPassword::TooShort => "至少要 12 個字",
-        WeakPassword::TooGuessable => "太容易猜到。建議使用「產生一組」",
+        WeakPassword::TooShort => "至少要 8 個字",
+        WeakPassword::TooGuessable => "太容易猜到。多加幾個不相關的字，或用「產生一組」",
     }
 }
 

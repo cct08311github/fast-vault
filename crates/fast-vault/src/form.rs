@@ -195,7 +195,7 @@ pub enum Shown {
     Text(String),
     Mono(String),
     Dots,
-    /// While the button is held.
+    /// A secret the user asked to see.
     Open(zeroize::Zeroizing<String>),
 }
 
@@ -230,8 +230,6 @@ pub struct Form<A, S> {
     bar: Scrollbar,
     /// Where the pointer was last seen.
     pointer: Option<(f32, f32)>,
-    /// The act whose button is held down, for what shows only so long.
-    held: Option<A>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -248,7 +246,6 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Default for Form<A, S> {
             area: Rect::default(),
             bar: Scrollbar::new(Axis::Vertical),
             pointer: None,
-            held: None,
         }
     }
 }
@@ -293,7 +290,6 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
             && !self.stops().contains(&stop)
         {
             self.focus = None;
-            self.held = None;
         }
     }
 
@@ -366,7 +362,6 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
 
     fn set_focus(&mut self, focus: Option<(Stop<A, S>, Focus)>) {
         self.focus = focus;
-        self.held = None;
         for placed in &mut self.parts {
             for (act, button) in buttons_mut(&mut placed.part) {
                 button.focus = match focus {
@@ -396,11 +391,6 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
         let bottom = top + f64::from(rect.h + 2.0 * GAP);
         let to = self.bar.offset().max(bottom - f64::from(self.area.h));
         self.bar.scroll_to(to.min(top - f64::from(2.0 * GAP)));
-    }
-
-    /// The button being held, if the pointer is still on it.
-    pub fn held(&self) -> Option<A> {
-        self.held
     }
 
     pub fn place(&mut self, area: Rect, inputs: &mut Inputs<S>, m: &dyn Measure) {
@@ -486,7 +476,6 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
             Event::Move(x, y) => self.pointer = Some((x, y)),
             Event::Leave => self.pointer = None,
             Event::Wheel(notches) => {
-                self.held = None;
                 let step = f64::from(notches) * 3.0 * f64::from(CONTROL);
                 self.bar.scroll_to(self.bar.offset() - step);
                 return None;
@@ -499,11 +488,10 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
         let on_bar = matches!(*event, Event::Down(x, y) if self.bar.needed() && self.bar.rect.contains(x, y));
         let outside = matches!(*event, Event::Down(x, y) | Event::DoubleClick(x, y) if !self.area.contains(x, y));
         if self.bar.offset() != was || on_bar || outside {
-            self.held = None;
             return None;
         }
         let mut hit = None;
-        let mut held = None;
+        let mut pressed_on = None;
         for placed in &mut self.parts {
             if let Part::Input(slot) = &placed.part {
                 let Some(input) = inputs.get_mut(slot) else {
@@ -523,31 +511,21 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
             for (act, button) in buttons_mut(&mut placed.part) {
                 let down = matches!(*event, Event::Down(x, y) | Event::DoubleClick(x, y) if button.rect.contains(x, y));
                 if down && !button.disabled {
-                    held = Some(*act);
+                    pressed_on = Some(*act);
                 }
                 if button.event(event) {
                     hit = Some(Hit::Act(*act));
                 }
             }
         }
-        match *event {
-            Event::Down(..) | Event::DoubleClick(..) => {
-                match (&hit, held) {
-                    (Some(Hit::Focus(slot)), _) => {
-                        self.set_focus(Some((Stop::Input(*slot), Focus::Pointer)));
-                    }
-                    (_, Some(act)) => self.set_focus(Some((Stop::Act(act), Focus::Pointer))),
-                    _ => self.set_focus(None),
+        if matches!(*event, Event::Down(..) | Event::DoubleClick(..)) {
+            match (&hit, pressed_on) {
+                (Some(Hit::Focus(slot)), _) => {
+                    self.set_focus(Some((Stop::Input(*slot), Focus::Pointer)));
                 }
-                self.held = held;
+                (_, Some(act)) => self.set_focus(Some((Stop::Act(act), Focus::Pointer))),
+                _ => self.set_focus(None),
             }
-            Event::Up(..) | Event::CaptureLost | Event::Leave => self.held = None,
-            // The mouse has left what it holds down. The keyboard has not.
-            Event::Move(x, y) if matches!(self.focus, Some((_, Focus::Pointer))) => {
-                let on = |act| self.button(act).is_some_and(|b| b.rect.contains(x, y));
-                self.held = self.held.filter(|act| on(*act));
-            }
-            _ => {}
         }
         hit
     }
@@ -561,17 +539,11 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
                 let Some((Stop::Act(act), _)) = self.focus else {
                     return None;
                 };
-                // Space held down is like the mouse held down.
-                self.held = Some(act);
                 return Some(Hit::Act(act));
             }
             _ => {}
         }
         None
-    }
-
-    pub fn key_up(&mut self) {
-        self.held = None;
     }
 
     pub fn paint(&self, p: &mut Painter, inputs: &Inputs<S>, revealed: Option<S>) {

@@ -53,6 +53,14 @@ pub struct GroupInfo {
     pub in_bin: bool,
 }
 
+/// What differs between two states of an entry: names only, no value.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Changes {
+    /// The standard fields first, in their usual order.
+    pub fields: Vec<String>,
+    pub attachments: bool,
+}
+
 pub struct FieldEdit<'a> {
     pub name: &'a str,
     /// `None` removes the field; a standard one becomes empty.
@@ -96,6 +104,23 @@ fn open(value: &Element, sealer: &Sealer) -> Zeroizing<String> {
         Ok(text) => text.to_owned(),
         Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
     })
+}
+
+// Of those with the same name the first counts, as on show.
+fn first<T>(all: impl Iterator<Item = (String, T)>) -> BTreeMap<String, T> {
+    all.fold(BTreeMap::new(), |mut first, (name, value)| {
+        first.entry(name).or_insert(value);
+        first
+    })
+}
+
+fn strings(e: &Element) -> impl Iterator<Item = (String, Option<&Element>)> {
+    let strings = e.elements().filter(|e| is(e, "String"));
+    strings.filter_map(|e| Some((e.text_of("Key")?, e.child("Value"))))
+}
+
+fn files(e: &Element, db: &Database) -> BTreeMap<String, Zeroizing<Vec<u8>>> {
+    first(attached(e, db).map(|(name, b)| (name, b.data(&db.sealer))))
 }
 
 fn modified(e: &Element) -> Option<i64> {
@@ -372,21 +397,9 @@ impl Database {
 
     /// Whether fields, attachments and place of an entry are the same.
     pub(crate) fn same_entry(&self, mine: &Placed, other: &Self, theirs: &Placed) -> bool {
-        // Of those with the same name the first counts, as on show.
-        fn first<T>(all: impl Iterator<Item = (String, T)>) -> BTreeMap<String, T> {
-            all.fold(BTreeMap::new(), |mut first, (name, value)| {
-                first.entry(name).or_insert(value);
-                first
-            })
-        }
-        fn fields(e: &Element, sealer: &Sealer) -> BTreeMap<String, Option<Zeroizing<String>>> {
-            let strings = e.elements().filter(|e| is(e, "String"));
-            let value = |e: &Element| e.child("Value").map(|v| open(v, sealer));
-            first(strings.filter_map(|e| Some((e.text_of("Key")?, value(e)))))
-        }
-        fn files(e: &Element, db: &Database) -> BTreeMap<String, Zeroizing<Vec<u8>>> {
-            first(attached(e, db).map(|(name, b)| (name, b.data(&db.sealer))))
-        }
+        let fields = |e: &Element, sealer: &Sealer| {
+            first(strings(e).map(|(name, v)| (name, v.map(|v| open(v, sealer)))))
+        };
         (mine.group, mine.in_bin) == (theirs.group, theirs.in_bin)
             && fields(mine.entry, &self.sealer) == fields(theirs.entry, &other.sealer)
             && files(mine.entry, self) == files(theirs.entry, other)
@@ -441,7 +454,8 @@ impl Database {
         for edit in edits {
             let standard = self.protects(edit.name);
             let was = field(entry, edit.name).is_some_and(|v| v.sealed.is_some());
-            let protected = was || standard.unwrap_or(edit.protected);
+            // A standard one is never opened up; the user's own are as asked.
+            let protected = standard.map_or(edit.protected, |protect| was || protect);
             let gone =
                 |e: &Element| is(e, "String") && e.text_of("Key").as_deref() == Some(edit.name);
             entry.remove_elements(gone);
@@ -500,7 +514,7 @@ impl Database {
                 });
             }
             match (is, e.value) {
-                (Some(v), Some(new)) => same(v, new) && (v.sealed.is_some() || !e.protected),
+                (Some(v), Some(new)) => same(v, new) && v.sealed.is_some() == e.protected,
                 (is, new) => is.is_none() && new.is_none(),
             }
         })
@@ -577,6 +591,46 @@ impl Database {
         self.versions(id).nth(n).map(names).unwrap_or_default()
     }
 
+    /// What was changed after version `n`, to reach the next newer one or the
+    /// present entry.
+    pub fn version_changes(&self, id: &Id, n: usize) -> Option<Changes> {
+        let old = self.versions(id).nth(n)?;
+        let next = self.versions(id).nth(n.checked_add(1)?);
+        let new = match next {
+            Some(version) => version,
+            None => self.entry(id)?,
+        };
+        let (was, is) = (first(strings(old)), first(strings(new)));
+        fn value<'a>(found: Option<&Option<&'a Element>>) -> Option<&'a Element> {
+            found.copied().flatten()
+        }
+        let text = |v: Option<&Element>| v.map(|v| open(v, &self.sealer)).unwrap_or_default();
+        // For the standard ones, missing and empty are the same, and the file
+        // decides which to protect.
+        let standard = STANDARD
+            .iter()
+            .filter(|(name, ..)| text(value(was.get(*name))) != text(value(is.get(*name))));
+        let mut fields: Vec<String> = standard.map(|(name, ..)| (*name).into()).collect();
+        let names: BTreeSet<&String> = was.keys().chain(is.keys()).collect();
+        let own = names
+            .into_iter()
+            .filter(|name| self.protects(name).is_none());
+        fields.extend(
+            own.filter(|name| {
+                let (a, b) = (was.get(*name), is.get(*name));
+                let sealed = |v| value(v).map(|v| v.sealed.is_some());
+                a.is_some() != b.is_some()
+                    || sealed(a) != sealed(b)
+                    || text(value(a)) != text(value(b))
+            })
+            .cloned(),
+        );
+        Some(Changes {
+            fields,
+            attachments: files(old, self) != files(new, self),
+        })
+    }
+
     /// Brings back an earlier version, attachments included. A grant given to
     /// other credentials is lost.
     pub(crate) fn restore_version(&mut self, id: &Id, n: usize, now: i64) -> Result<()> {
@@ -600,6 +654,14 @@ impl Database {
         ["UserName", "Password"].map(|name| self.field(id, name))
     }
 
+    /// How many earlier versions of an entry are kept; `None` for all.
+    pub fn history_limit(&self) -> Option<usize> {
+        let meta = self.root.child("Meta");
+        let set = meta.and_then(|m| m.text_of("HistoryMaxItems")?.parse::<i64>().ok());
+        // A negative number means no limit.
+        set.map_or(Some(HISTORY_ITEMS), |n| usize::try_from(n).ok())
+    }
+
     /// Puts `entry` in the place of the present one, which goes into its
     /// history.
     fn supersede(&mut self, id: &Id, mut entry: Element, now: i64) -> Result<()> {
@@ -607,9 +669,7 @@ impl Database {
         version.remove_elements(|e| is(e, "History"));
         stamp(&mut entry, "LastModificationTime", now);
 
-        let keep = self.root.child("Meta");
-        let keep = keep.and_then(|m| m.text_of("HistoryMaxItems")?.parse::<i64>().ok());
-        let keep = keep.map_or(HISTORY_ITEMS, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        let keep = self.history_limit().unwrap_or(usize::MAX);
         if entry.child("History").is_none() {
             entry.push(Element::new("History"));
         }

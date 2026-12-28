@@ -1,7 +1,9 @@
 //! What each button does.
 
+use super::editing::custom_box;
 use super::*;
 use crate::lent::Lent;
+use vault_core::master_password::{Strength, check_new};
 
 impl App {
     pub(super) fn unlock(&mut self, key: Key) {
@@ -27,12 +29,22 @@ impl App {
                 input.error = None;
             }
         }
-        if let Err(weak) = vault_core::master_password::check_new(self.typed(Slot::New)) {
-            self.fault(Slot::New, words::weak(weak));
-            return None;
-        }
+        let strength = match check_new(self.typed(Slot::New)) {
+            Ok(strength) => strength,
+            Err(weak) => {
+                self.fault(Slot::New, words::weak(weak));
+                return None;
+            }
+        };
         if self.typed(Slot::New) != self.typed(Slot::Again) {
             self.fault(Slot::Again, "兩次輸入的不一樣");
+            return None;
+        }
+        // Asked last, when nothing else stands in the way.
+        if strength == Strength::Modest && !self.asked_modest {
+            self.asked_modest = true;
+            self.problem = Some(words::MODEST.into());
+            self.refresh();
             return None;
         }
         Some(self.secret(Slot::New))
@@ -49,6 +61,8 @@ impl App {
             act,
             Act::NewPassword
                 | Act::SuggestPassword
+                | Act::ShowTyped(Slot::New)
+                | Act::CopyTyped(Slot::New)
                 | Act::Lock
                 | Act::Cancel
                 | Act::Back
@@ -57,7 +71,26 @@ impl App {
         if self.session.is_some() && forced && !allowed {
             return;
         }
-        self.problem = None;
+        // Looking at a secret leaves what the page says.
+        if !matches!(act, Act::ShowField(_) | Act::ShowTyped(_)) {
+            self.problem = None;
+        }
+        // What is sent off is no longer to be read.
+        if matches!(
+            act,
+            Act::Create
+                | Act::Unlock
+                | Act::PickRecoveryFile
+                | Act::NewPassword
+                | Act::NewCode
+                | Act::ConfirmCode
+                | Act::Save
+                | Act::OpenOther
+                | Act::ForgetOld
+                | Act::RenameGroup
+        ) {
+            self.reveal = None;
+        }
         match act {
             Act::Look | Act::LookPast => {
                 self.look(act == Act::LookPast);
@@ -134,7 +167,20 @@ impl App {
                 }
             }
             Act::CopyField(field) => self.copy(field),
-            Act::ShowField(_) | Act::ShowTyped(_) => {}
+            Act::ShowField(field) => {
+                if let Some((id, version)) = self.shown() {
+                    self.toggle(Reveal::Stored(id, version, field));
+                }
+            }
+            Act::ShowTyped(slot) => self.toggle(Reveal::Typed(slot)),
+            Act::CopyTyped(slot) => {
+                // Not what opens the vault.
+                let ours = matches!(slot, Slot::New | Slot::Secret | Slot::Custom(_));
+                let text = self.secret(slot);
+                if ours && !text.is_empty() {
+                    self.hand_over(text, true);
+                }
+            }
             Act::OpenUrl => {
                 if let Some(url) = self.value(Field::Url).and_then(|u| words::web(&u)) {
                     self.wants.push(Want::OpenUrl(url));
@@ -180,7 +226,7 @@ impl App {
                 if let Some(id) = self.selected() {
                     let now = self.now.secs;
                     self.change(
-                        Then::Said("附件已移除，舊版本裡還有"),
+                        Then::Said("附件已移除，修改歷程裡還有"),
                         |vault, _| {
                             let names = vault.attachment_names(&id);
                             let name = names.get(n).ok_or(VaultError::NotFound)?;
@@ -223,7 +269,9 @@ impl App {
             Act::Cancel => self.back(),
             Act::Generate(symbols) => self.suggest(symbols),
             Act::EditGroup => self.menu = Some(Menu::groups(self, true)),
-            Act::AddCustom => self.add_custom(),
+            Act::AddCustom => self.add_custom(false),
+            Act::AddSecret => self.add_custom(true),
+            Act::SwitchCustom(n) => self.switch_custom(n),
             Act::RemoveCustom(n) => self.remove_custom(n),
             Act::Warning(alert) => self.warned(alert),
             Act::NewCode => {
@@ -232,6 +280,12 @@ impl App {
             }
             Act::PrintCode => {
                 self.wants.push(Want::Print);
+            }
+            Act::CopyCode => {
+                if let (Page::Code(Some(code)), Some(_)) = (&self.page, &self.session) {
+                    let code = code.code.clone();
+                    self.hand_over(code, true);
+                }
             }
             Act::ConfirmCode => {
                 let (Page::Code(Some(code)), Some(session)) = (&self.page, &self.session) else {
@@ -270,6 +324,11 @@ impl App {
                     if let Some(again) = self.inputs.get_mut(&Slot::Again) {
                         again.text.clear();
                     }
+                    // Never asked about: it has 60 random bits, whatever
+                    // pattern zxcvbn may see in them.
+                    self.asked_modest = true;
+                    // It is to be written down.
+                    self.show(Reveal::Typed(Slot::New));
                 }
             }
             Act::Backup(n) => {
@@ -504,7 +563,7 @@ impl App {
         self.edit(editor, draft.fields);
     }
 
-    pub(super) fn add_custom(&mut self) {
+    pub(super) fn add_custom(&mut self, protected: bool) {
         let name = self.typed(Slot::CustomName).trim().to_owned();
         let Page::Edit(editor) = &mut self.page else {
             return;
@@ -520,15 +579,32 @@ impl App {
             return self.fault(Slot::CustomName, words);
         }
         let n = editor.custom.len();
-        // What gets a field of its own is mostly a PIN or a key.
-        editor.custom.push((name.clone(), true));
-        self.put(Slot::Custom(n), Input::new(Kind::Secret, &name, ""));
+        editor.custom.push((name.clone(), protected));
+        self.put(Slot::Custom(n), custom_box(&name, protected, ""));
         self.put(
             Slot::CustomName,
             Input::new(Kind::Line, "新增自訂欄位", "欄位名稱"),
         );
         self.refresh();
         self.focus(Slot::Custom(n));
+    }
+
+    /// What has been typed stays in the box.
+    pub(super) fn switch_custom(&mut self, n: usize) {
+        let Page::Edit(editor) = &mut self.page else {
+            return;
+        };
+        let Some((name, protected)) = editor.custom.get_mut(n) else {
+            return;
+        };
+        *protected = !*protected;
+        let old = self.inputs.get(&Slot::Custom(n));
+        let value = old.map_or("", |i| &i.text);
+        let input = custom_box(name, *protected, value);
+        self.put(Slot::Custom(n), input);
+        self.reveal = None;
+        // The edit control may still hold what is now to be hidden.
+        self.wants.push(Want::Wipe);
     }
 
     pub(super) fn remove_custom(&mut self, n: usize) {
@@ -538,6 +614,8 @@ impl App {
         if n >= editor.custom.len() {
             return;
         }
+        // The fields after it move up into its box.
+        self.reveal = None;
         editor.custom.remove(n);
         let left = editor.custom.len();
         self.inputs.remove(&Slot::Custom(n));
@@ -566,7 +644,7 @@ impl App {
     }
 
     /// The entry on show, and which of its earlier versions if it is one.
-    fn shown(&self) -> Option<(Id, Option<usize>)> {
+    pub(super) fn shown(&self) -> Option<(Id, Option<usize>)> {
         match self.page {
             Page::History { entry, shown } => Some((entry, shown)),
             _ => Some((self.selected()?, None)),
@@ -599,8 +677,14 @@ impl App {
             return;
         }
         self.copy_as_is = None;
-        self.wants.push(Want::Copy(value));
         let secret = matches!(field, Field::Secret | Field::Custom(_) | Field::Notes);
+        self.hand_over(value, secret);
+    }
+
+    /// Puts a text on the clipboard. A secret is taken back after the set
+    /// time.
+    fn hand_over(&mut self, text: Zeroizing<String>, secret: bool) {
+        self.wants.push(Want::Copy(text));
         self.clip_before = self.clip_until;
         self.clip_until = secret.then(|| self.now.ms + self.settings.clip * 1000);
         if secret {

@@ -10,7 +10,8 @@ use vault_core::vault::{ChangeKind, Vault};
 use vault_flow::{Copy, Error, Place, Session};
 
 use crate::app::{
-    Act, Alert, App, Candidate, Editor, Field, ImportPage, Now, Other, Page, Screen, Slot, icon_for,
+    Act, Alert, App, Candidate, Editor, Field, ImportPage, Now, Other, Page, Reveal, Screen, Slot,
+    icon_for,
 };
 use crate::form::{Part as P, Shown, Tone, act, card};
 use crate::words;
@@ -29,9 +30,26 @@ fn dim(text: impl Into<String>) -> Part {
     P::Text(text.into(), Font::Body, Tone::Dim)
 }
 
-/// Beside a box with a secret: shows it while held.
-fn show(slot: Slot) -> crate::form::Do<Act> {
-    act(Act::ShowTyped(slot), "按住顯示", B::Normal)
+/// The button that shows a secret, or hides it again.
+fn reveal(what: Act, on: bool) -> crate::form::Do<Act> {
+    act(what, if on { "隱藏" } else { "顯示" }, B::Normal)
+}
+
+/// Beside a box with a secret.
+fn show(app: &App, slot: Slot) -> crate::form::Do<Act> {
+    let on = app.reveal() == Some(Reveal::Typed(slot));
+    reveal(Act::ShowTyped(slot), on)
+}
+
+fn copy_typed(slot: Slot) -> crate::form::Do<Act> {
+    act(Act::CopyTyped(slot), "複製", B::Normal)
+}
+
+/// What a new master password has to be.
+fn rule() -> Part {
+    dim(
+        "可以自己取，至少 8 個字，不限定要有大小寫或符號，只是不能太容易猜到。檔案萬一外流，越長越難被猜出；也可以用「產生一組」，抄在紙上直到記住為止。",
+    )
 }
 
 pub fn parts(app: &App) -> Vec<Part> {
@@ -51,7 +69,7 @@ pub fn parts(app: &App) -> Vec<Part> {
                 _ => vec![act(Act::Look, "再試一次", B::Primary)],
             }),
         ],
-        (Screen::New, _) => new_vault(),
+        (Screen::New, _) => new_vault(app),
         (
             Screen::Gate {
                 candidate: Some(c),
@@ -82,12 +100,16 @@ pub fn parts(app: &App) -> Vec<Part> {
                 ),
                 P::Code(code.code.clone()),
                 dim(format!("復原檔：{}", code.file_name)),
-                P::Buttons(vec![act(Act::PrintCode, "列印", B::Normal)]),
+                P::Buttons(vec![
+                    act(Act::PrintCode, "列印", B::Normal),
+                    act(Act::CopyCode, "複製", B::Normal),
+                ]),
+                dim("不要和保險箱檔案或備份放在同一個地方。"),
                 dim("列印前請留意，印表機可能留有紀錄。"),
                 P::Gap(8.0),
                 P::Input(Slot::CodeEnd),
                 P::Buttons(vec![
-                    show(Slot::CodeEnd),
+                    show(app, Slot::CodeEnd),
                     act(Act::ConfirmCode, "我抄好了", B::Primary),
                     act(Act::Cancel, "以後再做", B::Normal),
                 ]),
@@ -105,7 +127,7 @@ pub fn parts(app: &App) -> Vec<Part> {
                 ]),
             ],
         },
-        (Screen::Main, Page::Password { forced }) => password(*forced),
+        (Screen::Main, Page::Password { forced }) => password(app, *forced),
         (Screen::Main, Page::Backups(copies)) => {
             backups(app, copies.as_ref().map(|c| c.as_slice()))
         }
@@ -148,10 +170,11 @@ pub fn parts(app: &App) -> Vec<Part> {
     }
     if let Some(problem) = &app.problem {
         let at = 1.min(parts.len());
-        parts.insert(
-            at,
-            card(CardKind::Error, "沒有完成", problem, "", Vec::new()),
-        );
+        let title = match problem.as_str() {
+            words::MODEST => "請再確認一次",
+            _ => "沒有完成",
+        };
+        parts.insert(at, card(CardKind::Error, title, problem, "", Vec::new()));
     }
     if let Some(words) = app.busy {
         parts.push(dim(words));
@@ -172,7 +195,7 @@ pub fn parts(app: &App) -> Vec<Part> {
     parts
 }
 
-fn new_vault() -> Vec<Part> {
+fn new_vault(app: &App) -> Vec<Part> {
     vec![
         title("建立保險箱"),
         text(
@@ -181,11 +204,10 @@ fn new_vault() -> Vec<Part> {
         P::Input(Slot::New),
         P::Buttons(vec![
             act(Act::SuggestPassword, "產生一組", B::Normal),
-            show(Slot::New),
+            show(app, Slot::New),
+            copy_typed(Slot::New),
         ]),
-        dim(
-            "建議用「產生一組」，抄在紙上直到記住為止。自己取的話至少 12 個字，而且不能是容易猜到的詞。",
-        ),
+        rule(),
         P::Input(Slot::Again),
         card(
             CardKind::Warning,
@@ -276,7 +298,7 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
     parts.push(P::Input(Slot::Password));
     parts.push(P::Buttons(vec![
         act(Act::Unlock, "解鎖", B::Primary).disabled(app.busy.is_some()),
-        show(Slot::Password),
+        show(app, Slot::Password),
     ]));
     parts.push(P::Gap(16.0));
     let mut other = Vec::new();
@@ -358,20 +380,18 @@ fn confirm(app: &App, c: &Candidate, copies: &[Copy]) -> Vec<Part> {
 
 fn shown(app: &App, field: Field, secret: bool) -> Option<Shown> {
     let value = app.value(field).filter(|v| !v.is_empty())?;
-    Some(
-        match (secret, app.form.held() == Some(Act::ShowField(field))) {
-            (true, true) => Shown::Open(value),
-            (true, false) => Shown::Dots,
-            _ => Shown::Text(value.to_string()),
-        },
-    )
+    Some(match (secret, app.reveals_field(field)) {
+        (true, true) => Shown::Open(value),
+        (true, false) => Shown::Dots,
+        _ => Shown::Text(value.to_string()),
+    })
 }
 
 /// The fields of the selected entry, or of an earlier version of it.
 fn fields(app: &App) -> Vec<Part> {
     let mut parts = Vec::new();
     let copy = |field| act(Act::CopyField(field), "複製", B::Normal);
-    let hold = |field| act(Act::ShowField(field), "按住顯示", B::Normal);
+    let peek = |field| reveal(Act::ShowField(field), app.reveals_field(field));
     let mut add = |label: &str, field, secret, buttons| {
         if let Some(value) = shown(app, field, secret) {
             parts.push(P::Value(label.into(), value, buttons));
@@ -382,7 +402,7 @@ fn fields(app: &App) -> Vec<Part> {
         "密碼",
         Field::Secret,
         true,
-        vec![hold(Field::Secret), copy(Field::Secret)],
+        vec![peek(Field::Secret), copy(Field::Secret)],
     );
     let mut web = vec![copy(Field::Url)];
     let url = app.value(Field::Url).unwrap_or_default();
@@ -394,7 +414,7 @@ fn fields(app: &App) -> Vec<Part> {
         let field = Field::Custom(n);
         let mut buttons = vec![copy(field)];
         if *protected {
-            buttons.insert(0, hold(field));
+            buttons.insert(0, peek(field));
         }
         add(name, field, *protected, buttons);
     }
@@ -433,12 +453,12 @@ fn entry(app: &App) -> Vec<Part> {
             act(Act::DeleteForever, "永久刪除", B::Danger).icon(Icon::Trash),
         ]));
         parts.push(dim(
-            "永久刪除會連同舊版本與附件一起移除。較早的備份裡仍然有，直到備份過期。",
+            "永久刪除會連同修改歷程與附件一起移除。較早的備份裡仍然有，直到備份過期。",
         ));
     } else {
         parts.push(P::Buttons(vec![
             act(Act::Edit, "編輯", B::Primary),
-            act(Act::History, "舊版本", B::Normal),
+            act(Act::History, &history_button(vault, &id), B::Normal),
             act(Act::Attach, "加入附件", B::Normal),
             act(Act::ToBin, "移到回收筒", B::Normal).icon(Icon::Trash),
         ]));
@@ -453,6 +473,28 @@ fn entry(app: &App) -> Vec<Part> {
         parts.push(P::Value("附件".into(), Shown::Text(name), buttons));
     }
     parts
+}
+
+fn history_button(vault: &Vault, id: &Id) -> String {
+    match vault.version_times(id).len() {
+        0 => "修改歷程".into(),
+        n => format!("修改歷程（{n}）"),
+    }
+}
+
+/// What was changed after a version, by the labels of the fields.
+fn changed_after(vault: &Vault, id: &Id, n: usize) -> String {
+    let Some(changes) = vault.version_changes(id, n) else {
+        return String::new();
+    };
+    let mut names: Vec<&str> = changes.fields.iter().map(|f| label(f)).collect();
+    if changes.attachments {
+        names.push("附件");
+    }
+    match names.is_empty() {
+        true => "沒有欄位改變".into(),
+        false => format!("改了{}", names.join("、")),
+    }
 }
 
 fn edit(app: &App, editor: &Editor) -> Vec<Part> {
@@ -477,7 +519,8 @@ fn edit(app: &App, editor: &Editor) -> Vec<Part> {
         P::Input(Slot::User),
         P::Input(Slot::Secret),
         P::Buttons(vec![
-            show(Slot::Secret),
+            show(app, Slot::Secret),
+            copy_typed(Slot::Secret),
             act(Act::Generate(true), "產生（含符號）", B::Normal),
             act(Act::Generate(false), "產生（只有英數）", B::Normal),
         ]),
@@ -491,14 +534,26 @@ fn edit(app: &App, editor: &Editor) -> Vec<Part> {
     ];
     for (n, (_, protected)) in editor.custom.iter().enumerate() {
         parts.push(P::Input(Slot::Custom(n)));
-        let mut buttons = vec![act(Act::RemoveCustom(n), "移除這個欄位", B::Normal)];
+        let switch = match protected {
+            true => "改為明文",
+            false => "改為密文",
+        };
+        let mut buttons = vec![
+            act(Act::SwitchCustom(n), switch, B::Normal),
+            act(Act::RemoveCustom(n), "移除這個欄位", B::Normal),
+        ];
         if *protected {
-            buttons.insert(0, show(Slot::Custom(n)));
+            let slot = Slot::Custom(n);
+            buttons.splice(0..0, [show(app, slot), copy_typed(slot)]);
         }
         parts.push(P::Buttons(buttons));
     }
     parts.push(P::Input(Slot::CustomName));
-    parts.push(P::Buttons(vec![act(Act::AddCustom, "加入欄位", B::Normal)]));
+    parts.push(P::Buttons(vec![
+        act(Act::AddCustom, "加入明文欄位", B::Normal),
+        act(Act::AddSecret, "加入密文欄位", B::Normal),
+    ]));
+    parts.push(dim("兩種都會加密存檔；密文欄位另外會在畫面上遮住。"));
     parts
 }
 
@@ -512,16 +567,22 @@ fn history(app: &App, entry: &Id, version: Option<usize>) -> Vec<Part> {
         time.map_or("時間不明".into(), |t| words::minute(app.now.local(t)))
     };
     let Some(n) = version else {
-        let mut parts = vec![title("舊版本")];
+        let present = vault.entries().into_iter().find(|e| e.id == *entry);
+        let time = present.and_then(|e| e.modified);
+        let time = time.map_or("時間不明".into(), |t| words::minute(app.now.local(t)));
+        let mut parts = vec![title("修改歷程")];
+        match vault.history_limit() {
+            Some(0) => parts.push(dim("這個保險箱設定為不保留修改歷程。")),
+            Some(n) => parts.push(dim(format!("每個項目最多保留 {n} 版，更早的會自動移除。"))),
+            None => {}
+        }
+        parts.push(text(format!("現在的內容　{time}")));
         if times.is_empty() {
-            parts.push(dim("這個項目還沒有舊版本。"));
+            parts.push(dim("這個項目還沒有修改歷程。"));
         }
         for n in (0..times.len()).rev() {
-            let user = vault
-                .version_field(entry, n, "UserName")
-                .unwrap_or_default();
             let row = act(Act::Version(n), &when(n), B::Normal);
-            parts.push(P::Choice(row, user.to_string(), None));
+            parts.push(P::Choice(row, changed_after(vault, entry, n), None));
         }
         parts.push(P::Buttons(vec![act(Act::Back, "返回", B::Normal)]));
         return parts;
@@ -529,9 +590,7 @@ fn history(app: &App, entry: &Id, version: Option<usize>) -> Vec<Part> {
     let name = vault.version_field(entry, n, "Title").unwrap_or_default();
     let mut parts = vec![title(name.as_str()), dim(format!("{} 的版本", when(n)))];
     parts.extend(fields(app));
-    parts.push(dim(
-        "還原後，現在的內容會變成最新的一個舊版本，可以再換回來。",
-    ));
+    parts.push(dim("還原後，現在的內容會記在修改歷程裡，可以再換回來。"));
     parts.push(P::Buttons(vec![
         act(Act::RestoreVersion, "還原成這一版", B::Primary),
         act(Act::Back, "返回", B::Normal),
@@ -561,7 +620,14 @@ fn drafts(app: &App) -> Vec<Part> {
         let differs: Vec<&str> = draft
             .fields
             .iter()
-            .filter(|f| vault.field(&draft.entry, &f.name).unwrap_or_default() != f.value)
+            .filter(|f| {
+                // Hidden or not is a change as well, of the user's own fields.
+                let own =
+                    !["Title", "UserName", "Password", "URL", "Notes"].contains(&f.name.as_str());
+                let flag = (f.name.clone(), !f.protected);
+                vault.field(&draft.entry, &f.name).unwrap_or_default() != f.value
+                    || own && vault.field_names(&draft.entry).contains(&flag)
+            })
             .map(|f| label(&f.name))
             .collect();
         let now = vault.field_names(&draft.entry);
@@ -624,7 +690,7 @@ fn label(name: &str) -> &str {
     }
 }
 
-fn password(forced: bool) -> Vec<Part> {
+fn password(app: &App, forced: bool) -> Vec<Part> {
     let mut parts = vec![title("設定新的主密碼")];
     if forced {
         parts.push(text(
@@ -639,8 +705,10 @@ fn password(forced: bool) -> Vec<Part> {
     parts.push(P::Input(Slot::New));
     parts.push(P::Buttons(vec![
         act(Act::SuggestPassword, "產生一組", B::Normal),
-        show(Slot::New),
+        show(app, Slot::New),
+        copy_typed(Slot::New),
     ]));
+    parts.push(rule());
     parts.push(P::Input(Slot::Again));
     parts.push(P::Buttons(vec![
         act(Act::NewPassword, "更換", B::Primary),
@@ -731,7 +799,7 @@ fn other(
     parts.push(text(format!("裡面有 {count} 個項目。")));
     if !backup {
         parts.push(dim(
-            "全部會放進一個新的群組，連同附件與舊版本。現有的項目不會被改動。",
+            "全部會放進一個新的群組，連同附件與修改歷程。現有的項目不會被改動。",
         ));
         parts.push(P::Buttons(vec![
             act(Act::ImportNow, "匯入", B::Primary),

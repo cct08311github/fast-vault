@@ -80,6 +80,19 @@ pub enum Field {
     Custom(usize),
 }
 
+/// How long a secret stays on show: long enough to write it down by hand.
+const SHOW_MS: u64 = 120_000;
+
+/// The one secret on show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reveal {
+    /// A field of an entry, or of an earlier version of it. Naming both, it
+    /// cannot pass to whatever is looked at next.
+    Stored(Id, Option<usize>, Field),
+    /// What is typed in a box.
+    Typed(Slot),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     // Outside.
@@ -103,6 +116,7 @@ pub enum Act {
     // An entry.
     Edit,
     CopyField(Field),
+    /// Shows it, or hides it again.
     ShowField(Field),
     OpenUrl,
     History,
@@ -119,13 +133,19 @@ pub enum Act {
     Cancel,
     Generate(bool),
     ShowTyped(Slot),
+    CopyTyped(Slot),
     EditGroup,
     AddCustom,
+    /// A field of the user's own whose value is hidden on screen.
+    AddSecret,
+    /// Hides a field of the user's own on screen, or no longer.
+    SwitchCustom(usize),
     RemoveCustom(usize),
     // Pages.
     Warning(Alert),
     NewCode,
     PrintCode,
+    CopyCode,
     ConfirmCode,
     NewPassword,
     SuggestPassword,
@@ -363,6 +383,11 @@ pub struct App {
     making: Option<Zeroizing<String>>,
     /// The user was told that copying this field takes a second press.
     copy_as_is: Option<(Id, Field)>,
+    /// The new password needs no word about being only modest: the user had
+    /// it, or the password is one we made. Ends with the next change.
+    asked_modest: bool,
+    /// The secret on show, and until when.
+    reveal: Option<(Reveal, u64)>,
     clip_until: Option<u64>,
     /// The same before the last copy, which may fail.
     clip_before: Option<u64>,
@@ -458,6 +483,8 @@ impl App {
             entering: None,
             making: None,
             copy_as_is: None,
+            asked_modest: false,
+            reveal: None,
             clip_until: None,
             clip_before: None,
             asked: None,
@@ -515,6 +542,7 @@ impl App {
 
     /// Shows the present screen or page from its start.
     pub fn open(&mut self) {
+        self.reveal = None;
         self.form.open(crate::pages::parts(self));
         match self.first_input() {
             Some(slot) => self.focus(slot),
@@ -527,6 +555,12 @@ impl App {
 
     /// Follows a change without moving anything the user is at.
     pub fn refresh(&mut self) {
+        // What was shown is not shown again on coming back to it.
+        if let Some((Reveal::Stored(id, version, _), _)) = self.reveal
+            && self.shown() != Some((id, version))
+        {
+            self.reveal = None;
+        }
         self.form.renew(crate::pages::parts(self));
     }
 
@@ -571,6 +605,8 @@ impl App {
 
     /// Empties and forgets every box but the search.
     fn drop_inputs(&mut self) {
+        self.reveal = None;
+        self.asked_modest = false;
         self.inputs.retain(|slot, _| *slot == Slot::Search);
     }
 
@@ -727,6 +763,8 @@ impl App {
         let gate = matches!(&self.screen, Screen::Gate { candidate, .. } if candidate.is_some());
         let mut inputs = self.inputs.values();
         gate || self.session.is_some()
+            // A copy of a new password, which has no vault yet.
+            || self.clip_until.is_some()
             || self.entering.is_some()
             || !self.loans.is_empty()
             || inputs.any(|i| i.kind == Kind::Secret && !i.text.is_empty())
@@ -738,6 +776,7 @@ impl App {
             && self.state.settled
             && self.drafts_written
             && !self.toast.is_open()
+            && self.reveal.is_none()
             && !self.is_waiting()
     }
 
@@ -752,7 +791,12 @@ impl App {
             self.clip_until = None;
             self.wants.push(Want::ClearCopy);
         }
-        let changed = self.toast.tick(Instant::now());
+        let mut changed = self.toast.tick(Instant::now());
+        if self.reveal.is_some_and(|(_, until)| self.now.ms >= until) {
+            self.reveal = None;
+            self.refresh();
+            changed = true;
+        }
         let open = !self.state.settled || !self.drafts_written;
         if open && self.now.ms.saturating_sub(self.last_retry) >= 10_000 {
             self.last_retry = self.now.ms;
@@ -770,6 +814,31 @@ impl App {
         changed
     }
 
+    /// The secret on show, if any.
+    pub fn reveal(&self) -> Option<Reveal> {
+        self.reveal.map(|(what, _)| what)
+    }
+
+    /// Whether this field of what is on show is shown in clear.
+    pub fn reveals_field(&self, field: Field) -> bool {
+        let here = self.shown();
+        here.is_some_and(|(id, v)| self.reveal() == Some(Reveal::Stored(id, v, field)))
+    }
+
+    /// Shows a secret, which hides any other.
+    fn show(&mut self, what: Reveal) {
+        self.reveal = Some((what, self.now.ms + SHOW_MS));
+    }
+
+    /// The same, or hides it again.
+    fn toggle(&mut self, what: Reveal) {
+        if self.reveal() == Some(what) {
+            self.reveal = None;
+        } else {
+            self.show(what);
+        }
+    }
+
     /// When the clipboard is to be cleared.
     pub fn clip_until(&self) -> Option<u64> {
         self.clip_until
@@ -784,11 +853,16 @@ impl App {
         self.entering = None;
         self.making = None;
         self.copy_as_is = None;
+        self.asked_modest = false;
+        self.reveal = None;
         if self.session.is_none() && !matches!(self.screen, Screen::Gate { .. }) {
             // Making the first vault: only what was typed has to go.
             if matches!(self.screen, Screen::New) {
                 self.epoch += 1;
                 self.busy = None;
+                self.wants.push(Want::ClearCopy);
+                self.clip_until = None;
+                self.clip_before = None;
                 self.wants.push(Want::Wipe);
                 self.start_new();
             }

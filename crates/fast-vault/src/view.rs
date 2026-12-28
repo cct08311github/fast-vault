@@ -6,7 +6,7 @@ use fast_ui::paint::{Font, Measure, Painter, Rect, Text};
 use fast_ui::theme::{CONTROL, GAP};
 use fast_ui::widgets::{Button, ButtonKind};
 
-use crate::app::{Act, App, Screen, Slot};
+use crate::app::{Act, App, Reveal, Screen, Slot};
 use crate::form::Do;
 use crate::menu::Menu;
 use crate::pages;
@@ -194,8 +194,8 @@ impl View {
     pub fn paint(&self, app: &mut App, p: &mut Painter, bounds: Rect) {
         let t = p.theme;
         p.fill(bounds, 0.0, t.bg);
-        let revealed = match app.form.held() {
-            Some(Act::ShowTyped(slot)) => Some(slot),
+        let revealed = match app.reveal() {
+            Some(Reveal::Typed(slot)) => Some(slot),
             _ => None,
         };
         if !matches!(app.screen, Screen::Main) {

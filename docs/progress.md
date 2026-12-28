@@ -15,6 +15,13 @@
 
 審查的結論與每一項的處理：Fable [第 1 次](reviews/fable-code-1.md)、[第 2 次](reviews/fable-code-2.md)、[第 3 次](reviews/fable-code-3.md)，[Gemini](reviews/gemini-code-1.md)、[Gemini 複查](reviews/gemini-code-1-recheck.md)、[Gemini 第二輪](reviews/gemini-code-1-confirm.md)。
 
+## 依試用意見的修改（2026-12-28，尚未審查）
+
+- 主密碼改為至少 8 字，偏弱的提醒一次（設計 3.4）；產生的改為 3 組小寫。
+- 「按住顯示」改為按一下顯示；新主密碼、編輯中的密碼與復原碼可以複製。
+- 「舊版本」改稱「修改歷程」，列出每次改了哪些欄位。
+- 自訂欄位可選明文或密文。新增時按「加入明文欄位」或「加入密文欄位」，在名稱框按 Enter 仍是密文；有換行的明文值用多行框。
+
 ## 最後一次測試（2026-12-25）
 
 - Linux：275 項全部通過，clippy 與 rustfmt 沒有問題。流程的測試在存檔、改主密碼、建立復原碼的每一步模擬斷電，重開後都打得開，已回報存好的內容都在。
