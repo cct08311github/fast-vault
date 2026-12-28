@@ -1,0 +1,70 @@
+# 真機檢查
+
+`machine-check.exe` 從外面操作正式的 `FastVault.exe`（正式程式不改，也沒有測試用的入口），資料全部自造。原始碼在 `crates/fast-vault/examples/machine-check/`。在專用的 Windows Server 2022 測試機上跑。
+
+## 準備
+
+- 從 `check-release`（或手動的 `release`）產生的 `FastVault-trial-…` 成品取 `FastVault.exe`、`machine-check.exe`，放在同一個資料夾，並對照 `sha256.txt`。
+- 使用沒有用過 FastVault 的帳號：`%LOCALAPPDATA%\FastVault` 已存在或 FastVault 正在執行時，檢查會直接停止，不動既有資料。
+- 結果印在畫面上，也存成 JSON 到程式旁的 `machine-check-results`（`--out` 可改）。結束碼：0 PASS、1 FAIL、2 未驗證。未驗證不算通過。
+- `--sabotage` 故意弄壞受檢的條件，用來確認該項真的會 FAIL。
+- `--as-is` 讓 FastVault 沿用測試程式的權限，只供 Wine 使用，真機不要加。
+
+## 需要登入桌面（遠端桌面即可）
+
+執行期間不要碰鍵盤與滑鼠，不要遮住或最小化視窗。
+
+| 指令 | 內容與備註 |
+|---|---|
+| `machine-check memory` | 在系統管理員主控台執行；FastVault 以一般權限啟動。解鎖中與鎖定後搜尋整個程序記憶體，只印代號與次數。鎖定後主密碼、沒顯示過的密碼與主密碼雜湊必須是 0，其餘次數供人判讀。 |
+| `machine-check clipboard` | 鎖定時、按鈕複製後、等到時限三種清空情況，以及剪貼簿歷程記錄。 |
+| `machine-check lock idle` | 閒置 1 分鐘後鎖定。 |
+| `machine-check lock screen` | 會鎖定 Windows，重新登入後看結果。 |
+| `machine-check lock disconnect` | 依提示關掉遠端桌面視窗（不要登出），約 30 秒後連回來。 |
+| `machine-check second --dir <資料夾>` | 第二備份位置，見下節。 |
+| `machine-check start prepare`，重新開機，登入後 15 分鐘內 `start run`，最後 `start clean` | 冷開機後與忙碌時各啟動 10 次。`start all` 不重開機一次跑完，冷開機那項會是未驗證。 |
+
+剪貼簿歷程記錄要先開啟才驗得到（沒開就是未驗證）：在「設定 → 系統 → 剪貼簿」開啟，或把 `HKCU\Software\Microsoft\Clipboard` 的 `EnableClipboardHistory` 設為 1。檢查完改回原值並清除歷程記錄。
+
+## 第二備份位置
+
+第二位置經由正式程式的 `settings.txt`（`second=`）指定，走的就是使用者的路徑。`--dir` 要是已存在的空資料夾。沒給 `--detach`、`--attach` 時，程式會停下來等人拿走或接回，再按 Enter。程式在存檔後才複製，所以接回後是在下一次存檔補齊。
+
+**exFAT**（系統管理員）。把下面五行存成 `make.txt`，執行 `diskpart /s make.txt`（`X` 換成沒用到的代號）：
+
+```
+create vdisk file=C:\fvcheck\exfat.vhdx maximum=256 type=expandable
+attach vdisk
+create partition primary
+format fs=exfat quick
+assign letter=X
+```
+
+`detach.txt` 兩行：`select vdisk file=C:\fvcheck\exfat.vhdx`、`detach vdisk`。`attach.txt` 兩行：同樣的第一行、`attach vdisk`。然後：
+
+```
+mkdir X:\copy
+machine-check second --dir X:\copy --detach "diskpart /s detach.txt" --attach "diskpart /s attach.txt"
+```
+
+不要用磁碟根目錄，它不是空的。結束後執行 `diskpart /s detach.txt`，再刪掉 `C:\fvcheck`。
+
+**另一帳號擁有的 SMB 共用**：在另一台機器或另一個帳號建立共用。測試帳號用 `cmdkey /add:<主機> /user:<帳號> /pass` 儲存認證，在一般（非系統管理員）主控台執行 `machine-check second --dir \\<主機>\<共用>\copy`。拿走與接回請在分享端停止、恢復分享（只中斷本機連線會自動重連）。結束後 `cmdkey /delete:<主機>`，並移除共用。
+
+## 斷電（可由遠端指令執行）
+
+全部用系統管理員執行。不開視窗，走 `vault-flow`、`vault-store` 的存檔路徑。
+
+1. `machine-check power install [--target 20]`：建立測試保險箱與以 SYSTEM 執行的開機工作 `FastVaultPowerCheck`，檔案放在 `%ProgramFiles%\FastVaultCheck`。改用 `--dir` 時，資料夾只能讓系統管理員寫入。
+2. 正常重新開機一次，存檔迴圈開始。
+3. 反覆：開機後等 3 分鐘以上，在控制端執行 `az vm stop --skip-shutdown -g <群組> -n <虛擬機>`，再 `az vm start -g <群組> -n <虛擬機>`。
+4. `machine-check power status`：沒有任何失敗，且「非正常關機後通過」達到目標次數（預設 20）才是 PASS。
+5. `machine-check power remove`：刪除排程與資料夾。
+
+每次開機先確認保險箱打得開、最後回報存好的內容在、沒有多餘的檔，才繼續存檔。失敗後停止存檔，保留現場。
+
+限制：成功紀錄以 `FILE_FLAG_WRITE_THROUGH` 寫入。它和保險箱在同一顆磁碟時，如果磁碟或主機快取沒有照實寫入，兩者可能一起倒退，結果會比實際好看；有第二顆磁碟時用 `--ack-dir`。虛擬機強制停止也不等於拔掉實體電源。
+
+## 做完要復原
+
+斷電排程與資料夾（`power remove`）、剪貼簿歷程記錄設定、VHD 檔、儲存的 SMB 認證與共用、`machine-check-results`（留存後刪除）。

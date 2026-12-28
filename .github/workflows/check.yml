@@ -125,9 +125,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cargo test --locked --release --no-run -p vault-core --test fuzz
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The checks of docs/machine-check.md, for the trial files only.
+          cargo build --locked --release -p fast-vault --example machine-check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory target/trial | Out-Null
           Copy-Item target/release/fast-vault.exe target/trial/FastVault.exe
           Copy-Item (Get-Item target/release/deps/fuzz-*.exe | Select-Object -First 1) target/trial/fuzz.exe
+          Copy-Item target/release/examples/machine-check.exe target/trial/machine-check.exe
           Get-FileHash target/trial/*.exe | ForEach-Object {
             "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)"
           } | Tee-Object target/trial/sha256.txt
