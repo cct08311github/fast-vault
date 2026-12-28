@@ -28,6 +28,13 @@ pub struct Sealed {
     data: Vec<u8>,
 }
 
+impl Sealed {
+    /// The stream cipher keeps the length.
+    pub(crate) fn len(&self) -> usize {
+        self.data.len()
+    }
+}
+
 static SEALERS: AtomicU64 = AtomicU64::new(0);
 
 impl Sealer {

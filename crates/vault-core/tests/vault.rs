@@ -1128,11 +1128,117 @@ fn a_field_can_be_protected_without_changing_it() {
     assert!(!is(&vault));
     vault.edit_entry(&a, &[pin(true)], NOW).unwrap();
     assert!(is(&vault));
-    // Once protected it stays so, and that is no change.
+    // The same again is no change.
     let versions = vault.version_times(&a).len();
-    vault.edit_entry(&a, &[pin(false)], NOW).unwrap();
-    assert!(is(&vault));
+    vault.edit_entry(&a, &[pin(true)], NOW).unwrap();
     assert_eq!(vault.version_times(&a).len(), versions);
+    // Opened up again, which is one.
+    vault.edit_entry(&a, &[pin(false)], NOW).unwrap();
+    assert!(!is(&vault));
+    assert_eq!(vault.version_times(&a).len(), versions + 1);
+    let (again, _) = unlock(&prepare(&vault).bytes, "one", None);
+    assert!(!is(&again));
+    // A standard field stays as the file protects it.
+    let open = set("Password", "x1");
+    vault.edit_entry(&a, &[open], NOW).unwrap();
+    assert!(vault.field_names(&a).contains(&("Password".into(), true)));
+}
+
+/// The fields of an entry, or of an earlier version of it.
+fn holds(vault: &Vault, id: &Id, version: Option<usize>) -> Vec<(String, bool, String)> {
+    let names = match version {
+        Some(n) => vault.version_names(id, n),
+        None => vault.field_names(id),
+    };
+    let fields = names.into_iter().map(|(name, protected)| {
+        let value = match version {
+            Some(n) => vault.version_field(id, n, &name),
+            None => vault.field(id, &name),
+        };
+        (name, protected, value.unwrap().to_string())
+    });
+    fields.collect()
+}
+
+fn all_versions(vault: &Vault, id: &Id) -> Vec<Vec<(String, bool, String)>> {
+    let count = vault.version_times(id).len();
+    (0..count).map(|n| holds(vault, id, Some(n))).collect()
+}
+
+#[test]
+fn each_change_adds_one_version_which_is_told_by_names() {
+    let mut vault = create();
+    let a = add(&mut vault, "a", "x1");
+    let count = |vault: &Vault| vault.version_times(&a).len();
+    let pin = |value, protected| FieldEdit {
+        protected,
+        ..set("PIN", value)
+    };
+    let gone = FieldEdit {
+        name: "PIN",
+        value: None,
+        protected: false,
+    };
+    let steps = [
+        vec![set("Password", "x2"), set("Notes", "n")],
+        vec![pin("1234", false)],
+        vec![pin("1234", true)],
+        vec![pin("5678", true)],
+        vec![gone],
+        vec![set("Title", "b"), set("UserName", "u"), set("URL", "w")],
+    ];
+    // What the entry held before each change, oldest first.
+    let mut was = Vec::new();
+    for (n, edits) in steps.iter().enumerate() {
+        was.push(holds(&vault, &a, None));
+        vault.edit_entry(&a, edits, NOW).unwrap();
+        assert_eq!(count(&vault), n + 1);
+        vault.edit_entry(&a, edits, NOW).unwrap();
+        assert_eq!(count(&vault), n + 1);
+    }
+    was.push(holds(&vault, &a, None));
+    vault.attach(&a, "f", b"data", NOW).unwrap();
+    let told: [&[&str]; 7] = [
+        &["Password", "Notes"],
+        &["PIN"],
+        &["PIN"],
+        &["PIN"],
+        &["PIN"],
+        &["Title", "UserName", "URL"],
+        &[],
+    ];
+    for (n, fields) in told.iter().enumerate() {
+        let changes = vault.version_changes(&a, n).unwrap();
+        assert_eq!(changes.fields, *fields, "{n}");
+        assert_eq!(changes.attachments, n == 6, "{n}");
+    }
+    assert!(vault.version_changes(&a, 7).is_none());
+    // Ten are kept, the oldest going first.
+    for n in 0..5 {
+        let password = format!("y{n}");
+        was.push(holds(&vault, &a, None));
+        vault
+            .edit_entry(&a, &[set("Password", &password)], NOW)
+            .unwrap();
+    }
+    assert_eq!(count(&vault), 10);
+    assert_eq!(vault.history_limit(), Some(10));
+    assert_eq!(all_versions(&vault, &a), was[was.len() - 10..]);
+    was.push(holds(&vault, &a, None));
+
+    // As another program may set it.
+    for (set_to, limit, kept) in [("-1", None, 11), ("3", Some(3), 3), ("0", Some(0), 0)] {
+        let bytes = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+            let meta = db.root.child_mut("Meta").unwrap();
+            meta.set_text("HistoryMaxItems", set_to);
+        });
+        let (mut other, _) = unlock(&bytes, "one", None);
+        assert_eq!(other.history_limit(), limit);
+        other.edit_entry(&a, &[set("Password", "z")], NOW).unwrap();
+        // The newest ones, by what they hold.
+        let newest = &was[was.len() - kept..];
+        assert_eq!(all_versions(&other, &a), newest, "{set_to}");
+    }
 }
 
 #[test]
@@ -1294,4 +1400,88 @@ fn recycling_nothing_makes_no_bin() {
     let gone = vault.recycle(&[5; 16], NOW, &mut SystemRandom);
     assert_eq!(gone.err(), Some(Error::NotFound));
     assert_eq!(vault.groups().len(), 1);
+}
+
+/// Attachments of a version are told from the next by what they hold, however
+/// they are numbered.
+#[test]
+fn a_change_of_attachments_is_told_by_their_content() {
+    let mut vault = create();
+    let a = add(&mut vault, "a", "x1");
+    let bytes = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+        attach(db, 0, "f", b"same");
+    });
+    let (mut vault, _) = unlock(&bytes, "one", None);
+    // The version and the present entry point at one and the same.
+    vault.edit_entry(&a, &[set("Password", "x2")], NOW).unwrap();
+    assert!(!vault.version_changes(&a, 0).unwrap().attachments);
+
+    // What the present entry holds under a name, as another program may set it.
+    let told = |name: &str, data: Option<&[u8]>| {
+        let bytes = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+            let number = match data {
+                Some(data) => {
+                    db.binaries.push(Binary::new(false, data, &db.sealer));
+                    db.binaries.len() - 1
+                }
+                // Dangling.
+                None => 99,
+            };
+            let entry = top(db).elements_mut().find(|e| e.name == "Entry").unwrap();
+            let binary = entry.child_mut("Binary").unwrap();
+            binary.set_text("Key", name);
+            let value = binary.child_mut("Value").unwrap();
+            value.attributes = vec![("Ref".into(), number.to_string())];
+        });
+        let (other, _) = unlock(&bytes, "one", None);
+        other.version_changes(&a, 0).unwrap().attachments
+    };
+    assert!(!told("f", Some(b"same")));
+    assert!(told("f", Some(b"else")));
+    assert!(told("f", Some(b"longer")));
+    assert!(told("g", Some(b"same")));
+    // One that leads nowhere counts as not there.
+    assert!(told("f", None));
+}
+
+#[test]
+fn hidden_or_not_is_a_difference_only_of_the_users_own_fields() {
+    let mut vault = create();
+    let id = add(&mut vault, "a", "pw");
+    let edit = |vault: &mut Vault, name, protected| {
+        let edit = FieldEdit {
+            name,
+            value: Some("v"),
+            protected,
+        };
+        vault.edit_entry(&id, &[edit], NOW).unwrap();
+    };
+    edit(&mut vault, "token", true);
+    edit(&mut vault, "UserName", false);
+    let backup = vault.clone();
+
+    edit(&mut vault, "token", false);
+    let changes = vault.changes_to(&backup);
+    let kinds: Vec<_> = changes.iter().map(|c| (c.id, c.kind)).collect();
+    assert_eq!(kinds, [(id, vault_core::vault::ChangeKind::Different)]);
+    vault.restore(&backup, NOW).unwrap();
+    assert!(vault.changes_to(&backup).is_empty());
+    let names = vault.field_names(&id);
+    assert!(names.contains(&("token".into(), true)), "{names:?}");
+
+    // Of a standard one the file decides, however another program marked it.
+    let p = prepare(&vault);
+    let marked = elsewhere(&p.bytes, "one", "one", |db| {
+        let sealed = db.sealer.seal(b"v");
+        let entry = top(db).child_mut("Entry").unwrap();
+        let mut strings = entry.children.iter_mut().filter_map(|n| match n {
+            Node::Element(e) if e.name == "String" => Some(e),
+            _ => None,
+        });
+        let user = |e: &&mut Element| e.text_of("Key").as_deref() == Some("UserName");
+        let value = strings.find(user).unwrap().child_mut("Value").unwrap();
+        *value = Element::protected("Value", sealed);
+    });
+    let (marked, _) = unlock(&marked, "one", None);
+    assert!(vault.changes_to(&marked).is_empty());
 }

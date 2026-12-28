@@ -16,7 +16,7 @@ use crate::kdf::{CompositeKey, KdfParams, TransformedKey};
 use crate::meta::{Id, MAX_REVISION, Recovery};
 use crate::random::Random;
 use crate::seal::Sealer;
-use crate::tree::{self, EntryInfo, FieldEdit, GroupInfo};
+use crate::tree::{self, Changes, EntryInfo, FieldEdit, GroupInfo};
 use crate::variant::VariantDict;
 use crate::xml::Element;
 
@@ -621,6 +621,16 @@ impl Vault {
     /// As [`Vault::field_names`], of an earlier version.
     pub fn version_names(&self, id: &Id, n: usize) -> Vec<(String, bool)> {
         self.db.version_names(id, n)
+    }
+
+    /// How many earlier versions of an entry are kept; `None` for all.
+    pub fn history_limit(&self) -> Option<usize> {
+        self.db.history_limit()
+    }
+
+    /// What was changed after version `n`, by the names of the fields.
+    pub fn version_changes(&self, id: &Id, n: usize) -> Option<Changes> {
+        self.db.version_changes(id, n)
     }
 
     pub fn restore_version(&mut self, id: &Id, n: usize, now: i64) -> Result<()> {

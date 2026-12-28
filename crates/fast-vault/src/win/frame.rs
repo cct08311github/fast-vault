@@ -636,10 +636,6 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => {
             update(Frame::edited);
         }
-        // The key that is held down goes up in another window.
-        WM_KILLFOCUS => {
-            update(|f| f.app.key_up());
-        }
         WM_TIMER => tick(hwnd),
         ARRIVED => {
             if LOCK.load(Ordering::Relaxed) {
@@ -771,9 +767,6 @@ pub fn dispatch(message: &MSG) {
         if used == Some(true) {
             return;
         }
-    }
-    if message.message == WM_KEYUP {
-        update(|f| f.app.key_up());
     }
     // SAFETY: the message outlives the calls.
     unsafe {

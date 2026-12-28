@@ -1,5 +1,6 @@
 //! What is said to the user, where it does not belong to one page.
 
+use crate::app::{Act, Ask};
 use fast_log::Cause;
 use time::OffsetDateTime;
 use vault_core::error::Error as VaultError;
@@ -142,11 +143,35 @@ fn file(e: &FileError) -> &'static str {
     }
 }
 
+/// Said once before a new master password that is only modest is taken.
+const MODEST: &str =
+    "這個主密碼可以用，但檔案萬一外流，比較容易被猜出。加長會更安全；要照用，請再按一次。";
+
+const AS_IS: &str =
+    "這個欄位含有 KeePass 的代換語法，FastVault 不會代換。要照原文複製，請再按一次。";
+
+// Asked where the vault keeps no earlier versions, as another program may
+// have set it.
+const RESTORE_LOSES: &str = "這個保險箱設定為不保留修改歷程：還原後，現在的內容和其他版本都會移除，只能從較早的備份找回。要照做，請再按一次。";
+const REMOVE_LOSES: &str = "這個保險箱設定為不保留修改歷程：移除後，這個附件和先前的版本都會移除，只能從較早的備份找回。要照做，請再按一次。";
+const ATTACH_LOSES: &str = "這個保險箱設定為不保留修改歷程：加入附件後，先前的版本會移除，同名的附件會被取代，只能從較早的備份找回。要照做，請再按一次。";
+
+/// What a question says.
+pub fn ask(ask: Ask) -> &'static str {
+    match ask {
+        Ask::Copy(_) | Ask::CopyTyped(_) => AS_IS,
+        Ask::Modest => MODEST,
+        Ask::Loses(Act::Attach) => ATTACH_LOSES,
+        Ask::Loses(Act::RestoreVersion) => RESTORE_LOSES,
+        Ask::Loses(_) => REMOVE_LOSES,
+    }
+}
+
 pub fn weak(w: WeakPassword) -> &'static str {
     match w {
         WeakPassword::Unseen => "夾帶了看不見的字元，之後會打不出來。請用鍵盤輸入",
-        WeakPassword::TooShort => "至少要 12 個字",
-        WeakPassword::TooGuessable => "太容易猜到。建議使用「產生一組」",
+        WeakPassword::TooShort => "至少要 8 個字",
+        WeakPassword::TooGuessable => "太容易猜到。多加幾個不相關的字，或用「產生一組」",
     }
 }
 

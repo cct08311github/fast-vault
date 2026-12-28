@@ -7,7 +7,11 @@ use std::path::PathBuf;
 use common::{ONE, SECRET, Stage, TWO, layout};
 use fast_ui::input::Key;
 use fast_ui::theme::{DARK, LIGHT};
-use fast_vault::app::{Act, Alert, At, Browse, Field, Page, Screen, Slot, Want};
+use fast_vault::app::{Act, Alert, At, Browse, Field, Page, Reveal, Screen, Slot, Want};
+use fast_vault::form::Kind;
+use vault_core::kdbx::Locked;
+use vault_core::kdf::CompositeKey;
+use vault_core::random::SystemRandom;
 use vault_store::disk::Disk;
 use vault_store::fake::FakeDisk;
 use zeroize::Zeroizing;
@@ -18,32 +22,23 @@ fn from_the_first_start_to_a_copied_password() {
     let mut s = Stage::new(&disk);
     s.fill(Slot::New, "short");
     s.key(Key::Enter);
-    s.sees("至少要 12 個字");
+    s.sees("至少要 8 個字");
     let code = s.make_vault(ONE);
     assert_eq!(code.len(), 44);
     s.add("檔案伺服器", "svc_backup", SECRET);
     s.add("路由器", "admin", "other-Pw-1");
     assert_eq!(s.app.lines.0.len(), 2);
 
-    // The secret is on show only while the button is held.
+    // The secret is on show from one press to the next.
     s.app.search();
     s.type_into(Slot::Search, "SVC_");
     assert_eq!(s.app.lines.0.len(), 1);
     s.key(Key::Down);
     assert_eq!(s.secret_of_selected(), SECRET);
     assert!(!s.words().contains(SECRET));
-    let r = s
-        .app
-        .form
-        .button(Act::ShowField(Field::Secret))
-        .unwrap()
-        .rect;
-    let (x, y) = (r.x + 5.0, r.y + 5.0);
-    let down = fast_ui::input::Event::Down(x, y);
-    s.view.mouse(&mut s.app, &down);
+    s.click(Act::ShowField(Field::Secret));
     assert!(s.words().contains(SECRET));
-    let up = fast_ui::input::Event::Up(x, y);
-    s.view.mouse(&mut s.app, &up);
+    s.click(Act::ShowField(Field::Secret));
     assert!(!s.words().contains(SECRET));
 
     // Copied, and taken back in time.
@@ -267,6 +262,7 @@ fn a_new_entry_goes_into_a_new_group() {
     s.click(Act::Save);
     s.sees("伺服器");
     assert_eq!(s.app.value(Field::Custom(0)).unwrap().as_str(), "0420");
+    // Enter adds a hidden field, the safer of the two.
     assert!(!s.words().contains("0420"));
 }
 
@@ -741,6 +737,11 @@ fn no_key_leads_past_the_new_password() {
     s.settle();
     assert!(s.wants.is_empty() && s.app.menu.is_none());
     assert!(matches!(s.app.page, Page::Password { forced: true }));
+    s.fill(Slot::New, TWO);
+    s.click(Act::ShowTyped(Slot::New));
+    s.sees(TWO);
+    s.click(Act::CopyTyped(Slot::New));
+    assert_eq!(copied(&s), [TWO]);
 }
 
 #[test]
@@ -893,37 +894,333 @@ fn what_cannot_be_typed_is_not_pasted() {
     s.sees("已經去掉；另有看不見的字元，照原樣貼上");
 }
 
+fn label<'s>(s: &'s Stage<'_>, act: Act) -> &'s str {
+    &s.app.form.button(act).unwrap().label
+}
+
+/// Moves the selection of the list, as the arrow keys do.
+fn in_list(s: &mut Stage, key: Key) {
+    s.app.search();
+    s.key(key);
+}
+
+fn copied<'s>(s: &'s Stage<'_>) -> Vec<&'s str> {
+    let text = |w: &'s Want| match w {
+        Want::Copy(t) => Some(t.as_str()),
+        _ => None,
+    };
+    s.wants.iter().filter_map(text).collect()
+}
+
+fn cleared(s: &Stage) -> bool {
+    s.wants.iter().any(|w| matches!(w, Want::ClearCopy))
+}
+
 #[test]
-fn a_secret_is_hidden_as_soon_as_the_mouse_leaves_its_button() {
+fn a_secret_stays_on_show_until_it_is_hidden() {
     use fast_ui::input::Event;
     let disk = FakeDisk::new();
     let mut s = Stage::new(&disk);
     s.make_vault(ONE);
     s.add("a", "u", SECRET);
-    let button = s.app.form.button(Act::ShowField(Field::Secret));
-    let r = button.unwrap().rect;
-    let (x, y) = (r.x + 5.0, r.y + 5.0);
+    let show = Act::ShowField(Field::Secret);
+    assert_eq!(label(&s, show), "顯示");
+    s.click(show);
+    assert_eq!(label(&s, show), "隱藏");
+    let r = s.app.form.button(show).unwrap().rect;
     for away in [
-        Event::Move(x, r.bottom() + 40.0),
+        Event::Move(r.x, r.bottom() + 40.0),
         Event::Leave,
         Event::CaptureLost,
         Event::Wheel(-1.0),
     ] {
-        s.view.mouse(&mut s.app, &Event::Move(x, y));
-        s.view.mouse(&mut s.app, &Event::Down(x, y));
-        s.view.mouse(&mut s.app, &Event::Move(x + 1.0, y));
-        assert!(s.words().contains(SECRET), "{away:?}");
         s.view.mouse(&mut s.app, &away);
-        assert!(!s.words().contains(SECRET), "{away:?}");
-        s.view.mouse(&mut s.app, &Event::Up(x, y));
-        s.view.mouse(&mut s.app, &Event::Wheel(100.0));
-        s.place();
+        assert!(s.words().contains(SECRET), "{away:?}");
     }
-    // Under a message that comes up meanwhile, or a menu.
-    s.view.mouse(&mut s.app, &Event::Down(x, y));
-    s.app.act(Act::Menu);
-    s.view.mouse(&mut s.app, &Event::Up(x, y));
+    s.click(show);
     assert!(!s.words().contains(SECRET));
+    assert_eq!(label(&s, show), "顯示");
+
+    // The same with the keyboard, which the click has left on the button.
+    s.key(Key::Space);
+    assert!(s.words().contains(SECRET));
+    s.key(Key::Enter);
+    assert!(!s.words().contains(SECRET));
+}
+
+#[test]
+fn a_secret_hides_by_itself_in_two_minutes() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u", SECRET);
+    s.click(Act::ShowField(Field::Secret));
+    s.pass(115);
+    s.now.ms += 4999;
+    s.settle();
+    s.app.tick();
+    assert!(s.words().contains(SECRET));
+    s.now.ms += 1;
+    s.settle();
+    assert!(s.app.tick());
+    assert!(!s.words().contains(SECRET));
+    assert_eq!(label(&s, Act::ShowField(Field::Secret)), "顯示");
+}
+
+#[test]
+fn a_secret_on_show_does_not_outlast_what_it_belongs_to() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u1", SECRET);
+    s.add("b", "u2", "other-Pw-1");
+    let show = Act::ShowField(Field::Secret);
+    in_list(&mut s, Key::Home);
+    s.click(show);
+    assert!(s.words().contains(SECRET));
+
+    // Another entry, and back.
+    in_list(&mut s, Key::End);
+    assert!(s.app.reveal().is_none());
+    assert!(!s.words().contains("other-Pw-1"));
+    in_list(&mut s, Key::Home);
+    assert!(!s.words().contains(SECRET));
+
+    // Another page.
+    s.click(show);
+    s.act(Act::Edit);
+    s.act(Act::Cancel);
+    assert!(s.app.reveal().is_none());
+
+    s.click(show);
+    s.lock();
+    assert!(s.app.reveal().is_none());
+    s.unlock(ONE);
+    in_list(&mut s, Key::Home);
+    assert!(!s.words().contains(SECRET));
+}
+
+#[test]
+fn an_earlier_version_shows_and_copies_only_its_own_password() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u", SECRET);
+    s.act(Act::Edit);
+    s.fill(Slot::Secret, "newer-Pw-2");
+    s.click(Act::Save);
+    let show = Act::ShowField(Field::Secret);
+    s.click(show);
+    s.sees("newer-Pw-2");
+    s.act(Act::History);
+    s.act(Act::Version(0));
+    assert!(s.app.reveal().is_none());
+    assert!(!s.words().contains(SECRET));
+    s.click(show);
+    s.sees(SECRET);
+    s.wants.clear();
+    s.click(Act::CopyField(Field::Secret));
+    assert_eq!(copied(&s), [SECRET]);
+    s.act(Act::Back);
+    s.act(Act::Back);
+    assert!(s.app.reveal().is_none());
+    assert!(!s.words().contains("newer-Pw-2"));
+}
+
+#[test]
+fn only_one_typed_secret_is_on_show_at_a_time() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "x");
+    s.fill(Slot::Secret, SECRET);
+    s.fill(Slot::CustomName, "PIN");
+    s.click(Act::AddSecret);
+    s.type_into(Slot::Custom(0), "0420-pin");
+    s.fill(Slot::CustomName, "PUK");
+    s.click(Act::AddSecret);
+    s.type_into(Slot::Custom(1), "9999-puk");
+
+    s.click(Act::ShowTyped(Slot::Secret));
+    s.sees(SECRET);
+    // Typing on leaves it on show.
+    s.fill(Slot::Secret, SECRET);
+    s.sees(SECRET);
+    s.click(Act::ShowTyped(Slot::Custom(0)));
+    s.sees("0420-pin");
+    assert!(!s.words().contains(SECRET));
+    // The next field moves into the box of the one removed.
+    s.click(Act::RemoveCustom(0));
+    assert!(s.app.reveal().is_none());
+    assert!(!s.words().contains("9999-puk"));
+
+    s.wants.clear();
+    s.click(Act::CopyTyped(Slot::Secret));
+    s.click(Act::CopyTyped(Slot::Custom(0)));
+    assert_eq!(copied(&s), [SECRET, "9999-puk"]);
+
+    s.click(Act::ShowTyped(Slot::Secret));
+    s.click(Act::Save);
+    assert!(s.app.reveal().is_none());
+}
+
+#[test]
+fn a_new_master_password_can_be_copied_before_there_is_a_vault() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    let copy = Act::CopyTyped(Slot::New);
+    s.click(copy);
+    assert!(s.wants.is_empty() && s.app.clip_until().is_none());
+    s.fill(Slot::New, SECRET);
+    s.click(Act::ShowTyped(Slot::New));
+    s.sees(SECRET);
+    s.click(copy);
+    assert_eq!(copied(&s), [SECRET]);
+    s.sees("已複製，20 秒後從剪貼簿清除");
+    s.pass(15);
+    assert!(!cleared(&s));
+    s.pass(10);
+    assert!(cleared(&s));
+
+    // The time runs although the box has been emptied since.
+    s.click(copy);
+    s.fill(Slot::New, "");
+    s.app.toast.hide();
+    assert!(!s.app.settled_down());
+
+    // Locking takes the copy back as well.
+    s.wants.clear();
+    assert!(s.app.chord('L', false));
+    s.settle();
+    assert!(cleared(&s) && s.app.clip_until().is_none());
+    assert!(s.app.settled_down());
+}
+
+#[test]
+fn nothing_copies_what_opens_the_vault() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.lock();
+    s.type_into(Slot::Password, ONE);
+    s.wants.clear();
+    let copy = Act::CopyTyped(Slot::Password);
+    assert!(s.app.form.button(copy).is_none());
+    s.act(copy);
+    assert!(s.wants.is_empty());
+}
+
+#[test]
+fn the_recovery_code_can_be_copied_while_it_is_on_show() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.fill(Slot::New, ONE);
+    s.fill(Slot::Again, ONE);
+    s.click(Act::Create);
+    let Page::Code(Some(code)) = &s.app.page else {
+        panic!("{}", s.words());
+    };
+    let code = code.code.to_string();
+    s.sees("不要和保險箱檔案或備份放在同一個地方");
+    s.wants.clear();
+    s.click(Act::CopyCode);
+    assert_eq!(copied(&s), [code.as_str()]);
+    s.sees("已複製，20 秒後從剪貼簿清除");
+    s.pass(25);
+    assert!(cleared(&s));
+    // Its end is still asked for.
+    s.confirm_code();
+
+    s.act(Act::Warning(Alert::NoCode));
+    s.act(Act::NewCode);
+    assert!(matches!(s.app.page, Page::Code(None)));
+    s.wants.clear();
+    assert!(s.app.form.button(Act::CopyCode).is_none());
+    s.act(Act::CopyCode);
+    assert!(s.wants.is_empty());
+    s.lock();
+    s.wants.clear();
+    s.act(Act::CopyCode);
+    assert!(s.wants.is_empty());
+}
+
+#[test]
+fn a_modest_new_password_is_asked_about_once() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    let asked = "要照用，請再按一次";
+    // Everything else comes first.
+    s.fill(Slot::New, "x7gq2mzp");
+    s.fill(Slot::Again, "x7gq2mzq");
+    s.click(Act::Create);
+    s.sees("兩次輸入的不一樣");
+    assert!(!s.words().contains(asked));
+    s.fill(Slot::Again, "x7gq2mzp");
+    s.click(Act::Create);
+    s.sees(asked);
+    s.sees("請再確認一次");
+    assert!(!s.words().contains("沒有完成"));
+    assert!(matches!(s.app.screen, Screen::New));
+
+    // Changed, so asked anew.
+    s.fill(Slot::New, "x7gq2mzq");
+    s.fill(Slot::Again, "x7gq2mzq");
+    s.click(Act::Create);
+    s.sees(asked);
+    s.click(Act::Create);
+    s.confirm_code();
+
+    // Enter asks on the page for another one as well.
+    s.act(Act::NewPassword);
+    s.fill(Slot::Password, "x7gq2mzq");
+    s.fill(Slot::New, "hw4ncr8j");
+    s.fill(Slot::Again, "hw4ncr8j");
+    s.key(Key::Enter);
+    s.sees(asked);
+    assert!(matches!(s.app.page, Page::Password { .. }));
+    // Pasted over with the same, it is asked again.
+    s.fill(Slot::New, "");
+    s.app.paste("hw4ncr8j");
+    s.fill(Slot::Again, "hw4ncr8j");
+    s.key(Key::Enter);
+    s.sees(asked);
+    s.key(Key::Enter);
+    assert!(matches!(s.app.page, Page::Code(_)), "{}", s.words());
+}
+
+#[test]
+fn a_generated_password_is_on_show_at_once() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.click(Act::SuggestPassword);
+    assert_eq!(s.app.reveal(), Some(Reveal::Typed(Slot::New)));
+    assert_eq!(label(&s, Act::ShowTyped(Slot::New)), "隱藏");
+    let password = s.app.typed(Slot::New).to_owned();
+    s.sees(&password);
+    s.pass(120);
+    assert!(!s.words().contains(&password));
+}
+
+#[test]
+fn the_buttons_of_a_new_password_fit_a_narrow_window() {
+    use fast_ui::paint::Rect;
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    let bounds = Rect::new(0.0, 0.0, 760.0, 480.0);
+    s.view.place(&mut s.app, bounds, &common::Fake);
+    let acts = [
+        Act::SuggestPassword,
+        Act::ShowTyped(Slot::New),
+        Act::CopyTyped(Slot::New),
+    ];
+    let at = acts.map(|a| s.app.form.button(a).unwrap().rect);
+    for (n, r) in at.iter().enumerate() {
+        assert!(r.x >= 0.0 && r.right() <= 760.0, "{r:?}");
+        for o in &at[n + 1..] {
+            assert!(r.right() <= o.x || r.bottom() <= o.y, "{r:?} {o:?}");
+        }
+    }
 }
 
 #[test]
@@ -1007,4 +1304,493 @@ fn a_draft_not_yet_written_is_told_on_every_page_of_the_gate() {
     s.app.open();
     s.sees("有一筆草稿還沒寫入磁碟");
     s.sees("較新的內容讀不到");
+}
+
+/// The box of this kind, and whether the field is marked to be hidden.
+fn custom<'s>(s: &'s Stage<'_>, n: usize) -> (Kind, bool, &'s str) {
+    let Page::Edit(editor) = &s.app.page else {
+        panic!("not editing");
+    };
+    let input = &s.app.inputs[&Slot::Custom(n)];
+    (input.kind, editor.custom[n].1, &input.text)
+}
+
+#[test]
+fn the_user_says_whether_a_field_is_hidden() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "x");
+    s.sees("兩種都會加密存檔");
+    s.fill(Slot::CustomName, "plain");
+    s.click(Act::AddCustom);
+    s.type_into(Slot::Custom(0), "shown-value");
+    s.fill(Slot::CustomName, "pin");
+    s.click(Act::AddSecret);
+    s.type_into(Slot::Custom(1), SECRET);
+    assert_eq!(custom(&s, 0), (Kind::Line, false, "shown-value"));
+    assert_eq!(custom(&s, 1), (Kind::Secret, true, SECRET));
+    s.click(Act::Save);
+    s.sees("shown-value");
+    assert!(!s.words().contains(SECRET));
+    assert!(
+        s.app
+            .form
+            .button(Act::ShowField(Field::Custom(0)))
+            .is_none()
+    );
+    assert!(
+        s.app
+            .form
+            .button(Act::ShowField(Field::Custom(1)))
+            .is_some()
+    );
+
+    // Both the other way round, with what was typed kept.
+    s.act(Act::Edit);
+    s.wants.clear();
+    assert_eq!(label(&s, Act::SwitchCustom(0)), "改為密文");
+    s.click(Act::SwitchCustom(0));
+    assert_eq!(label(&s, Act::SwitchCustom(0)), "改為明文");
+    assert!(s.wants.iter().any(|w| matches!(w, Want::Wipe)));
+    // The keyboard stays on the button, which switches back and forth.
+    s.key(Key::Space);
+    s.key(Key::Enter);
+    s.click(Act::SwitchCustom(1));
+    assert_eq!(custom(&s, 0), (Kind::Secret, true, "shown-value"));
+    assert_eq!(custom(&s, 1), (Kind::Line, false, SECRET));
+    // It is a change, which neither a click on the list nor locking drops.
+    let Page::Edit(editor) = &s.app.page else {
+        panic!("not editing");
+    };
+    assert!(s.app.changed(editor));
+    s.lock();
+    s.unlock(ONE);
+    s.sees("和現在不同的欄位：plain、pin");
+    s.click(Act::DraftApply(0));
+    assert_eq!(custom(&s, 0), (Kind::Secret, true, "shown-value"));
+    assert_eq!(custom(&s, 1), (Kind::Line, false, SECRET));
+    s.click(Act::Save);
+    s.lock();
+    s.unlock(ONE);
+    in_list(&mut s, Key::Home);
+    assert_eq!(
+        s.app.custom_fields(),
+        [("plain".into(), true), ("pin".into(), false)]
+    );
+    s.act(Act::History);
+    s.sees("改了pin、plain");
+}
+
+#[test]
+fn the_history_tells_what_was_changed_and_how_often() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u", "Pw-1-old");
+    assert_eq!(label(&s, Act::History), "修改歷程");
+    s.act(Act::History);
+    s.sees("現在的內容");
+    s.sees("這個項目還沒有修改歷程");
+    s.sees("每個項目最多保留 10 版");
+    s.act(Act::Back);
+
+    // Saved without a change, which is no version.
+    s.act(Act::Edit);
+    s.click(Act::Save);
+    assert_eq!(label(&s, Act::History), "修改歷程");
+
+    s.act(Act::Edit);
+    s.fill(Slot::Secret, "Pw-2-new");
+    s.fill(Slot::Notes, "note");
+    s.click(Act::Save);
+    assert_eq!(label(&s, Act::History), "修改歷程（1）");
+    s.act(Act::Edit);
+    s.fill(Slot::User, "v");
+    s.click(Act::Save);
+    assert_eq!(label(&s, Act::History), "修改歷程（2）");
+    s.click(Act::History);
+    let words = s.words();
+    let at = |what| words.find(what).unwrap_or_else(|| panic!("{words}"));
+    assert!(at("現在的內容") < at("改了帳號"));
+    assert!(at("改了帳號") < at("改了密碼、備註"));
+    assert!(!words.contains("Pw-1-old") && !words.contains("Pw-2-new"));
+}
+
+#[test]
+fn a_password_we_made_is_never_asked_about() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.click(Act::SuggestPassword);
+    // Chance rarely makes one that counts as modest, so one is put there
+    // behind the back of the box.
+    let input = s.app.inputs.get_mut(&Slot::New).unwrap();
+    input.text.set("x7gq2mzp");
+    s.fill(Slot::Again, "x7gq2mzp");
+    s.click(Act::Create);
+    s.confirm_code();
+
+    // Typed over, it is the user's own again.
+    s.act(Act::NewPassword);
+    s.click(Act::SuggestPassword);
+    s.fill(Slot::Password, "x7gq2mzp");
+    s.fill(Slot::New, "hw4ncr8j");
+    s.fill(Slot::Again, "hw4ncr8j");
+    s.click(Act::NewPassword);
+    s.sees("要照用，請再按一次");
+}
+
+#[test]
+fn a_value_with_line_breaks_gets_a_box_of_many_lines() {
+    let value = "first\nsecond\nthird";
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "x");
+    // It starts hidden, where no line break can be typed: one of a single
+    // line, made plain, is then given two more in a box of many.
+    s.fill(Slot::CustomName, "keys");
+    s.key(Key::Enter);
+    s.type_into(Slot::Custom(0), "first");
+    s.click(Act::SwitchCustom(0));
+    assert_eq!(custom(&s, 0), (Kind::Line, false, "first"));
+    // As another program would have written it.
+    let input = s.app.inputs.get_mut(&Slot::Custom(0)).unwrap();
+    input.text.set(value);
+    s.click(Act::SwitchCustom(0));
+    assert_eq!(custom(&s, 0), (Kind::Secret, true, value));
+    s.click(Act::SwitchCustom(0));
+    assert_eq!(custom(&s, 0), (Kind::Lines, false, value));
+    s.click(Act::Save);
+    let saved = |s: &Stage| s.app.value(Field::Custom(0)).unwrap().to_string();
+    assert_eq!(saved(&s), value);
+
+    // Opened again, it is in such a box from the start.
+    s.act(Act::Edit);
+    assert_eq!(custom(&s, 0), (Kind::Lines, false, value));
+    // Its box is clicked into, Enter does not save and Tab goes on.
+    s.fill(Slot::Custom(0), value);
+    assert_eq!(s.app.editing(), Some(Slot::Custom(0)));
+    let frame = s.app.form.frame_of(Slot::Custom(0), &s.app.inputs).unwrap();
+    let below = s.app.form.button(Act::SwitchCustom(0)).unwrap().rect;
+    assert!(frame.h > 2.0 * below.h && frame.bottom() <= below.y);
+    s.key(Key::Enter);
+    assert!(matches!(s.app.page, Page::Edit(_)));
+    s.key(Key::Tab);
+    assert_eq!(s.app.editing(), None);
+    assert!(s.app.form.has_focus());
+    // What the control hands over is taken whole.
+    s.fill(Slot::Custom(0), "one\r\ntwo");
+    s.click(Act::Save);
+    assert_eq!(saved(&s), "one\r\ntwo");
+}
+
+/// Sets, as another program may, how many versions the vault keeps, and comes
+/// back to the first entry.
+fn keeps(s: &mut Stage, disk: &FakeDisk, versions: &str) {
+    s.lock();
+    let mut files = disk.files().into_iter();
+    let path = files.find(|p| p.ends_with("vault.kdbx")).unwrap();
+    let file = Locked::parse(&disk.get(&path).unwrap()).unwrap();
+    let password = CompositeKey::from_password(ONE);
+    let key = file.kdf().derive(&password, 8 << 30).unwrap();
+    let mut db = file.open(&key, &mut SystemRandom).unwrap();
+    let meta = db.root.child_mut("Meta").unwrap();
+    meta.set_text("HistoryMaxItems", versions);
+    disk.put(&path, &db.write(&key, &mut SystemRandom).unwrap());
+    // The gate has what was there when it was locked.
+    s.act(Act::Look);
+    s.unlock(ONE);
+    in_list(s, Key::Home);
+}
+
+fn versions(s: &Stage) -> usize {
+    let id = s.app.selected().unwrap();
+    s.app.vault().unwrap().version_times(&id).len()
+}
+
+fn attachments(s: &Stage) -> usize {
+    let id = s.app.selected().unwrap();
+    s.app.vault().unwrap().attachment_names(&id).len()
+}
+
+fn attach(s: &mut Stage) {
+    let id = s.app.selected().unwrap();
+    s.act(Act::Attach);
+    let bytes = Zeroizing::new(b"x".to_vec());
+    let path = PathBuf::from("/x/att.bin");
+    s.app.take_in(Browse::Attachment(id), path, bytes);
+    s.settle();
+    assert_eq!(attachments(s), 1);
+}
+
+/// A vault with an entry that has one earlier version.
+fn with_a_version<'a>(disk: &'a FakeDisk) -> Stage<'a> {
+    let mut s = Stage::new(disk);
+    s.make_vault(ONE);
+    s.add("a", "u", "Pw-1-old");
+    s.act(Act::Edit);
+    s.fill(Slot::Secret, "Pw-2-new");
+    s.click(Act::Save);
+    in_list(&mut s, Key::Home);
+    s
+}
+
+const NOT_KEPT: &str = "設定為不保留修改歷程";
+
+#[test]
+fn nothing_is_asked_where_there_is_a_history_to_go_back_to() {
+    let disk = FakeDisk::new();
+    let mut s = with_a_version(&disk);
+    s.act(Act::Edit);
+    assert!(!s.words().contains(NOT_KEPT));
+    s.act(Act::Cancel);
+    s.act(Act::History);
+    s.act(Act::Version(0));
+    s.sees("可以再換回來");
+    s.click(Act::RestoreVersion);
+    assert!(matches!(s.app.page, Page::Entry));
+    assert_eq!(s.secret_of_selected(), "Pw-1-old");
+    attach(&mut s);
+    s.click(Act::RemoveAttachment(0));
+    assert_eq!(attachments(&s), 0);
+    s.sees("修改歷程裡還有");
+}
+
+#[test]
+fn what_cannot_be_brought_back_is_asked_about_first() {
+    let disk = FakeDisk::new();
+    let mut s = with_a_version(&disk);
+    keeps(&mut s, &disk, "0");
+    s.act(Act::Edit);
+    s.sees("儲存後改掉的內容與先前的版本都不會保留");
+    s.act(Act::Cancel);
+
+    s.act(Act::History);
+    s.act(Act::Version(0));
+    s.sees("只能從較早的備份找回");
+    assert!(!s.words().contains("換回來"));
+    s.click(Act::RestoreVersion);
+    s.sees("請再確認一次");
+    s.sees("要照做，請再按一次");
+    assert_eq!(versions(&s), 1);
+    let id = s.app.selected().unwrap();
+    let present = s.app.vault().unwrap().field(&id, "Password").unwrap();
+    assert_eq!(present.as_str(), "Pw-2-new");
+    // Left and come back to, it is asked again.
+    s.act(Act::Back);
+    s.act(Act::Version(0));
+    s.click(Act::RestoreVersion);
+    assert!(matches!(s.app.page, Page::History { .. }));
+    s.click(Act::RestoreVersion);
+    assert!(matches!(s.app.page, Page::Entry), "{}", s.words());
+    assert_eq!(s.secret_of_selected(), "Pw-1-old");
+    assert_eq!(versions(&s), 0);
+    // With no version left the line stays: a save keeps nothing it changes.
+    s.act(Act::Edit);
+    s.sees("儲存後改掉的內容與先前的版本都不會保留");
+    s.act(Act::Cancel);
+
+    attach(&mut s);
+    s.click(Act::RemoveAttachment(0));
+    s.sees("要照做，請再按一次");
+    assert_eq!(attachments(&s), 1);
+    // Something else in between.
+    s.act(Act::Edit);
+    s.act(Act::Cancel);
+    s.click(Act::RemoveAttachment(0));
+    assert_eq!(attachments(&s), 1);
+    s.click(Act::RemoveAttachment(0));
+    assert_eq!(attachments(&s), 0);
+    s.sees("附件已移除");
+    assert!(!s.words().contains("修改歷程裡還有"));
+}
+
+#[test]
+fn saving_an_edit_drops_the_versions_that_are_not_to_be_kept() {
+    let disk = FakeDisk::new();
+    let mut s = with_a_version(&disk);
+    keeps(&mut s, &disk, "0");
+    assert_eq!(versions(&s), 1);
+    s.act(Act::Edit);
+    s.sees("儲存後改掉的內容與先前的版本都不會保留");
+    s.fill(Slot::User, "v");
+    s.click(Act::Save);
+    assert_eq!(versions(&s), 0);
+}
+
+fn browses(s: &Stage) -> usize {
+    let attach = |w: &&Want| matches!(w, Want::Browse(Browse::Attachment(_)));
+    s.wants.iter().filter(attach).count()
+}
+
+#[test]
+fn adding_an_attachment_is_asked_about_where_it_would_drop_versions() {
+    let disk = FakeDisk::new();
+    let mut s = with_a_version(&disk);
+    keeps(&mut s, &disk, "0");
+    s.click(Act::Attach);
+    s.sees("加入附件後，先前的版本會移除");
+    assert_eq!(browses(&s), 0);
+    s.click(Act::Attach);
+    assert_eq!(browses(&s), 1);
+    assert!(!s.words().contains("請再按一次"));
+    let id = s.app.selected().unwrap();
+    let path = PathBuf::from("/x/new.bin");
+    let bytes = Zeroizing::new(b"x".to_vec());
+    s.app.take_in(Browse::Attachment(id), path, bytes);
+    s.settle();
+    assert_eq!((attachments(&s), versions(&s)), (1, 0));
+    // No version, but one of the same name would replace this.
+    s.click(Act::Attach);
+    s.sees("同名的附件會被取代");
+    assert_eq!(browses(&s), 1);
+    s.click(Act::Attach);
+    assert_eq!(browses(&s), 2);
+    // With neither there is nothing to drop.
+    s.add("b", "u", "Pw-3");
+    assert_eq!((attachments(&s), versions(&s)), (0, 0));
+    s.click(Act::Attach);
+    assert_eq!(browses(&s), 3);
+    assert!(!s.words().contains(NOT_KEPT));
+}
+
+#[test]
+fn a_question_is_not_kept_for_another_entry() {
+    let disk = FakeDisk::new();
+    let mut s = with_a_version(&disk);
+    s.add("b", "u", "Pw-3");
+    in_list(&mut s, Key::Home);
+    attach(&mut s);
+    keeps(&mut s, &disk, "0");
+    let first = s.app.selected().unwrap();
+    let asked = "要照做，請再按一次";
+    let ask = |s: &mut Stage| {
+        assert_eq!(s.app.selected(), Some(first));
+        s.click(Act::RemoveAttachment(0));
+        s.sees(asked);
+        assert_eq!(attachments(s), 1);
+    };
+    let dropped = |s: &mut Stage| assert!(!s.words().contains(asked));
+
+    // By the keyboard.
+    ask(&mut s);
+    in_list(&mut s, Key::Down);
+    assert_ne!(s.app.selected(), Some(first));
+    dropped(&mut s);
+    in_list(&mut s, Key::Up);
+    ask(&mut s);
+
+    // By a search.
+    s.app.search();
+    s.type_into(Slot::Search, "b");
+    assert_ne!(s.app.selected(), Some(first));
+    dropped(&mut s);
+    s.type_into(Slot::Search, "");
+    in_list(&mut s, Key::Home);
+    ask(&mut s);
+
+    // By the mouse.
+    let list = s.app.list.rect();
+    let mut y = list.y + 2.0;
+    while s.app.selected() == Some(first) {
+        assert!(y < list.bottom(), "no other row");
+        s.click_at(list.x + 40.0, y);
+        y += 8.0;
+    }
+    dropped(&mut s);
+    in_list(&mut s, Key::Home);
+    ask(&mut s);
+}
+
+#[test]
+fn showing_a_secret_leaves_a_question_and_anything_else_takes_it_off() {
+    let disk = FakeDisk::new();
+    let mut s = with_a_version(&disk);
+    attach(&mut s);
+    keeps(&mut s, &disk, "0");
+    let asked = "要照做，請再按一次";
+    s.click(Act::RemoveAttachment(0));
+    s.click(Act::ShowField(Field::Secret));
+    s.sees(asked);
+    s.click(Act::RemoveAttachment(0));
+    assert_eq!(attachments(&s), 0);
+
+    attach(&mut s);
+    s.click(Act::RemoveAttachment(0));
+    s.sees(asked);
+    s.click(Act::CopyField(Field::User));
+    assert!(!s.words().contains(asked));
+    s.click(Act::RemoveAttachment(0));
+    s.sees(asked);
+    assert_eq!(attachments(&s), 1);
+}
+
+#[test]
+fn a_box_that_refers_to_other_fields_is_copied_only_on_a_second_word() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::CustomName, "token");
+    s.click(Act::AddSecret);
+    for slot in [Slot::Secret, Slot::Custom(0)] {
+        s.fill(slot, "{PASSWORD}");
+        s.wants.clear();
+        s.click(Act::CopyTyped(slot));
+        s.sees("代換語法");
+        s.sees("請再確認一次");
+        assert!(copied(&s).is_empty());
+        // Other text is asked about anew.
+        s.fill(slot, "{TITLE}");
+        assert!(!s.words().contains("代換語法"));
+        s.click(Act::CopyTyped(slot));
+        assert!(copied(&s).is_empty());
+        s.click(Act::ShowTyped(slot));
+        s.sees("代換語法");
+        s.click(Act::CopyTyped(slot));
+        assert_eq!(copied(&s), ["{TITLE}"]);
+        assert!(!s.words().contains("代換語法"));
+    }
+}
+
+#[test]
+fn a_new_master_password_is_copied_at_once_and_takes_the_question_off() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    let asked = "要照用，請再按一次";
+    s.fill(Slot::New, "{URL}x7gq2m");
+    s.click(Act::CopyTyped(Slot::New));
+    assert_eq!(copied(&s), ["{URL}x7gq2m"]);
+    assert!(!s.words().contains("代換語法"));
+
+    s.fill(Slot::New, "x7gq2mzp");
+    s.fill(Slot::Again, "x7gq2mzp");
+    s.click(Act::Create);
+    s.sees(asked);
+    // Gone from the page, so the next press asks again.
+    s.click(Act::CopyTyped(Slot::New));
+    assert!(!s.words().contains(asked));
+    s.click(Act::Create);
+    s.sees(asked);
+    assert!(matches!(s.app.screen, Screen::New));
+    // Typed over, so no longer about what is there.
+    s.fill(Slot::New, "x7gq2mzq");
+    assert!(!s.words().contains(asked));
+}
+
+#[test]
+fn a_draft_with_a_new_empty_field_says_which() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u", SECRET);
+    s.act(Act::Edit);
+    s.fill(Slot::CustomName, "token");
+    s.click(Act::AddSecret);
+    s.lock();
+    s.unlock(ONE);
+    s.sees("和現在不同的欄位：token");
 }

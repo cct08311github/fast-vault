@@ -210,7 +210,8 @@ fn a_vault_from_its_making_to_the_next_start() {
         Some(ONE)
     );
     w.picture("1-new");
-    for _ in 0..3 {
+    // Past the three buttons under the box.
+    for _ in 0..4 {
         key(VK_TAB, false);
     }
     write(ONE);

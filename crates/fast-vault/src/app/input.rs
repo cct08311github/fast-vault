@@ -12,12 +12,7 @@ impl App {
         if !matches!(event, Event::Move(..) | Event::Leave) {
             self.used();
         }
-        // Whoever takes the event, what shows while a button is held is over.
-        let ends = matches!(event, Event::Up(..) | Event::CaptureLost | Event::Leave);
         if self.toast.event(event, Instant::now()) {
-            if ends {
-                self.key_up();
-            }
             return;
         }
         if let Some(mut menu) = self.menu.take() {
@@ -26,15 +21,11 @@ impl App {
                 Some(None) => self.refresh(),
                 None => self.menu = Some(menu),
             }
-            if ends {
-                self.key_up();
-            }
             return;
         }
         if matches!(self.screen, Screen::Main) && self.side(event) {
             return;
         }
-        let held = self.form.held();
         if matches!(event, Event::Down(..) | Event::DoubleClick(..)) {
             self.at = At::Form;
             self.searching = false;
@@ -43,8 +34,6 @@ impl App {
         let hit = self.form.event(event, &mut self.inputs);
         if let Some(Hit::Act(act)) = hit {
             self.act(act);
-        } else if self.form.held() != held {
-            self.refresh();
         }
     }
 
@@ -174,22 +163,11 @@ impl App {
             }
             return;
         }
-        let held = self.form.held();
         if key == K::Enter && self.form.focused_input().is_some() {
             return self.submit();
         }
         if let Some(Hit::Act(act)) = self.form.event(&event, &mut self.inputs) {
             self.act(act);
-        }
-        if self.form.held() != held {
-            self.refresh();
-        }
-    }
-
-    pub fn key_up(&mut self) {
-        if self.form.held().is_some() {
-            self.form.key_up();
-            self.refresh();
         }
     }
 
@@ -199,8 +177,17 @@ impl App {
             (Screen::New, _) => Act::Create,
             (Screen::Gate { .. }, _) => Act::Unlock,
             (Screen::Main, Page::Edit(_)) => match self.form.focused_input() {
-                Some(Slot::CustomName) => Act::AddCustom,
-                Some(Slot::Notes) => return,
+                // Hidden, the safer of the two.
+                Some(Slot::CustomName) => Act::AddSecret,
+                // A new line.
+                Some(slot)
+                    if self
+                        .inputs
+                        .get(&slot)
+                        .is_some_and(|i| i.kind == Kind::Lines) =>
+                {
+                    return;
+                }
                 _ => Act::Save,
             },
             (Screen::Main, Page::Password { .. }) => Act::NewPassword,
@@ -322,6 +309,7 @@ impl App {
     /// Letters for a secret box. Backspace and Ctrl+Backspace come as such.
     pub fn letter(&mut self, c: char) {
         self.used();
+        self.retyped();
         let Some(input) = self.secret_slot().and_then(|s| self.inputs.get_mut(&s)) else {
             return;
         };
@@ -339,6 +327,7 @@ impl App {
 
     pub fn paste(&mut self, text: &str) {
         self.used();
+        self.retyped();
         if let Some(input) = self.secret_slot().and_then(|s| self.inputs.get_mut(&s)) {
             input.error = None;
             // One line, as copied from a page or a table. What cannot be typed
@@ -365,6 +354,23 @@ impl App {
                 (false, false) => {}
             }
             self.refresh();
+        }
+    }
+
+    /// What was asked about a box does not hold for other text in it.
+    fn retyped(&mut self) {
+        let slot = self.secret_slot();
+        if slot == Some(Slot::New) {
+            self.made = false;
+        }
+        if let Some(Question { ask, .. }) = self.question
+            && match ask {
+                Ask::Modest => slot == Some(Slot::New),
+                Ask::CopyTyped(of) => slot == Some(of),
+                _ => false,
+            }
+        {
+            self.question = None;
         }
     }
 
