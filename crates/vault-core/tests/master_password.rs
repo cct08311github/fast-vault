@@ -35,14 +35,29 @@ impl Random for Broken {
 
 #[test]
 fn generated_form() {
-    assert_eq!(generate(&mut Count(0)).unwrap().as_str(), "abcd-efgh-jklm");
+    assert_eq!(generate(&mut Count(0)).unwrap().as_str(), "abcd-efgh-ijkm");
     // 32 divides 256, so the upper bits are simply dropped.
-    assert_eq!(generate(&mut Count(32)).unwrap().as_str(), "abcd-efgh-jklm");
+    assert_eq!(generate(&mut Count(32)).unwrap().as_str(), "abcd-efgh-ijkm");
     assert_eq!(
         generate(&mut Count(244)).unwrap().as_str(),
         "wxyz-2345-6789"
     );
     assert!(generate(&mut Broken).is_err());
+}
+
+#[test]
+fn generated_symbols_are_32_that_are_not_taken_for_another() {
+    let mut seen = std::collections::BTreeSet::new();
+    for start in (0..=252).step_by(12) {
+        let password = generate(&mut Count(start)).unwrap();
+        seen.extend(password.chars().filter(|c| *c != '-'));
+    }
+    assert_eq!(seen.len(), 32, "{seen:?}");
+    assert!(!seen.iter().any(|c| "lo01".contains(*c)), "{seen:?}");
+    assert!(
+        seen.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    );
 }
 
 #[test]

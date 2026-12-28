@@ -154,7 +154,7 @@ const AS_IS: &str =
 // have set it.
 const RESTORE_LOSES: &str = "這個保險箱設定為不保留修改歷程：還原後，現在的內容和其他版本都會移除，只能從較早的備份找回。要照做，請再按一次。";
 const REMOVE_LOSES: &str = "這個保險箱設定為不保留修改歷程：移除後，這個附件和先前的版本都會移除，只能從較早的備份找回。要照做，請再按一次。";
-const ATTACH_LOSES: &str = "這個保險箱設定為不保留修改歷程：加入附件後，先前的版本會移除，只能從較早的備份找回。要照做，請再按一次。";
+const ATTACH_LOSES: &str = "這個保險箱設定為不保留修改歷程：加入附件後，先前的版本會移除，同名的附件會被取代，只能從較早的備份找回。要照做，請再按一次。";
 
 /// What a question says.
 pub fn ask(ask: Ask) -> &'static str {

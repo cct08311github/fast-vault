@@ -216,13 +216,12 @@ impl App {
                 }
             }
             Act::Attach => {
-                // Asked before the file is picked. With no version there is
-                // nothing that adding one could drop.
+                // Asked before the file is picked. With no version and no
+                // attachment there is nothing that adding one could drop.
                 if let Some(id) = self.selected()
-                    && (self
-                        .vault()
-                        .is_some_and(|v| v.version_times(&id).is_empty())
-                        || self.may_lose(asked, act))
+                    && (self.vault().is_some_and(|v| {
+                        v.version_times(&id).is_empty() && v.attachment_names(&id).is_empty()
+                    }) || self.may_lose(asked, act))
                 {
                     self.browse(Browse::Attachment(id));
                 }

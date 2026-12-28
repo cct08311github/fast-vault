@@ -8,7 +8,7 @@ use crate::error::Error;
 use crate::random::Random;
 
 /// 32 symbols without the look-alikes 0, O, 1 and I.
-pub(crate) const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 const ENTROPY_BYTES: usize = 20;
 const BODY_SYMBOLS: usize = 32;

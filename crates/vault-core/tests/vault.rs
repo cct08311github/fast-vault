@@ -1144,6 +1144,27 @@ fn a_field_can_be_protected_without_changing_it() {
     assert!(vault.field_names(&a).contains(&("Password".into(), true)));
 }
 
+/// The fields of an entry, or of an earlier version of it.
+fn holds(vault: &Vault, id: &Id, version: Option<usize>) -> Vec<(String, bool, String)> {
+    let names = match version {
+        Some(n) => vault.version_names(id, n),
+        None => vault.field_names(id),
+    };
+    let fields = names.into_iter().map(|(name, protected)| {
+        let value = match version {
+            Some(n) => vault.version_field(id, n, &name),
+            None => vault.field(id, &name),
+        };
+        (name, protected, value.unwrap().to_string())
+    });
+    fields.collect()
+}
+
+fn all_versions(vault: &Vault, id: &Id) -> Vec<Vec<(String, bool, String)>> {
+    let count = vault.version_times(id).len();
+    (0..count).map(|n| holds(vault, id, Some(n))).collect()
+}
+
 #[test]
 fn each_change_adds_one_version_which_is_told_by_names() {
     let mut vault = create();
@@ -1166,12 +1187,16 @@ fn each_change_adds_one_version_which_is_told_by_names() {
         vec![gone],
         vec![set("Title", "b"), set("UserName", "u"), set("URL", "w")],
     ];
+    // What the entry held before each change, oldest first.
+    let mut was = Vec::new();
     for (n, edits) in steps.iter().enumerate() {
+        was.push(holds(&vault, &a, None));
         vault.edit_entry(&a, edits, NOW).unwrap();
         assert_eq!(count(&vault), n + 1);
         vault.edit_entry(&a, edits, NOW).unwrap();
         assert_eq!(count(&vault), n + 1);
     }
+    was.push(holds(&vault, &a, None));
     vault.attach(&a, "f", b"data", NOW).unwrap();
     let told: [&[&str]; 7] = [
         &["Password", "Notes"],
@@ -1191,12 +1216,15 @@ fn each_change_adds_one_version_which_is_told_by_names() {
     // Ten are kept, the oldest going first.
     for n in 0..5 {
         let password = format!("y{n}");
+        was.push(holds(&vault, &a, None));
         vault
             .edit_entry(&a, &[set("Password", &password)], NOW)
             .unwrap();
     }
     assert_eq!(count(&vault), 10);
     assert_eq!(vault.history_limit(), Some(10));
+    assert_eq!(all_versions(&vault, &a), was[was.len() - 10..]);
+    was.push(holds(&vault, &a, None));
 
     // As another program may set it.
     for (set_to, limit, kept) in [("-1", None, 11), ("3", Some(3), 3), ("0", Some(0), 0)] {
@@ -1207,7 +1235,9 @@ fn each_change_adds_one_version_which_is_told_by_names() {
         let (mut other, _) = unlock(&bytes, "one", None);
         assert_eq!(other.history_limit(), limit);
         other.edit_entry(&a, &[set("Password", "z")], NOW).unwrap();
-        assert_eq!(other.version_times(&a).len(), kept, "{set_to}");
+        // The newest ones, by what they hold.
+        let newest = &was[was.len() - kept..];
+        assert_eq!(all_versions(&other, &a), newest, "{set_to}");
     }
 }
 

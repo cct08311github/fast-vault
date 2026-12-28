@@ -1565,7 +1565,7 @@ fn what_cannot_be_brought_back_is_asked_about_first() {
     let mut s = with_a_version(&disk);
     keeps(&mut s, &disk, "0");
     s.act(Act::Edit);
-    s.sees("儲存後先前的版本會移除");
+    s.sees("儲存後改掉的內容與先前的版本都不會保留");
     s.act(Act::Cancel);
 
     s.act(Act::History);
@@ -1588,8 +1588,9 @@ fn what_cannot_be_brought_back_is_asked_about_first() {
     assert!(matches!(s.app.page, Page::Entry), "{}", s.words());
     assert_eq!(s.secret_of_selected(), "Pw-1-old");
     assert_eq!(versions(&s), 0);
+    // With no version left the line stays: a save keeps nothing it changes.
     s.act(Act::Edit);
-    assert!(!s.words().contains(NOT_KEPT));
+    s.sees("儲存後改掉的內容與先前的版本都不會保留");
     s.act(Act::Cancel);
 
     attach(&mut s);
@@ -1614,7 +1615,7 @@ fn saving_an_edit_drops_the_versions_that_are_not_to_be_kept() {
     keeps(&mut s, &disk, "0");
     assert_eq!(versions(&s), 1);
     s.act(Act::Edit);
-    s.sees("儲存後先前的版本會移除");
+    s.sees("儲存後改掉的內容與先前的版本都不會保留");
     s.fill(Slot::User, "v");
     s.click(Act::Save);
     assert_eq!(versions(&s), 0);
@@ -1642,9 +1643,17 @@ fn adding_an_attachment_is_asked_about_where_it_would_drop_versions() {
     s.app.take_in(Browse::Attachment(id), path, bytes);
     s.settle();
     assert_eq!((attachments(&s), versions(&s)), (1, 0));
-    // With no version there is nothing to drop.
+    // No version, but one of the same name would replace this.
+    s.click(Act::Attach);
+    s.sees("同名的附件會被取代");
+    assert_eq!(browses(&s), 1);
     s.click(Act::Attach);
     assert_eq!(browses(&s), 2);
+    // With neither there is nothing to drop.
+    s.add("b", "u", "Pw-3");
+    assert_eq!((attachments(&s), versions(&s)), (0, 0));
+    s.click(Act::Attach);
+    assert_eq!(browses(&s), 3);
     assert!(!s.words().contains(NOT_KEPT));
 }
 

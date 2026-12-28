@@ -370,3 +370,92 @@ kp.save()
         (p, known) = prepare(&vault);
     }
 }
+
+/// Which of the own fields are protected, each with its value.
+fn own(vault: &Vault, id: &Id) -> Vec<(String, bool, String)> {
+    let names = vault.field_names(id).into_iter();
+    let own = names.filter(|(name, _)| name == "token" || name == "代號");
+    let mut own: Vec<_> = own
+        .map(|(name, protected)| {
+            let value = vault.field(id, &name).unwrap().to_string();
+            (name, protected, value)
+        })
+        .collect();
+    own.sort();
+    own
+}
+
+#[test]
+#[ignore = "needs keepassxc-cli and pykeepass"]
+fn a_field_changed_to_plain_or_hidden_stays_so_elsewhere() {
+    let (mut vault, id) = sample();
+    let field = |name, value, protected| FieldEdit {
+        name,
+        value: Some(value),
+        protected,
+    };
+    let edits = [
+        field("token", "值-token", true),
+        field("代號", "值-plain", false),
+    ];
+    vault.edit_entry(&id, &edits, NOW + 3).unwrap();
+    // Each the other way round.
+    let edits = [
+        field("token", "值-token", false),
+        field("代號", "值-plain", true),
+    ];
+    vault.edit_entry(&id, &edits, NOW + 4).unwrap();
+    let want = vec![
+        ("token".to_string(), false, "值-token".to_string()),
+        ("代號".to_string(), true, "值-plain".to_string()),
+    ];
+    assert_eq!(own(&vault, &id), want);
+    let (p, known) = prepare(&vault);
+    let entry = format!("伺服器/{}", FIELDS[0].1);
+    let input = format!("{PASSWORD}\n");
+
+    // KeePassXC tells the value of either, and in its export the mark.
+    let file = File::new("marks-keepassxc.kdbx", &p.bytes);
+    for (name, _, value) in &want {
+        let shown = file.keepassxc("show", &["-s", &format!("-a{name}"), &entry], &input);
+        assert_eq!(shown, format!("{value}\n"), "{name}");
+    }
+    let xml = file.keepassxc("export", &["-fxml"], &input);
+    for (name, protected, value) in &want {
+        let at = xml.find(&format!("<Key>{name}</Key>")).unwrap();
+        let rest = &xml[at..];
+        let string = &rest[..rest.find("</String>").unwrap()];
+        assert!(string.contains(value.as_str()), "{string}");
+        let marked = string.contains("ProtectInMemory=\"True\"");
+        assert_eq!(marked, *protected, "{string}");
+    }
+    file.keepassxc("mkdir", &["by-them"], &input);
+    let (back, notices) = unlock(&file.read(), PASSWORD, Some(&known));
+    assert_eq!(notices, Notices::default());
+    assert!(back.groups().iter().any(|g| g.name == "by-them"));
+    assert_eq!(own(&back, &id), want);
+
+    let file = File::new("marks-pykeepass.kdbx", &p.bytes);
+    let shown = file.python(
+        r#"
+e = kp.entries[0]
+out = []
+for name in ("token", "代號"):
+    mark = e.is_custom_property_protected(name)
+    out += [name, str(mark), e.get_custom_property(name)]
+sys.stdout.buffer.write("\0".join(out).encode())
+kp.add_group(kp.root_group, "by-them")
+kp.save()
+"#,
+    );
+    let told = |(name, protected, value): &(String, bool, String)| {
+        let mark = if *protected { "True" } else { "False" };
+        [name.clone(), mark.to_string(), value.clone()]
+    };
+    let expected: Vec<String> = want.iter().flat_map(told).collect();
+    assert_eq!(shown.split('\0').collect::<Vec<_>>(), expected);
+    let (back, notices) = unlock(&file.read(), PASSWORD, Some(&known));
+    assert_eq!(notices, Notices::default());
+    assert!(back.groups().iter().any(|g| g.name == "by-them"));
+    assert_eq!(own(&back, &id), want);
+}

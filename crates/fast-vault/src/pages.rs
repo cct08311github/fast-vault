@@ -530,14 +530,11 @@ fn edit(app: &App, editor: &Editor) -> Vec<Part> {
         ),
         P::Input(Slot::Notes),
     ];
-    // Saving drops the versions there still are.
-    if let Some(vault) = app.vault()
-        && vault.history_limit() == Some(0)
-        && !vault.version_times(&editor.entry).is_empty()
-    {
+    // Saving keeps nothing of what it changes.
+    if app.vault().is_some_and(|v| v.history_limit() == Some(0)) {
         parts.insert(
             2,
-            dim("這個保險箱設定為不保留修改歷程，儲存後先前的版本會移除。"),
+            dim("這個保險箱設定為不保留修改歷程，儲存後改掉的內容與先前的版本都不會保留。"),
         );
     }
     for (n, (_, protected)) in editor.custom.iter().enumerate() {

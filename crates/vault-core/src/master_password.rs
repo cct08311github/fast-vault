@@ -4,8 +4,10 @@ use zeroize::Zeroizing;
 
 use crate::error::Error;
 use crate::random::Random;
-use crate::recovery_code::ALPHABET;
 
+// 32 symbols to copy by hand: in lower case it is l that reads like 1 or I, and
+// o like 0. The recovery code is written in capitals and has its own.
+const SYMBOLS: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
 const MIN_CHARS: usize = 8;
 // What zxcvbn gives 8 characters it finds no pattern in: it counts only ten
 // guesses for each of those.
@@ -55,8 +57,8 @@ pub fn generate(rng: &mut dyn Random) -> Result<Zeroizing<String>, Error> {
             password.push('-');
         }
         // Uniform because 32 divides 256.
-        let symbol = ALPHABET.get(usize::from(byte & 31));
-        password.extend(symbol.map(|s| char::from(s.to_ascii_lowercase())));
+        let symbol = SYMBOLS.get(usize::from(byte & 31));
+        password.extend(symbol.map(|&s| char::from(s)));
     }
     Ok(password)
 }
