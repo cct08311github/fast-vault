@@ -1,5 +1,13 @@
 //! Random damage: errors are fine, panics are not. A few seconds, always the
-//! same, unless `FASTVAULT_FUZZ` says for how many seconds.
+//! same, unless `FASTVAULT_FUZZ` says for how many seconds, which also picks
+//! new seeds.
+//!
+//! `FASTVAULT_SEED` set to a printed seed runs that one again (name the test
+//! too, the seed is used as it is). Give at least as long a time as the run that
+//! printed it had, longer on a slower machine: with the seed alone it runs about
+//! 3 seconds. Build it the same way, as the long runs are built:
+//!
+//!     FASTVAULT_SEED=<seed> FASTVAULT_FUZZ=10800 CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true cargo test --locked --release -p vault-core --test fuzz -- --exact <kind> --nocapture
 mod common;
 
 use std::time::{Duration, Instant, SystemTime};
@@ -42,9 +50,11 @@ fn mutate(rng: &mut Xorshift, seed: &[u8]) -> Vec<u8> {
 
 fn run(seed: u64, mut case: impl FnMut(&mut Xorshift)) {
     let long = std::env::var("FASTVAULT_FUZZ").map(|n| n.parse().unwrap());
-    let seed = match long {
-        Ok(_) => seed ^ SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64,
-        Err(_) => seed,
+    let given = std::env::var("FASTVAULT_SEED").map(|n| n.parse::<u64>().unwrap());
+    let seed = match (given, &long) {
+        (Ok(given), _) => given,
+        (_, Ok(_)) => seed ^ SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64,
+        _ => seed,
     };
     println!("seed {seed}");
     let mut rng = Xorshift(seed);
