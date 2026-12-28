@@ -80,9 +80,14 @@ fn run(mut command: Command, input: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// With the line ends of Windows made plain, for comparing.
+/// With the line ends of Windows made plain, for comparing. Elsewhere the text
+/// has to match as it is.
 fn lines(text: &str) -> String {
-    text.replace("\r\n", "\n")
+    if cfg!(windows) {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
+    }
 }
 
 fn key(password: &str) -> CompositeKey {

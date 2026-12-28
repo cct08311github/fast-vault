@@ -1,7 +1,13 @@
 //! Random damage: errors are fine, panics are not. A few seconds, always the
 //! same, unless `FASTVAULT_FUZZ` says for how many seconds, which also picks
-//! new seeds. `FASTVAULT_SEED` set to a printed seed runs that one again (name
-//! the test too, the seed is used as it is).
+//! new seeds.
+//!
+//! `FASTVAULT_SEED` set to a printed seed runs that one again (name the test
+//! too, the seed is used as it is). Give at least as long a time as the run that
+//! printed it had, longer on a slower machine: with the seed alone it runs about
+//! 3 seconds. Build it the same way, as the long runs are built:
+//!
+//!     FASTVAULT_SEED=<seed> FASTVAULT_FUZZ=10800 CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true cargo test --locked --release -p vault-core --test fuzz -- --exact <kind> --nocapture
 mod common;
 
 use std::time::{Duration, Instant, SystemTime};
