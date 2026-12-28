@@ -406,10 +406,16 @@ impl Database {
         all
     }
 
-    /// Whether fields, attachments and place of an entry are the same.
+    /// Whether fields, attachments and place of an entry are the same. Hidden
+    /// or not counts, of the user's own fields; for the standard ones the file
+    /// decides it.
     pub(crate) fn same_entry(&self, mine: &Placed, other: &Self, theirs: &Placed) -> bool {
         let fields = |e: &Element, sealer: &Sealer| {
-            first(strings(e).map(|(name, v)| (name, v.map(|v| open(v, sealer)))))
+            first(strings(e).map(|(name, v)| {
+                let own = self.protects(&name).is_none();
+                let value = v.map(|v| (own && v.sealed.is_some(), open(v, sealer)));
+                (name, value)
+            }))
         };
         (mine.group, mine.in_bin) == (theirs.group, theirs.in_bin)
             && fields(mine.entry, &self.sealer) == fields(theirs.entry, &other.sealer)

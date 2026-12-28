@@ -83,6 +83,26 @@ pub enum Field {
 /// How long a secret stays on show: long enough to write it down by hand.
 const SHOW_MS: u64 = 120_000;
 
+/// What takes a second press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Copying a field, or a box, that holds KeePass substitution syntax.
+    Copy(Field),
+    CopyTyped(Slot),
+    /// A new master password that is only modest.
+    Modest,
+    /// Dropping what no history keeps.
+    Loses(Act),
+}
+
+/// A question that is up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub ask: Ask,
+    /// The entry and version it is about, if it is about one.
+    of: Option<(Id, Option<usize>)>,
+}
+
 /// The one secret on show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reveal {
@@ -362,6 +382,9 @@ pub struct App {
     /// What the window waits for, if anything.
     pub busy: Option<&'static str>,
     pub problem: Option<String>,
+    /// What waits for a second press. It is shown for exactly as long as it
+    /// is set, so what the page says and what a press does always agree.
+    pub question: Option<Question>,
     pub now: Now,
     pub layout: vault_store::names::Layout,
     pub memory: u64,
@@ -381,14 +404,9 @@ pub struct App {
     entering: Option<Candidate>,
     /// A recovery code whose file is being written.
     making: Option<Zeroizing<String>>,
-    /// The user was told that copying this field takes a second press.
-    copy_as_is: Option<(Id, Field)>,
-    /// The new password needs no word about being only modest: the user had
-    /// it, or the password is one we made. Ends with the next change.
-    asked_modest: bool,
-    /// The user was told that this act on this entry loses what cannot be
-    /// brought back, and has done nothing else since.
-    asked_loss: Option<(Id, Act)>,
+    /// The new password is one we made, and needs no word about being only
+    /// modest. Ends with the next change to it.
+    made: bool,
     /// The secret on show, and until when.
     reveal: Option<(Reveal, u64)>,
     clip_until: Option<u64>,
@@ -470,6 +488,7 @@ impl App {
             group: None,
             busy: None,
             problem: None,
+            question: None,
             now: Now::default(),
             layout,
             memory,
@@ -485,9 +504,7 @@ impl App {
             loans: Loans::default(),
             entering: None,
             making: None,
-            copy_as_is: None,
-            asked_modest: false,
-            asked_loss: None,
+            made: false,
             reveal: None,
             clip_until: None,
             clip_before: None,
@@ -565,6 +582,13 @@ impl App {
         {
             self.reveal = None;
         }
+        // Nor is a question about one entry kept for another, however the
+        // selection moved.
+        if let Some(Question { of: Some(of), .. }) = self.question
+            && self.shown() != Some(of)
+        {
+            self.question = None;
+        }
         self.form.renew(crate::pages::parts(self));
     }
 
@@ -610,8 +634,8 @@ impl App {
     /// Empties and forgets every box but the search.
     fn drop_inputs(&mut self) {
         self.reveal = None;
-        self.asked_modest = false;
-        self.asked_loss = None;
+        self.made = false;
+        self.question = None;
         self.inputs.retain(|slot, _| *slot == Slot::Search);
     }
 
@@ -857,9 +881,8 @@ impl App {
         self.loans.take_back();
         self.entering = None;
         self.making = None;
-        self.copy_as_is = None;
-        self.asked_modest = false;
-        self.asked_loss = None;
+        self.made = false;
+        self.question = None;
         self.reveal = None;
         if self.session.is_none() && !matches!(self.screen, Screen::Gate { .. }) {
             // Making the first vault: only what was typed has to go.

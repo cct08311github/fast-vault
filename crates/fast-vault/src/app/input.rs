@@ -357,10 +357,20 @@ impl App {
         }
     }
 
-    /// Another new password is asked about anew.
+    /// What was asked about a box does not hold for other text in it.
     fn retyped(&mut self) {
-        if self.secret_slot() == Some(Slot::New) {
-            self.asked_modest = false;
+        let slot = self.secret_slot();
+        if slot == Some(Slot::New) {
+            self.made = false;
+        }
+        if let Some(Question { ask, .. }) = self.question
+            && match ask {
+                Ask::Modest => slot == Some(Slot::New),
+                Ask::CopyTyped(of) => slot == Some(of),
+                _ => false,
+            }
+        {
+            self.question = None;
         }
     }
 

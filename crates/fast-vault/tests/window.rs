@@ -1619,3 +1619,169 @@ fn saving_an_edit_drops_the_versions_that_are_not_to_be_kept() {
     s.click(Act::Save);
     assert_eq!(versions(&s), 0);
 }
+
+fn browses(s: &Stage) -> usize {
+    let attach = |w: &&Want| matches!(w, Want::Browse(Browse::Attachment(_)));
+    s.wants.iter().filter(attach).count()
+}
+
+#[test]
+fn adding_an_attachment_is_asked_about_where_it_would_drop_versions() {
+    let disk = FakeDisk::new();
+    let mut s = with_a_version(&disk);
+    keeps(&mut s, &disk, "0");
+    s.click(Act::Attach);
+    s.sees("加入附件後，先前的版本會移除");
+    assert_eq!(browses(&s), 0);
+    s.click(Act::Attach);
+    assert_eq!(browses(&s), 1);
+    assert!(!s.words().contains("請再按一次"));
+    let id = s.app.selected().unwrap();
+    let path = PathBuf::from("/x/new.bin");
+    let bytes = Zeroizing::new(b"x".to_vec());
+    s.app.take_in(Browse::Attachment(id), path, bytes);
+    s.settle();
+    assert_eq!((attachments(&s), versions(&s)), (1, 0));
+    // With no version there is nothing to drop.
+    s.click(Act::Attach);
+    assert_eq!(browses(&s), 2);
+    assert!(!s.words().contains(NOT_KEPT));
+}
+
+#[test]
+fn a_question_is_not_kept_for_another_entry() {
+    let disk = FakeDisk::new();
+    let mut s = with_a_version(&disk);
+    s.add("b", "u", "Pw-3");
+    in_list(&mut s, Key::Home);
+    attach(&mut s);
+    keeps(&mut s, &disk, "0");
+    let first = s.app.selected().unwrap();
+    let asked = "要照做，請再按一次";
+    let ask = |s: &mut Stage| {
+        assert_eq!(s.app.selected(), Some(first));
+        s.click(Act::RemoveAttachment(0));
+        s.sees(asked);
+        assert_eq!(attachments(s), 1);
+    };
+    let dropped = |s: &mut Stage| assert!(!s.words().contains(asked));
+
+    // By the keyboard.
+    ask(&mut s);
+    in_list(&mut s, Key::Down);
+    assert_ne!(s.app.selected(), Some(first));
+    dropped(&mut s);
+    in_list(&mut s, Key::Up);
+    ask(&mut s);
+
+    // By a search.
+    s.app.search();
+    s.type_into(Slot::Search, "b");
+    assert_ne!(s.app.selected(), Some(first));
+    dropped(&mut s);
+    s.type_into(Slot::Search, "");
+    in_list(&mut s, Key::Home);
+    ask(&mut s);
+
+    // By the mouse.
+    let list = s.app.list.rect();
+    let mut y = list.y + 2.0;
+    while s.app.selected() == Some(first) {
+        assert!(y < list.bottom(), "no other row");
+        s.click_at(list.x + 40.0, y);
+        y += 8.0;
+    }
+    dropped(&mut s);
+    in_list(&mut s, Key::Home);
+    ask(&mut s);
+}
+
+#[test]
+fn showing_a_secret_leaves_a_question_and_anything_else_takes_it_off() {
+    let disk = FakeDisk::new();
+    let mut s = with_a_version(&disk);
+    attach(&mut s);
+    keeps(&mut s, &disk, "0");
+    let asked = "要照做，請再按一次";
+    s.click(Act::RemoveAttachment(0));
+    s.click(Act::ShowField(Field::Secret));
+    s.sees(asked);
+    s.click(Act::RemoveAttachment(0));
+    assert_eq!(attachments(&s), 0);
+
+    attach(&mut s);
+    s.click(Act::RemoveAttachment(0));
+    s.sees(asked);
+    s.click(Act::CopyField(Field::User));
+    assert!(!s.words().contains(asked));
+    s.click(Act::RemoveAttachment(0));
+    s.sees(asked);
+    assert_eq!(attachments(&s), 1);
+}
+
+#[test]
+fn a_box_that_refers_to_other_fields_is_copied_only_on_a_second_word() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::CustomName, "token");
+    s.click(Act::AddSecret);
+    for slot in [Slot::Secret, Slot::Custom(0)] {
+        s.fill(slot, "{PASSWORD}");
+        s.wants.clear();
+        s.click(Act::CopyTyped(slot));
+        s.sees("代換語法");
+        s.sees("請再確認一次");
+        assert!(copied(&s).is_empty());
+        // Other text is asked about anew.
+        s.fill(slot, "{TITLE}");
+        assert!(!s.words().contains("代換語法"));
+        s.click(Act::CopyTyped(slot));
+        assert!(copied(&s).is_empty());
+        s.click(Act::ShowTyped(slot));
+        s.sees("代換語法");
+        s.click(Act::CopyTyped(slot));
+        assert_eq!(copied(&s), ["{TITLE}"]);
+        assert!(!s.words().contains("代換語法"));
+    }
+}
+
+#[test]
+fn a_new_master_password_is_copied_at_once_and_takes_the_question_off() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    let asked = "要照用，請再按一次";
+    s.fill(Slot::New, "{URL}x7gq2m");
+    s.click(Act::CopyTyped(Slot::New));
+    assert_eq!(copied(&s), ["{URL}x7gq2m"]);
+    assert!(!s.words().contains("代換語法"));
+
+    s.fill(Slot::New, "x7gq2mzp");
+    s.fill(Slot::Again, "x7gq2mzp");
+    s.click(Act::Create);
+    s.sees(asked);
+    // Gone from the page, so the next press asks again.
+    s.click(Act::CopyTyped(Slot::New));
+    assert!(!s.words().contains(asked));
+    s.click(Act::Create);
+    s.sees(asked);
+    assert!(matches!(s.app.screen, Screen::New));
+    // Typed over, so no longer about what is there.
+    s.fill(Slot::New, "x7gq2mzq");
+    assert!(!s.words().contains(asked));
+}
+
+#[test]
+fn a_draft_with_a_new_empty_field_says_which() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "u", SECRET);
+    s.act(Act::Edit);
+    s.fill(Slot::CustomName, "token");
+    s.click(Act::AddSecret);
+    s.lock();
+    s.unlock(ONE);
+    s.sees("和現在不同的欄位：token");
+}

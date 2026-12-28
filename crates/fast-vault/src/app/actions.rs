@@ -23,7 +23,7 @@ impl App {
     }
 
     /// The new master password, if both boxes hold the same good one.
-    pub(super) fn new_password(&mut self) -> Option<Zeroizing<String>> {
+    pub(super) fn new_password(&mut self, asked: Option<Question>) -> Option<Zeroizing<String>> {
         for slot in [Slot::New, Slot::Again, Slot::Password] {
             if let Some(input) = self.inputs.get_mut(&slot) {
                 input.error = None;
@@ -41,9 +41,7 @@ impl App {
             return None;
         }
         // Asked last, when nothing else stands in the way.
-        if strength == Strength::Modest && !self.asked_modest {
-            self.asked_modest = true;
-            self.problem = Some(words::MODEST.into());
+        if strength == Strength::Modest && !self.made && !self.confirmed(asked, Ask::Modest, None) {
             self.refresh();
             return None;
         }
@@ -71,11 +69,12 @@ impl App {
         if self.session.is_some() && forced && !allowed {
             return;
         }
-        // Anything else in between, and it is asked again.
-        let asked = self.asked_loss.take();
-        // Looking at a secret leaves what the page says.
+        // Looking at a secret leaves what the page says. Anything else takes
+        // it off, and a question with it: it is then asked again.
+        let mut asked = None;
         if !matches!(act, Act::ShowField(_) | Act::ShowTyped(_)) {
             self.problem = None;
+            asked = self.question.take();
         }
         // What is sent off is no longer to be read.
         if matches!(
@@ -99,7 +98,7 @@ impl App {
                 self.open();
             }
             Act::Create => {
-                if let Some(password) = self.new_password() {
+                if let Some(password) = self.new_password(asked) {
                     let password = self.loans.lend(password);
                     self.wait("正在建立保險箱…", FileJob::Create(password));
                 }
@@ -168,7 +167,7 @@ impl App {
                     }
                 }
             }
-            Act::CopyField(field) => self.copy(field),
+            Act::CopyField(field) => self.copy(field, asked),
             Act::ShowField(field) => {
                 if let Some((id, version)) = self.shown() {
                     self.toggle(Reveal::Stored(id, version, field));
@@ -179,7 +178,12 @@ impl App {
                 // Not what opens the vault.
                 let ours = matches!(slot, Slot::New | Slot::Secret | Slot::Custom(_));
                 let text = self.secret(slot);
-                if ours && !text.is_empty() {
+                // A new master password is taken as typed wherever it goes.
+                let field = matches!(slot, Slot::Secret | Slot::Custom(_));
+                if ours
+                    && !text.is_empty()
+                    && (!field || self.may_copy(asked, Ask::CopyTyped(slot), &text))
+                {
                     self.hand_over(text, true);
                 }
             }
@@ -203,7 +207,7 @@ impl App {
                     entry,
                     shown: Some(n),
                 } = self.page
-                    && self.may_lose(asked, (entry, Act::Version(n)), words::RESTORE_LOSES)
+                    && self.may_lose(asked, Act::RestoreVersion)
                 {
                     let now = self.now.secs;
                     self.change(Then::Leave("已還原成那一版"), |v, _| {
@@ -212,7 +216,14 @@ impl App {
                 }
             }
             Act::Attach => {
-                if let Some(id) = self.selected() {
+                // Asked before the file is picked. With no version there is
+                // nothing that adding one could drop.
+                if let Some(id) = self.selected()
+                    && (self
+                        .vault()
+                        .is_some_and(|v| v.version_times(&id).is_empty())
+                        || self.may_lose(asked, act))
+                {
                     self.browse(Browse::Attachment(id));
                 }
             }
@@ -227,7 +238,7 @@ impl App {
             }
             Act::RemoveAttachment(n) => {
                 if let Some(id) = self.selected()
-                    && self.may_lose(asked, (id, act), words::REMOVE_LOSES)
+                    && self.may_lose(asked, act)
                 {
                     let now = self.now.secs;
                     self.change(
@@ -311,7 +322,7 @@ impl App {
                 let Page::Password { forced } = self.page else {
                     return self.go(Page::Password { forced: false });
                 };
-                let Some(new) = self.new_password() else {
+                let Some(new) = self.new_password(asked) else {
                     return;
                 };
                 let Some(session) = &self.session else { return };
@@ -334,7 +345,7 @@ impl App {
                     }
                     // Never asked about: it has 60 random bits, whatever
                     // pattern zxcvbn may see in them.
-                    self.asked_modest = true;
+                    self.made = true;
                     // It is to be written down.
                     self.show(Reveal::Typed(Slot::New));
                 }
@@ -450,12 +461,29 @@ impl App {
 
     /// Whether to go on with what drops content for good: at once while there
     /// is a history to go back to, and otherwise at the second press.
-    fn may_lose(&mut self, asked: Option<(Id, Act)>, this: (Id, Act), words: &str) -> bool {
-        if self.keeps_history() || asked == Some(this) {
+    fn may_lose(&mut self, asked: Option<Question>, act: Act) -> bool {
+        self.keeps_history() || self.confirmed(asked, Ask::Loses(act), self.shown())
+    }
+
+    /// Whether a value may go to the clipboard: one that another program
+    /// would replace with something else only at the second press.
+    fn may_copy(&mut self, asked: Option<Question>, ask: Ask, value: &str) -> bool {
+        !vault_core::placeholder::contains(value) || self.confirmed(asked, ask, self.shown())
+    }
+
+    /// Whether this was the question up just before. If not, it is now.
+    fn confirmed(
+        &mut self,
+        asked: Option<Question>,
+        ask: Ask,
+        of: Option<(Id, Option<usize>)>,
+    ) -> bool {
+        let question = Question { ask, of };
+        if asked == Some(question) {
             return true;
         }
-        self.asked_loss = Some(this);
-        self.problem = Some(words.into());
+        self.problem = None;
+        self.question = Some(question);
         false
     }
 
@@ -686,20 +714,13 @@ impl App {
         })
     }
 
-    pub(super) fn copy(&mut self, field: Field) {
+    pub(super) fn copy(&mut self, field: Field, asked: Option<Question>) {
         let Some(value) = self.value(field).filter(|v| !v.is_empty()) else {
             return;
         };
-        let this = self.selected().map(|id| (id, field));
-        if vault_core::placeholder::contains(&value) && self.copy_as_is != this {
-            self.copy_as_is = this;
-            self.problem = Some(
-                "這個欄位含有 KeePass 的代換語法，FastVault 不會代換。要照原文複製，請再按一次。"
-                    .into(),
-            );
+        if !self.may_copy(asked, Ask::Copy(field), &value) {
             return;
         }
-        self.copy_as_is = None;
         let secret = matches!(field, Field::Secret | Field::Custom(_) | Field::Notes);
         self.hand_over(value, secret);
     }

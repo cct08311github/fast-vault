@@ -1413,3 +1413,45 @@ fn a_change_of_attachments_is_told_by_their_content() {
     // One that leads nowhere counts as not there.
     assert!(told("f", None));
 }
+
+#[test]
+fn hidden_or_not_is_a_difference_only_of_the_users_own_fields() {
+    let mut vault = create();
+    let id = add(&mut vault, "a", "pw");
+    let edit = |vault: &mut Vault, name, protected| {
+        let edit = FieldEdit {
+            name,
+            value: Some("v"),
+            protected,
+        };
+        vault.edit_entry(&id, &[edit], NOW).unwrap();
+    };
+    edit(&mut vault, "token", true);
+    edit(&mut vault, "UserName", false);
+    let backup = vault.clone();
+
+    edit(&mut vault, "token", false);
+    let changes = vault.changes_to(&backup);
+    let kinds: Vec<_> = changes.iter().map(|c| (c.id, c.kind)).collect();
+    assert_eq!(kinds, [(id, vault_core::vault::ChangeKind::Different)]);
+    vault.restore(&backup, NOW).unwrap();
+    assert!(vault.changes_to(&backup).is_empty());
+    let names = vault.field_names(&id);
+    assert!(names.contains(&("token".into(), true)), "{names:?}");
+
+    // Of a standard one the file decides, however another program marked it.
+    let p = prepare(&vault);
+    let marked = elsewhere(&p.bytes, "one", "one", |db| {
+        let sealed = db.sealer.seal(b"v");
+        let entry = top(db).child_mut("Entry").unwrap();
+        let mut strings = entry.children.iter_mut().filter_map(|n| match n {
+            Node::Element(e) if e.name == "String" => Some(e),
+            _ => None,
+        });
+        let user = |e: &&mut Element| e.text_of("Key").as_deref() == Some("UserName");
+        let value = strings.find(user).unwrap().child_mut("Value").unwrap();
+        *value = Element::protected("Value", sealed);
+    });
+    let (marked, _) = unlock(&marked, "one", None);
+    assert!(vault.changes_to(&marked).is_empty());
+}

@@ -168,13 +168,11 @@ pub fn parts(app: &App) -> Vec<Part> {
             ),
         );
     }
-    if let Some(problem) = &app.problem {
+    let said = app.problem.as_deref().map(|p| ("沒有完成", p));
+    let asked = app.question.map(|q| ("請再確認一次", words::ask(q.ask)));
+    for (title, body) in said.into_iter().chain(asked) {
         let at = 1.min(parts.len());
-        let title = match problem.as_str() {
-            words::MODEST | words::RESTORE_LOSES | words::REMOVE_LOSES => "請再確認一次",
-            _ => "沒有完成",
-        };
-        parts.insert(at, card(CardKind::Error, title, problem, "", Vec::new()));
+        parts.insert(at, card(CardKind::Error, title, body, "", Vec::new()));
     }
     if let Some(words) = app.busy {
         parts.push(dim(words));
@@ -637,9 +635,9 @@ fn drafts(app: &App) -> Vec<Part> {
                 // Hidden or not is a change as well, of the user's own fields.
                 let own =
                     !["Title", "UserName", "Password", "URL", "Notes"].contains(&f.name.as_str());
-                let flag = (f.name.clone(), !f.protected);
+                let flag = (f.name.clone(), f.protected);
                 vault.field(&draft.entry, &f.name).unwrap_or_default() != f.value
-                    || own && vault.field_names(&draft.entry).contains(&flag)
+                    || own && !vault.field_names(&draft.entry).contains(&flag)
             })
             .map(|f| label(&f.name))
             .collect();
