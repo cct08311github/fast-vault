@@ -165,6 +165,11 @@ jobs:
           "signature $($signature.Status)"
           "signer $($signature.SignerCertificate.Subject)"
           if ($signature.Status -ne 'Valid') { throw 'the signature is not valid' }
+          # A new version comes with a new hash above; this still refuses a file from somebody else.
+          $signer = $signature.SignerCertificate
+          if (-not $signer) { throw 'the program has no signer' }
+          $name = $signer.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+          if ($name -cne 'DroidMonkey Apps, LLC') { throw "signed by $name" }
           $cli.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       # The tests call `python3`, which has to be the interpreter that has the packages.
       - timeout-minutes: 5
