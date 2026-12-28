@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = ["crates/fast-vault", "crates/vault-core", "crates/vault-flow", "crates/vault-store", "crates/vault-win"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+# A lane that fails must not leave the window waiting for it for ever.
+panic = "abort"
+# Only the lines, in a file of their own next to the program: with it the calls in the log can be named.
+debug = "line-tables-only"
+
+[workspace.dependencies]
+# Shared by the Fast tools.
+fast-log = { git = "https://github.com/cct08311github/fast-common", rev = "395b251478f1c1dd05d12ebebe48a4352d49c118" }
+fast-look = { git = "https://github.com/cct08311github/fast-common", rev = "395b251478f1c1dd05d12ebebe48a4352d49c118" }
+fast-ui = { git = "https://github.com/cct08311github/fast-common", rev = "395b251478f1c1dd05d12ebebe48a4352d49c118" }
+vault-core = { path = "crates/vault-core" }
+vault-flow = { path = "crates/vault-flow" }
+vault-store = { path = "crates/vault-store" }
+vault-win = { path = "crates/vault-win" }
+aes = { version = "=0.9.4", features = ["zeroize"] }
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "parallel", "zeroize"] }
+base64ct = { version = "=1.8.3", features = ["alloc"] }
+cbc = { version = "=0.2.1", features = ["alloc", "zeroize"] }
+chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher", "zeroize"] }
+csv = "=1.4.0"
+encoding_rs = "=0.8.44"
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+getrandom = "=0.4.4"
+hmac = { version = "=0.13.0", features = ["zeroize"] }
+quick-xml = "=0.43.0"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = { version = "=0.11.3", features = ["zeroize"] }
+subtle = "=2.6.1"
+time = { version = "=0.3.55", default-features = false }
+zeroize = { version = "=1.9.2", features = ["derive"] }
+zxcvbn = { version = "=3.1.2", default-features = false }
+windows = "=0.62.2"
+windows-sys = "=0.61.2"
+zeroizing-alloc = "=0.1.1"
+# Tests only
+keepass = { version = "=0.18.9", features = ["save_kdbx4"] }
+
+# Argon2 is unusably slow without optimisation.
+[profile.dev.package."*"]
+opt-level = 3
