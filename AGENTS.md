@@ -17,7 +17,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 - `cargo fmt --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace --no-fail-fast`。
 - 在 Linux 或 Mac 上另外檢查 Windows 的程式碼（免費）：`cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings`。
 - 視窗測試先在 Linux 用 Wine 跑：`scripts/wine-test.sh`。
-- 真正的 Windows 檢查在 `.github/workflows/check.yml`。只在 PR 加上標籤時才跑（已有就先拿掉再加）：`check-window` 只跑視窗測試，`check` 跑全部測試，`check-release` 再加 clippy 與正式版建置。
+- 真正的 Windows 檢查在 `.github/workflows/check.yml`。平常只在 PR 加上標籤時才跑（已有就先拿掉再加）：`check-window` 只跑視窗測試，`check` 跑全部測試，`check-release` 再加 clippy、正式版建置與互通測試，`check-interop` 只跑和 KeePassXC、pykeepass 的互通測試。也可以手動執行（workflow_dispatch），`run` 選 `release`、`interop` 或 `fuzz-day`（七種模糊測試各累積 24 小時，約 3 小時跑完）。
 
 ## 這個儲存庫要注意的事
 

@@ -1,6 +1,6 @@
 # FastVault 交接
 
-**接力棒：** 進行中（Claude，2026-12-28 15:35 台灣時間）。工作分支：claude/project-thread-o4c3qq。發佈前收尾在 claude/project-thread-k8er2o 做，完成後送審並合回工作分支。
+**接力棒：** 這一版合回工作分支後可接手（Claude，2026-12-28 19:00 台灣時間）。工作分支：claude/project-thread-o4c3qq。合回之前由 Claude 在 claude/project-thread-k8er2o 送審。
 
 最後更新：2026-12-28，Claude。
 
@@ -8,22 +8,18 @@
 
 - 1.0 的功能都寫好了，還沒有發佈。逐項的完成情形與設計差異在 [progress.md](progress.md)。
 - 使用者試用後要求的修改（主密碼門檻、顯示與複製、修改歷程、自訂欄位）已由 PR 10 合入工作分支（`db25408`，內容等於 `0393887`）。新測試版 0.1.0-03938879 已交給使用者，等使用者回報。
-- 測試：`0393887` 在 Windows 的正式版檢查全過（執行 [52243989781](https://github.com/cct08311github/fast-vault/actions/runs/52243989781)，359 項通過、6 項略過）；之後若改了程式，要重跑一次 Check。`check-release` 與手動執行會附試用檔與符號檔；名稱有來源（`main` 或 `branch`）與提交編號，只有 `main` 的可以用來發佈。互通 6 項與 `cargo deny check` 2026-12-28 重跑通過。Wine 視窗測試不含日誌那一段（Wine 的程序都算提高權限，日誌會拒絕）。
+- 測試：`72618c8` 在 Windows 的正式版檢查全過（執行 [52259440871](https://github.com/cct08311github/fast-vault/actions/runs/52259440871)，361 項通過，另有和 KeePassXC 2.8.0 的互通 7 項通過）。產品程式和 `0393887` 相同，之後只改了測試、檢查設定與文件；之後若改了程式，要重跑一次 Check。`check-release` 與手動執行（`run=release`）會附試用檔與符號檔；名稱有來源（`main` 或 `branch`）與提交編號，只有 `main` 的可以用來發佈。`cargo deny check` 2026-12-28 通過。Wine 視窗測試不含日誌那一段（Wine 的程序都算提高權限，日誌會拒絕）。
+- 模糊測試：七種各累積 24 小時，沒有當機、失敗，記憶體最多約 4 MB（2026-12-28，Linux，提交 `035fda4`，另外檢查數字溢位，執行 [52250386296](https://github.com/cct08311github/fast-vault/actions/runs/52250386296)；每種 8 個程序各 3 小時，合計 24 小時，不是單一程序連續 24 小時）。
 - 審查：`1a5599c` 到 `0393887` 經四輪 `ai-review`，最後一輪由 Gemini 訂閱版看完整差異，沒有成立的問題（收據 `778f7fe5039d0a5dcdd380817e388c14`、`b134658747674fe57e6984cd3ee28ae6`）。
 - 審查：全部程式碼到 `4b81c10` 為止，Fable 與 Gemini 都看完，沒有未處理的問題（沒送審的檔案見 [reviews/pending.md](reviews/pending.md)）。紀錄在 [reviews/](reviews/)，最新的是 `fable-code-6.md` 與 `gemini-code-1-confirm.md`。
+- 審查：`db25408` 之後的發佈前收尾（測試、檢查設定、文件）用 `ai-review` 送審，結果寫在合併用的 PR。
 - 錯誤日誌（原 PR 7）說明見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`；只收寫死的字與數字，不可加入任意文字，密碼打錯不記。`frames` 要用同一次 `check-release` 留下的符號檔才看得懂。
 - 日誌固定用 fast-common 的 `f40aa5c`，所以 fast-common 進 `main` 時要用 merge commit，不可 squash。
 - 日誌的差異：Fable 看完 `348c010` 到 `096dda7`，沒有高或中等的問題，低度意見的處理見 [fable-code-6.md](reviews/fable-code-6.md)。Gemini 看完 `348c010` 到 `94539ae`（訂閱版，請求型號 gemini-4-neon-medium，有收據）。之後的程式修正 Fable 複查到 `3a48492`。`096dda7` 之後的差異用 `ai-review` 送審，每次的提交、結果與處理記在同一份紀錄；沒有寫到的提交一律視為**待審**。
 
 ## 下一步
 
-1. 發佈前收尾（不必等 fast-common，也不必等使用者）：
-   - CSV 匯入：查證 Chrome、Edge、Firefox、Bitwarden、1Password 目前匯出檔的欄位名稱，用自造資料補測試；不符的修正。
-   - 互通：在 Windows 檢查裡加跑 KeePassXC 2.8.0（目前只測過 2.7.6 命令列版）。
-   - 模糊測試七種各累積 24 小時（`FASTVAULT_FUZZ=86400`；目前各一小時）。
-   - 補測試：標準欄位受保護時不改內容就儲存不多出歷程；檔案沒寫 `HistoryMaxItems` 或內容不是數字。
-   - 整理 `progress.md` 過時的段落（開頭、下一步、設計審查的現況）。
-   - 使用者測試回報的問題一併修好，整批送審一次。
+1. 使用者測試回報的問題修好後，整批送審一次。1Password 的 CSV 只對照過第三方文件，有真正的匯出檔時再確認（只看標題列，不可放進儲存庫）。
 2. fast-common 定案後：換到新提交，並審 [reviews/pending.md](reviews/pending.md) 的部分。
 3. 真機檢查，用發佈的那一版，只用虛構資料：
    - 只用虛構資料；使用者 2026-12-28 確認工作上的密碼可以放進保險箱，但要等正式版。
