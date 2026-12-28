@@ -1242,6 +1242,75 @@ fn each_change_adds_one_version_which_is_told_by_names() {
 }
 
 #[test]
+fn standard_fields_protected_elsewhere_stay_so_without_a_new_version() {
+    let mut vault = create();
+    let id = add(&mut vault, "a", "x1");
+    let fields = [
+        set("UserName", "user01"),
+        set("URL", "https://host.example.test/"),
+    ];
+    vault.edit_entry(&id, &fields, NOW).unwrap();
+    let bytes = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+        for name in ["UserName", "URL"] {
+            protect(
+                db,
+                |db| {
+                    let entry = top(db).child_mut("Entry").unwrap();
+                    let mut all = entry.elements_mut().filter(|e| e.name == "String");
+                    all.find(|e| e.text_of("Key").as_deref() == Some(name))
+                        .unwrap()
+                },
+                "Value",
+            );
+        }
+    });
+    let (mut vault, _) = unlock(&bytes, "one", None);
+    let is = |vault: &Vault| {
+        let names = vault.field_names(&id);
+        ["UserName", "URL"].map(|name| names.iter().find(|(n, _)| n == name).unwrap().1)
+    };
+    assert_eq!(is(&vault), [true, true]);
+    let versions = vault.version_times(&id).len();
+    vault.edit_entry(&id, &fields, NOW).unwrap();
+    assert_eq!(vault.version_times(&id).len(), versions);
+    assert_eq!(is(&vault), [true, true]);
+    vault
+        .edit_entry(&id, &[set("UserName", "user02")], NOW)
+        .unwrap();
+    assert_eq!(vault.version_times(&id).len(), versions + 1);
+    assert_eq!(is(&vault), [true, true]);
+    let (again, _) = unlock(&prepare(&vault).bytes, "one", None);
+    assert_eq!(is(&again), [true, true]);
+}
+
+#[test]
+fn ten_versions_are_kept_when_the_file_names_no_number() {
+    let mut vault = create();
+    let a = add(&mut vault, "a", "x0");
+    let bytes = prepare(&vault).bytes;
+    for set_to in [None, Some(""), Some("abc"), Some("1.5")] {
+        let bytes = elsewhere(&bytes, "one", "one", |db| {
+            let meta = db.root.child_mut("Meta").unwrap();
+            match set_to {
+                Some(text) => meta.set_text("HistoryMaxItems", text),
+                None => meta.remove_elements(|e| e.name == "HistoryMaxItems"),
+            }
+        });
+        let (mut vault, _) = unlock(&bytes, "one", None);
+        assert_eq!(vault.history_limit(), Some(10), "{set_to:?}");
+        let mut was = Vec::new();
+        for n in 1..=12 {
+            let password = format!("x{n}");
+            was.push(holds(&vault, &a, None));
+            vault
+                .edit_entry(&a, &[set("Password", &password)], NOW)
+                .unwrap();
+        }
+        assert_eq!(all_versions(&vault, &a), was[2..], "{set_to:?}");
+    }
+}
+
+#[test]
 fn saving_protects_a_password_another_program_left_open() {
     let mut vault = create();
     let id = add(&mut vault, "a", "same");

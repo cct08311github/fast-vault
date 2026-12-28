@@ -30,54 +30,93 @@ fn unmapped(import: &Import) -> Vec<(&str, usize)> {
 
 const URL: &str = "https://host.example.test/";
 
-// Header: chromium components/password_manager/core/browser/export/password_csv_writer.cc
-// (name,url,username,password,note). Edge is built on the same exporter.
+// Header: password_csv_writer.cc of Chromium 159, and as Edge 155.0.4283.62 wrote it.
 #[test]
 fn chrome_and_edge() {
-    let file =
-        format!("name,url,username,password,note\nsite,{URL},user01,test-Password-01,memo\n");
+    let file = format!(
+        "name,url,username,password,note\r\n\
+         site,{URL},user01,test-Password-01,memo\r\n\
+         two,{URL},user01,\"test-\"\"Password\"\",01\",\"line 1\r\nline 2\"\r\n\
+         ,android://hash@com.example.test/,user01,test-Password-01,\r\n"
+    );
     let import = read(file.as_bytes());
+    assert_eq!(import.rows.len(), 3);
     assert_eq!(
         fields(&import.rows[0]),
         ["site", "user01", "test-Password-01", URL, "memo", "", ""]
     );
     assert_eq!(import.rows[0].row, 2);
+    assert_eq!(
+        fields(&import.rows[1]),
+        [
+            "two",
+            "user01",
+            "test-\"Password\",01",
+            URL,
+            "line 1\r\nline 2",
+            "",
+            ""
+        ]
+    );
+    assert_eq!(
+        fields(&import.rows[2]),
+        [
+            "",
+            "user01",
+            "test-Password-01",
+            "android://hash@com.example.test/",
+            "",
+            "",
+            ""
+        ]
+    );
     assert!(import.unmapped.is_empty());
 }
 
-// Header: mozilla-firefox toolkit/components/passwordmgr/LoginExport.sys.mjs
+// Header: LoginExport.sys.mjs of Firefox 162. A null is an empty cell without quotes,
+// and the file does not end with a line break.
 #[test]
 fn firefox() {
     let file = format!(
         "\"url\",\"username\",\"password\",\"httpRealm\",\"formActionOrigin\",\"guid\",\"timeCreated\",\"timeLastUsed\",\"timePasswordChanged\"\r\n\
-         \"{URL}\",\"user01\",\"test-Password-01\",,\"{URL}\",\"{{0123}}\",\"1\",\"2\",\"3\"\r\n"
+         \"{URL}\",\"user01\",\"test-Password-01\",,\"{URL}\",\"{{0123}}\",\"1\",\"2\",\"3\"\r\n\
+         \"{URL}\",\"user01\",\"test-Password-01\",\"realm\",,\"{{4567}}\",\"1\",\"2\",\"3\""
     );
     let import = read(file.as_bytes());
-    assert_eq!(
-        fields(&import.rows[0]),
-        ["", "user01", "test-Password-01", URL, "", "", ""]
-    );
-    assert!(import.rows[0].flags.missing_title);
+    assert_eq!(import.rows.len(), 2);
+    for row in &import.rows {
+        assert_eq!(
+            fields(row),
+            ["", "user01", "test-Password-01", URL, "", "", ""]
+        );
+        assert!(row.flags.missing_title);
+    }
     assert_eq!(
         unmapped(&import),
         [
+            ("httpRealm", 1),
             ("formActionOrigin", 1),
-            ("guid", 1),
-            ("timeCreated", 1),
-            ("timeLastUsed", 1),
-            ("timePasswordChanged", 1)
+            ("guid", 2),
+            ("timeCreated", 2),
+            ("timeLastUsed", 2),
+            ("timePasswordChanged", 2)
         ]
     );
 }
 
-// Columns: bitwarden/clients libs/tools/export-vault-core/src/types/bitwarden-csv-export-type.ts
+// Columns and their order: base-vault-export.service.ts of @bitwarden/cli 2026.11.2.
+// Lines end with CRLF, the last one with nothing.
 #[test]
 fn bitwarden() {
+    let urls = "https://a.example.test/,https://b.example.test/";
     let file = format!(
-        "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,archivedDate\n\
-         work,,login,site,memo,,0,{URL},user01,test-Password-01,ABCDEF,\n"
+        "folder,favorite,type,name,notes,fields,reprompt,archivedDate,login_uri,login_username,login_password,login_totp\r\n\
+         work,,login,site,memo,,0,,{URL},user01,test-Password-01,ABCDEF\r\n\
+         ,,note,secret note,memo,,0,,,,,\r\n\
+         ,,login,two,,pin: 1234,0,,\"{urls}\",user01,test-Password-01,"
     );
     let import = read(file.as_bytes());
+    assert_eq!(import.rows.len(), 3);
     assert_eq!(
         fields(&import.rows[0]),
         [
@@ -90,18 +129,43 @@ fn bitwarden() {
             "ABCDEF"
         ]
     );
+    assert_eq!(
+        fields(&import.rows[1]),
+        ["secret note", "", "", "", "memo", "", ""]
+    );
+    assert!(import.rows[1].flags.missing_password);
+    assert_eq!(
+        fields(&import.rows[2]),
+        ["two", "user01", "test-Password-01", urls, "", "", ""]
+    );
+    assert_eq!(
+        unmapped(&import),
+        [("type", 3), ("fields", 1), ("reprompt", 3)]
+    );
+
+    // Of an organization: collections in place of folder and favorite.
+    let file = format!(
+        "collections,type,name,notes,fields,reprompt,archivedDate,login_uri,login_username,login_password,login_totp\r\n\
+         \"a,b\",login,site,memo,,0,,{URL},user01,test-Password-01,"
+    );
+    let import = read(file.as_bytes());
+    assert_eq!(
+        fields(&import.rows[0]),
+        ["site", "user01", "test-Password-01", URL, "memo", "a,b", ""]
+    );
     assert_eq!(unmapped(&import), [("type", 1), ("reprompt", 1)]);
 }
 
-// Field names: https://support.1password.com/export/ (Title, Website, Username, Password,
-// One-time password, Favorite, Archived, Tags, Notes). The header spelling is not published
-// there; Url and OTPAuth are accepted as well.
+// Header of 1Password 8 (Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes):
+// only third-party documentation to compare with, pwbuddy.com/export-formats/1password.
+// https://support.1password.com/export/ lists the field names only, so both spellings
+// are accepted.
 #[test]
 fn one_password() {
     for (url, otp) in [("Url", "OTPAuth"), ("Website", "One-time password")] {
         let file = format!(
             "Title,{url},Username,Password,{otp},Favorite,Archived,Tags,Notes\n\
-             site,{URL},user01,test-Password-01,otpauth://totp/x,false,false,,memo\n"
+             site,{URL},user01,test-Password-01,otpauth://totp/x,false,false,work,memo\n"
         );
         let import = read(file.as_bytes());
         assert_eq!(
@@ -116,11 +180,14 @@ fn one_password() {
                 "otpauth://totp/x"
             ]
         );
-        assert_eq!(unmapped(&import), [("Favorite", 1), ("Archived", 1)]);
+        assert_eq!(
+            unmapped(&import),
+            [("Favorite", 1), ("Archived", 1), ("Tags", 1)]
+        );
     }
 }
 
-// Header: keepassxc 2.7.12 src/format/CsvExporter.cpp
+// Header: as `keepassxc-cli export -f csv` of KeePassXC 2.8.0 wrote it.
 #[test]
 fn keepassxc() {
     let file = format!(

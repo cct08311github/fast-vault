@@ -1,25 +1,40 @@
-# Takes long, so it runs only when asked: put a
-# label on the pull request (remove it first if it is already there).
+# Takes long, so it runs only when asked: put a label on the pull request
+# (remove it first if it is already there), or start it by hand.
 #   check-window   only the test of the real window
 #   check          all tests
 #   check-release  tests, clippy and the release build; a must before a release
+#                  (and what check-interop does)
+#   check-interop  only taking turns with KeePassXC 2.8.0 and pykeepass
+# By hand, `run` picks what happens:
+#   release        what check-release does
+#   interop        what check-interop does
+#   fuzz-day       the random damage of crates/vault-core/tests/fuzz.rs for 24
+#                  hours of each of its seven kinds: 2 parts x 4 processes x
+#                  10800 seconds. There is no label for it. A printed seed runs
+#                  again with FASTVAULT_SEED, see the test.
 name: Check
 
 on:
   pull_request:
     types: [labeled]
   workflow_dispatch:
+    inputs:
+      run:
+        description: "release: all a release needs; interop: only with KeePassXC and pykeepass; fuzz-day: 24 hours of each fuzz test"
+        type: choice
+        options: [release, interop, fuzz-day]
+        default: release
 
 permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.ref }}-${{ github.event.label.name }}
+  group: check-${{ github.ref }}-${{ github.event.label.name }}-${{ inputs.run }}
   cancel-in-progress: true
 
 jobs:
   windows:
-    if: github.event_name == 'workflow_dispatch' || contains(fromJSON('["check", "check-window", "check-release"]'), github.event.label.name)
+    if: (github.event_name == 'workflow_dispatch' && inputs.run == 'release') || contains(fromJSON('["check", "check-window", "check-release"]'), github.event.label.name)
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -111,3 +126,121 @@ jobs:
           path: target/trial
           if-no-files-found: error
           retention-days: 30
+
+  # The tests of crates/vault-core/tests/programs.rs, with the real programs.
+  interop:
+    if: (github.event_name == 'workflow_dispatch' && (inputs.run == 'release' || inputs.run == 'interop')) || contains(fromJSON('["check-release", "check-interop"]'), github.event.label.name)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # Of the zip below. Until it is filled in here the job fails, after
+      # printing what the download has.
+      KEEPASSXC_SHA256: unknown
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      # Nothing from the zip is run before both its hash and its signature pass.
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          New-Item -ItemType Directory -Force target/interop | Out-Null
+          $zip = 'target/interop/KeePassXC.zip'
+          Invoke-WebRequest -UseBasicParsing -OutFile $zip -Uri https://github.com/keepassxreboot/keepassxc/releases/download/2.8.0/KeePassXC-2.8.0-x64.zip
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+          "SHA-256 $hash"
+          Expand-Archive -LiteralPath $zip -DestinationPath target/interop/keepassxc
+          $cli = Get-ChildItem -Recurse -File -Filter keepassxc-cli.exe target/interop/keepassxc | Select-Object -First 1
+          if (-not $cli) { throw 'keepassxc-cli.exe is not in the zip' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $cli.FullName
+          "signature $($signature.Status)"
+          "signer $($signature.SignerCertificate.Subject)"
+          if ($hash -ne $env:KEEPASSXC_SHA256) { throw "SHA-256 is not $env:KEEPASSXC_SHA256" }
+          if ($signature.Status -ne 'Valid') { throw 'the signature is not valid' }
+          $cli.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      # The tests call `python3`, which has to be the interpreter that has the packages.
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          py -3.13 -m venv target/interop/venv
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $scripts = (Resolve-Path target/interop/venv/Scripts).Path
+          Copy-Item "$scripts/python.exe" "$scripts/python3.exe"
+          & "$scripts/python.exe" -m pip install --require-hashes --only-binary :all: -r tools/interop-requirements.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $scripts | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          keepassxc-cli --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p vault-core --test programs -- --ignored --test-threads 1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  fuzz-day:
+    if: github.event_name == 'workflow_dispatch' && inputs.run == 'fuzz-day'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        kind:
+          - xml_parser
+          - variant_dictionary
+          - header
+          - inner_header
+          - payload
+          - table_of_passwords
+          - grants
+        part: [1, 2]
+    env:
+      KIND: ${{ matrix.kind }}
+      # Seconds for each process.
+      FASTVAULT_FUZZ: '10800'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cores=$(nproc)
+          if [ "$cores" -lt 4 ]; then
+            echo "4 processes need 4 cores, this machine has $cores" >&2
+            exit 1
+          fi
+          if [ ! -x /usr/bin/time ]; then
+            sudo apt-get update
+            sudo apt-get install -y time
+          fi
+          exe=$(cargo test --locked --release --no-run -p vault-core --test fuzz --message-format=json-render-diagnostics |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "fuzz") | .executable // empty')
+          test -x "$exe"
+          out=target/fuzz-day
+          rm -rf "$out"
+          mkdir -p "$out"
+          for n in 1 2 3 4; do
+            /usr/bin/time -v -o "$out/$n.time" "$exe" --exact "$KIND" --nocapture --test-threads 1 > "$out/$n.log" 2>&1 &
+            pid[n]=$!
+          done
+          failed=0
+          for n in 1 2 3 4; do
+            # A process ended by a signal gives a status above 128 here.
+            code=0
+            wait "${pid[n]}" || code=$?
+            seed=$(grep -oE 'seed [0-9]+' "$out/$n.log" | head -n 1 || true)
+            cases=$(grep -oE '^[0-9]+ cases' "$out/$n.log" | head -n 1 || true)
+            memory=$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$out/$n.time" || true)
+            signal=$(grep -o 'Command terminated by signal [0-9]*' "$out/$n.time" || true)
+            echo "process $n: ${seed:-no seed}, ${cases:-no case count}, max resident ${memory:-unknown} KiB, exit code $code ${signal}"
+            # Without a case count no test ran, for instance under a wrong name.
+            if [ "$code" -ne 0 ] || [ -n "$signal" ] || [ -z "$cases" ]; then
+              echo "process $n failed; the end of its output:"
+              tail -n 100 "$out/$n.log"
+              failed=1
+            fi
+          done
+          exit "$failed"

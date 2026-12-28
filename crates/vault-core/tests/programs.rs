@@ -3,11 +3,15 @@
 //! `pykeepass` installed for `python3`:
 //!
 //!     cargo test -p vault-core --test programs -- --ignored
+//!
+//! On Windows `python3` has to be on the path too, and what the programs print
+//! may end its lines with CRLF, which only the comparisons undo.
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use vault_core::error::Error;
+use vault_core::import::{self, Columns};
 use vault_core::kdbx::Locked;
 use vault_core::kdf::{Argon2Variant, Argon2Version, CompositeKey, KdfParams};
 use vault_core::meta::{Id, Recovery};
@@ -52,7 +56,10 @@ impl File {
              kp = PyKeePass(sys.argv[1], password=sys.argv[2])\n{script}"
         );
         let mut c = Command::new("python3");
-        c.arg("-I").arg("-c").arg(script).arg(&self.0).arg(PASSWORD);
+        c.args(["-I", "-X", "utf8", "-c"])
+            .arg(script)
+            .arg(&self.0)
+            .arg(PASSWORD);
         run(c, "")
     }
 }
@@ -71,6 +78,11 @@ fn run(mut command: Command, input: &str) -> String {
     let errors = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{command:?}: {errors}");
     String::from_utf8(out.stdout).unwrap()
+}
+
+/// With the line ends of Windows made plain, for comparing.
+fn lines(text: &str) -> String {
+    text.replace("\r\n", "\n")
 }
 
 fn key(password: &str) -> CompositeKey {
@@ -153,7 +165,7 @@ fn keepassxc_and_we_take_turns() {
         let file = File::new("keepassxc.kdbx", &p.bytes);
         for (name, value) in FIELDS {
             let shown = file.keepassxc("show", &["-s", &format!("-a{name}"), &entry], &input);
-            assert_eq!(shown.trim_end_matches('\n'), value, "{name}");
+            assert_eq!(lines(&shown).trim_end_matches('\n'), value, "{name}");
         }
         file.keepassxc("mkdir", &[&format!("新群組 {turn}")], &input);
         let title = format!("新 {turn}");
@@ -304,6 +316,33 @@ fn keepassxc_merges_our_vaults() {
 }
 
 #[test]
+#[ignore = "needs keepassxc-cli"]
+fn we_import_what_keepassxc_exports() {
+    let (mut vault, id) = sample();
+    let password = "密碼 \"引號\", x\n第二行";
+    let edit = FieldEdit {
+        name: "Password",
+        value: Some(password),
+        protected: true,
+    };
+    vault.edit_entry(&id, &[edit], NOW + 3).unwrap();
+    let (p, _) = prepare(&vault);
+    let file = File::new("export.kdbx", &p.bytes);
+    let csv = file.keepassxc("export", &["-fcsv"], &format!("{PASSWORD}\n"));
+    let import = import::parse(csv.as_bytes(), None, &Columns::Auto, &[]).unwrap();
+    assert_eq!(import.rows.len(), 1);
+    let row = &import.rows[0];
+    assert_eq!(*row.title, FIELDS[0].1);
+    assert_eq!(*row.username, FIELDS[1].1);
+    assert_eq!(lines(&row.password), password);
+    assert_eq!(*row.url, FIELDS[3].1);
+    assert_eq!(lines(&row.notes), FIELDS[4].1);
+    // The path from the top group, by the names of the groups.
+    let top = vault.groups()[0].name.to_string();
+    assert_eq!(*row.group, format!("{top}/伺服器"));
+}
+
+#[test]
 #[ignore = "needs keepassxc-cli and pykeepass"]
 fn a_file_made_elsewhere_becomes_a_vault() {
     let file = File::new("theirs.kdbx", &[]);
@@ -318,17 +357,17 @@ fn a_file_made_elsewhere_becomes_a_vault() {
     let file = File::new("theirs.kdbx", &[]);
     let mut c = Command::new("python3");
     let script = "import sys, pykeepass; pykeepass.create_database(sys.argv[1], sys.argv[2])";
-    c.args(["-I", "-c", script]).arg(&file.0).arg(PASSWORD);
+    c.args(["-I", "-X", "utf8", "-c", script])
+        .arg(&file.0)
+        .arg(PASSWORD);
     run(c, "");
     file.keepassxc("add", &["-p", "一"], &format!("{input}pw\n"));
     let (vault, notices) = unlock(&file.read(), PASSWORD, None);
     assert!(notices.new_period && !notices.read_only && !notices.grants_reset);
     let (p, known) = prepare(&vault);
     let file = File::new("theirs.kdbx", &p.bytes);
-    assert_eq!(
-        file.keepassxc("show", &["-s", "-aPassword", "一"], &input),
-        "pw\n"
-    );
+    let shown = file.keepassxc("show", &["-s", "-aPassword", "一"], &input);
+    assert_eq!(lines(&shown), "pw\n");
     assert!(!unlock(&file.read(), PASSWORD, Some(&known)).1.new_period);
 }
 
@@ -342,7 +381,7 @@ fn keepassxc_opens_the_recovery_file_with_the_printed_text() {
     let file = File::new("recovery.kdbx", &bytes);
     let args = ["-s", "-aPassword", "FastVault"];
     let shown = file.keepassxc("show", &args, &format!("{}\n", *code));
-    assert_eq!(shown, format!("{PASSWORD}\n"));
+    assert_eq!(lines(&shown), format!("{PASSWORD}\n"));
 }
 
 #[test]
@@ -418,7 +457,7 @@ fn a_field_changed_to_plain_or_hidden_stays_so_elsewhere() {
     let file = File::new("marks-keepassxc.kdbx", &p.bytes);
     for (name, _, value) in &want {
         let shown = file.keepassxc("show", &["-s", &format!("-a{name}"), &entry], &input);
-        assert_eq!(shown, format!("{value}\n"), "{name}");
+        assert_eq!(lines(&shown), format!("{value}\n"), "{name}");
     }
     let xml = file.keepassxc("export", &["-fxml"], &input);
     for (name, protected, value) in &want {
