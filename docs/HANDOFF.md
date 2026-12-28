@@ -1,14 +1,15 @@
 # FastVault 交接
 
-**接力棒：** 進行中（Claude，2026-12-28 13:20 台灣時間）。工作分支：claude/project-thread-o4c3qq；使用者試用意見的修改在 claude/project-thread-rk9967。
+**接力棒：** 可接手（Claude，2026-12-28 15:35 台灣時間）。工作分支：claude/project-thread-o4c3qq。這份文件的最新版先放在 claude/project-thread-rk9967（只多了文件），接手時從它開始，和下一批修改一起送審並合回。
 
 最後更新：2026-12-28，Claude。
 
 ## 現況
 
-- 使用者試用後要求的修改在 `claude/project-thread-rk9967`，內容見 [progress.md](progress.md)。前三輪審查的意見都已修正，見 [fable-code-6.md](reviews/fable-code-6.md) 文末；最後一輪的結果與 Windows 檢查看合併用的 PR。
-- 功能都寫好了，還沒有發佈。測試版（`94539ae`）已交給使用者測試；上述修改合併後會換一份新的。發佈前要用最終版重做啟動與真機檢查。逐項的完成情形與設計差異在 [progress.md](progress.md)。
-- 測試：`d2ab5bd` 在 Windows 的正式版檢查全過（執行 [52139364863](https://github.com/cct08311github/fast-vault/actions/runs/52139364863)）；之後若改了程式，要重跑一次 Check。`check-release` 與手動執行會附試用檔與符號檔；`3a48492` 起名稱有來源（`main` 或 `branch`）與提交編號，只有 `main` 的可以用來發佈。試用檔的內容資訊與日誌都有建置的提交編號，找符號檔時對照它。Linux 290 項通過。`cargo deny check` 通過。互通 6 項與 `cargo deny` 2026-12-28 在工作分支的程式上重跑通過；Wine 視窗測試不含日誌那一段（Wine 的程序都算提高權限，日誌會拒絕）。
+- 1.0 的功能都寫好了，還沒有發佈。逐項的完成情形與設計差異在 [progress.md](progress.md)。
+- 使用者試用後要求的修改（主密碼門檻、顯示與複製、修改歷程、自訂欄位）已由 PR 10 合入工作分支（`db25408`，內容等於 `0393887`）。新測試版 0.1.0-03938879 已交給使用者，等使用者回報。
+- 測試：`0393887` 在 Windows 的正式版檢查全過（執行 [52243989781](https://github.com/cct08311github/fast-vault/actions/runs/52243989781)，359 項通過、6 項略過）；之後若改了程式，要重跑一次 Check。`check-release` 與手動執行會附試用檔與符號檔；名稱有來源（`main` 或 `branch`）與提交編號，只有 `main` 的可以用來發佈。互通 6 項與 `cargo deny check` 2026-12-28 重跑通過。Wine 視窗測試不含日誌那一段（Wine 的程序都算提高權限，日誌會拒絕）。
+- 審查：`1a5599c` 到 `0393887` 經四輪 `ai-review`，最後一輪由 Gemini 訂閱版看完整差異，沒有成立的問題（收據 `778f7fe5039d0a5dcdd380817e388c14`、`b134658747674fe57e6984cd3ee28ae6`）。
 - 審查：全部程式碼到 `4b81c10` 為止，Fable 與 Gemini 都看完，沒有未處理的問題（沒送審的檔案見 [reviews/pending.md](reviews/pending.md)）。紀錄在 [reviews/](reviews/)，最新的是 `fable-code-6.md` 與 `gemini-code-1-confirm.md`。
 - 錯誤日誌（原 PR 7）說明見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`；只收寫死的字與數字，不可加入任意文字，密碼打錯不記。`frames` 要用同一次 `check-release` 留下的符號檔才看得懂。
 - 日誌固定用 fast-common 的 `f40aa5c`，所以 fast-common 進 `main` 時要用 merge commit，不可 squash。
@@ -16,8 +17,16 @@
 
 ## 下一步
 
-1. 使用者測試新的測試版，問題修好後再審那段差異。使用者 2026-12-28 確認工作上的密碼可以放進保險箱；發佈前仍只用虛構資料。
-2. 真機檢查，用發佈的那一版，只用虛構資料：
+1. 發佈前收尾（不必等 fast-common，也不必等使用者）：
+   - CSV 匯入：查證 Chrome、Edge、Firefox、Bitwarden、1Password 目前匯出檔的欄位名稱，用自造資料補測試；不符的修正。
+   - 互通：在 Windows 檢查裡加跑 KeePassXC 2.8.0（目前只測過 2.7.6 命令列版）。
+   - 模糊測試七種各累積 24 小時（`FASTVAULT_FUZZ=86400`；目前各一小時）。
+   - 補測試：標準欄位受保護時不改內容就儲存不多出歷程；檔案沒寫 `HistoryMaxItems` 或內容不是數字。
+   - 整理 `progress.md` 過時的段落（開頭、下一步、設計審查的現況）。
+   - 使用者測試回報的問題一併修好，整批送審一次。
+2. fast-common 定案後：換到新提交，並審 [reviews/pending.md](reviews/pending.md) 的部分。
+3. 真機檢查，用發佈的那一版，只用虛構資料：
+   - 只用虛構資料；使用者 2026-12-28 確認工作上的密碼可以放進保險箱，但要等正式版。
    - 冷開機後與電腦忙碌時各啟動數次：能正常打開，沒有出現保護不完整的提示。
    - 鎖定後取完整傾印，以 UTF-8 與 UTF-16 都搜不到主密碼與項目密碼；解鎖時的傾印先搜得到，證明搜尋有效。
    - Win+L、中斷遠端連線與閒置都會鎖定。輸入框複製後馬上鎖定、輸入框複製後馬上按複製按鈕，內容都按時清除，剪貼簿歷程記錄沒有留下。這段串接沒有自動測試。
@@ -25,7 +34,7 @@
    - 故意讓記憶體配置失敗，確認沒有留下傾印（這時程式不經過自己的當機處理）。
    - `fuzz.exe` 跑 24 小時（`FASTVAULT_FUZZ=86400`）。
    - 存檔中斷電 20 次。這要使用者另外同意。
-3. 正式發佈前，全部程式碼要用 `ai-review` 技能審過（含安全；使用者 2026-12-27 決定以它通過為準），而且要使用者同意。還沒審過的部分列在 [reviews/pending.md](reviews/pending.md)。
+4. 正式發佈前，全部程式碼要用 `ai-review` 技能審過（含安全；使用者 2026-12-27 決定以它通過為準），而且要使用者同意。還沒審過的部分列在 [reviews/pending.md](reviews/pending.md)。
 
    貼標籤的檢查只建置分支本身，所以發佈用的建置要在合併後的 `main` 上以 `workflow_dispatch` 執行。產物名稱只用來防止拿錯，不能證明來源：發佈前要在該次執行的頁面核對分支是 `main`、觸發方式、提交編號，並把下載檔案的 SHA-256 和該次執行紀錄裡印出的值比對（不可只比同一包裡的 `sha256.txt`，整包拿錯時兩者仍會相符）。發佈那一次的符號檔要長期保存（GitHub 只留 90 天），否則日後讀不懂日誌的 `frames`。
 
