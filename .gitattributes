@@ -1,2 +1,6 @@
 # Git for Windows runs the hook with sh, which needs these line ends.
 .githooks/* text eol=lf
+# Kept byte for byte: the mark and the line ends Notepad likes.
+tools/使用說明.txt -text
+# What tools/licenses.py compares byte for byte, also where git would add CR.
+licenses/third-party.txt text eol=lf

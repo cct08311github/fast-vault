@@ -6,7 +6,7 @@ use fast_ui::paint::{Font, Measure, Painter, Rect, Text};
 use fast_ui::theme::{CONTROL, GAP};
 use fast_ui::widgets::{Button, ButtonKind};
 
-use crate::app::{Act, App, Reveal, Screen, Slot};
+use crate::app::{Act, App, Reveal, Screen, Slot, instead};
 use crate::form::Do;
 use crate::menu::Menu;
 use crate::pages;
@@ -99,9 +99,23 @@ fn short(name: &str) -> String {
     }
 }
 
+/// Draws, and once more at once if that failed only because what was drawn
+/// on was lost. Any other failure waits, or it would come again and again.
+pub fn draw_again<E>(
+    mut draw: impl FnMut() -> Result<(), E>,
+    lost: impl Fn(&E) -> bool,
+) -> Result<(), E> {
+    match draw() {
+        Err(e) if lost(&e) => draw(),
+        drawn => drawn,
+    }
+}
+
 #[derive(Default)]
 pub struct View {
     side: Side,
+    /// The last press closed the menu, so a second click of it is for nothing.
+    closed: bool,
 }
 
 impl View {
@@ -173,12 +187,27 @@ impl View {
     }
 
     pub fn mouse(&mut self, app: &mut App, event: &Event) {
-        let open = matches!(app.screen, Screen::Main) && app.menu.is_none();
-        if open && let Some(act) = self.side.event(event) {
-            app.from_side(act);
-            return;
+        match event {
+            Event::Down(..) => self.closed = false,
+            Event::DoubleClick(..) if self.closed => return app.used(),
+            _ => {}
         }
+        if matches!(app.screen, Screen::Main) {
+            // Under the menu or a message the buttons only let go.
+            let below = match app.menu.is_some() || app.over_toast() {
+                true => instead(event),
+                false => *event,
+            };
+            if let Some(act) = self.side.event(&below) {
+                app.from_side(act);
+                return;
+            }
+        }
+        let menu = app.menu.is_some();
         app.mouse(event);
+        if menu && app.menu.is_none() {
+            self.closed = true;
+        }
     }
 
     /// Where the system's edit control goes, if anywhere, for which box.
@@ -230,5 +259,28 @@ impl View {
             app.menu = Some(menu);
         }
         app.toast.paint(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_lost_is_drawn_once_more_and_no_other_failure() {
+        for (results, drawn, ends) in [
+            ([Ok(()), Ok(())], 1, Ok(())),
+            ([Err("lost"), Ok(())], 2, Ok(())),
+            ([Err("lost"), Err("lost")], 2, Err("lost")),
+            ([Err("other"), Ok(())], 1, Err("other")),
+        ] {
+            let mut times = 0;
+            let draw = || {
+                times += 1;
+                results[times - 1]
+            };
+            assert_eq!(draw_again(draw, |e| *e == "lost"), ends);
+            assert_eq!(times, drawn);
+        }
     }
 }

@@ -46,7 +46,7 @@ use super::{asks, memory, now, raw, theme};
 use crate::app::{App, Slot, Want};
 use crate::form::Kind;
 use crate::settings::Settings;
-use crate::view::View;
+use crate::view::{View, draw_again};
 
 pub const CLASS: PCWSTR = w!("FastVault");
 const TIMER: usize = 1;
@@ -263,8 +263,9 @@ impl Frame {
     }
 
     fn paint(&mut self) -> Result<()> {
-        let painted = self.draw();
-        // A lost device is to be expected, and the next frame mends it.
+        let lost = |e: &Error| e.code() == D2DERR_RECREATE_TARGET;
+        let painted = draw_again(|| self.draw(), lost);
+        // A lost device is to be expected, and a later frame mends it.
         if let Err(e) = &painted
             && e.code() != D2DERR_RECREATE_TARGET
         {

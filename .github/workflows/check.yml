@@ -3,10 +3,15 @@
 #   check-window   only the test of the real window
 #   check          all tests
 #   check-release  tests, clippy and the release build; a must before a release
-#                  (and what check-interop does)
+#                  (and what check-interop does), then packs the release files
 #   check-interop  only taking turns with KeePassXC 2.8.0 and pykeepass
 # By hand, `run` picks what happens:
 #   release        what check-release does
+#   publish        the same on main, and then a draft release on GitHub with the
+#                  files, after a proof of where the zip was built. It fails if
+#                  the tag or the release of this version exists. Nobody sees the
+#                  release until a person has checked it and published it.
+#                  Labels, tags and other branches never publish.
 #   interop        what check-interop does
 #   fuzz-day       the random damage of crates/vault-core/tests/fuzz.rs for 24
 #                  hours of each of its seven kinds: 2 parts x 4 processes x
@@ -23,9 +28,9 @@ on:
   workflow_dispatch:
     inputs:
       run:
-        description: "release: all a release needs; interop: only with KeePassXC and pykeepass; fuzz-day: 24 hours of each fuzz test"
+        description: "release: all a release needs; publish: the same, then a draft release (main only); interop: only with KeePassXC and pykeepass; fuzz-day: 24 hours of each fuzz test"
         type: choice
-        options: [release, interop, fuzz-day]
+        options: [release, publish, interop, fuzz-day]
         default: release
 
 permissions:
@@ -33,11 +38,12 @@ permissions:
 
 concurrency:
   group: check-${{ github.ref }}-${{ github.event.label.name }}-${{ inputs.run }}
-  cancel-in-progress: true
+  # A publish under way is not cut off half done.
+  cancel-in-progress: ${{ inputs.run != 'publish' }}
 
 jobs:
   windows:
-    if: (github.event_name == 'workflow_dispatch' && inputs.run == 'release') || contains(fromJSON('["check", "check-window", "check-release"]'), github.event.label.name)
+    if: (github.event_name == 'workflow_dispatch' && (inputs.run == 'release' || inputs.run == 'publish')) || contains(fromJSON('["check", "check-window", "check-release"]'), github.event.label.name)
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -55,6 +61,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      # What goes into the zip has to name all that is linked into the program.
+      - if: env.RELEASE == 'true'
+        run: python tools/licenses.py --check
       - if: env.RELEASE == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - if: env.ONLY_WINDOW == 'false'
@@ -81,6 +90,9 @@ jobs:
           }
       - if: env.RELEASE == 'true'
         run: cargo build --locked --release -p fast-vault
+      # It has to start where no Visual C++ runtime was installed.
+      - if: env.RELEASE == 'true'
+        run: python tools/imports.py target/release/fast-vault.exe
       # The upload below fails only if both are missing.
       - if: env.RELEASE == 'true'
         shell: powershell
@@ -130,9 +142,43 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # The files of a release: built here once, and published as they are.
+      - if: env.RELEASE == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Item target/release/fast-vault.exe).VersionInfo.FileVersion
+          $metadata = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $wanted = (($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'fast-vault').version
+          if ($version -cne $wanted) { throw "the program says version $version, Cargo.toml $wanted" }
+          $out = (New-Item -ItemType Directory target/release-files).FullName
+          $stage = (New-Item -ItemType Directory target/stage/FastVault).FullName
+          Copy-Item target/release/fast-vault.exe "$stage/FastVault.exe"
+          Copy-Item 'tools/使用說明.txt', LICENSE, licenses/third-party.txt $stage
+          $zip = "FastVault-$version-win-x64.zip"
+          Compress-Archive -LiteralPath $stage -DestinationPath "$out/$zip"
+          $hash = (Get-FileHash -LiteralPath "$out/$zip" -Algorithm SHA256).Hash.ToLower()
+          # The form `sha256sum --check` reads, with LF and no mark.
+          [IO.File]::WriteAllText("$out/$zip.sha256", "$hash  $zip`n")
+          Compress-Archive -LiteralPath "$stage/FastVault.exe", target/release/fast_vault.pdb -DestinationPath "$out/FastVault-$version-symbols.zip"
+          [IO.File]::WriteAllText("$out/version.txt", "$version`n")
+          Copy-Item tools/release-notes.md $out
+          Get-ChildItem "$out/*.zip" | ForEach-Object {
+            "SHA-256 $((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          }
+      # Code of a fork must not be offered for download in the name of this repository.
+      - if: env.RELEASE == 'true' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: FastVault-release-${{ env.BUILT_FROM }}-${{ env.FASTVAULT_COMMIT }}
+          path: target/release-files
+          if-no-files-found: error
+          retention-days: 90
+
   # The tests of crates/vault-core/tests/programs.rs, with the real programs.
   interop:
-    if: (github.event_name == 'workflow_dispatch' && (inputs.run == 'release' || inputs.run == 'interop')) || contains(fromJSON('["check-release", "check-interop"]'), github.event.label.name)
+    if: (github.event_name == 'workflow_dispatch' && (inputs.run == 'release' || inputs.run == 'publish' || inputs.run == 'interop')) || contains(fromJSON('["check-release", "check-interop"]'), github.event.label.name)
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -304,3 +350,73 @@ jobs:
             fi
           done
           exit "$failed"
+
+  # Makes the draft release from the files the `windows` job of this very run
+  # uploaded. Nothing is built here and no code of the repository is run.
+  publish:
+    needs: [windows, interop]
+    if: github.event_name == 'workflow_dispatch' && inputs.run == 'publish' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --name "FastVault-release-main-$GITHUB_SHA" --dir release
+      - id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          version=$(cat version.txt)
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "not a version: $version" >&2
+            exit 1
+          fi
+          title=$(head -n 1 release-notes.md | tr -d '\r')
+          if [ "$title" != "# FastVault $version" ]; then
+            echo "release-notes.md is headed '$title', not version $version" >&2
+            exit 1
+          fi
+          # Asked in steps of their own: a question that fails must not pass for
+          # "there is none". The list of releases has the drafts too.
+          tags=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/v$version" --jq '.[].ref')
+          releases=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')
+          if grep -Fxq "refs/tags/v$version" <<< "$tags"; then
+            echo "the tag v$version exists" >&2
+            exit 1
+          fi
+          if grep -Fxq "v$version" <<< "$releases"; then
+            echo "a release of v$version exists, perhaps a draft" >&2
+            exit 1
+          fi
+          zip="FastVault-$version-win-x64.zip"
+          # The file of hashes has to be about this zip and nothing else.
+          if [ "$(awk '{ print $2 }' "$zip.sha256")" != "$zip" ]; then
+            echo "$zip.sha256 is not about $zip" >&2
+            exit 1
+          fi
+          sha256sum --check --strict "$zip.sha256"
+          test -f "FastVault-$version-symbols.zip"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/FastVault-${{ steps.check.outputs.version }}-win-x64.zip
+      - shell: bash
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd release
+          gh release create "v$VERSION" --draft --target "$GITHUB_SHA" \
+            --title "FastVault $VERSION" --notes-file release-notes.md \
+            "FastVault-$VERSION-win-x64.zip" "FastVault-$VERSION-win-x64.zip.sha256" \
+            "FastVault-$VERSION-symbols.zip"

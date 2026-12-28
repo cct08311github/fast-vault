@@ -19,13 +19,16 @@ mod editing;
 mod files;
 mod input;
 
+pub(crate) use input::instead;
+
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use fast_ui::icons::Icon;
 use fast_ui::input::{Event, Key as K};
-use fast_ui::widgets::{Focus, Items, List, Row, Toast};
+use fast_ui::widgets::{Focus, Items, List, ListAction, Row, Toast};
 use vault_core::error::Error as VaultError;
 use vault_core::import::{Columns, Encoding, Import, ImportError, Mapping, Row as CsvRow};
 use vault_core::kdbx::Locked;
@@ -419,6 +422,9 @@ pub struct App {
     pub searching: bool,
     rng: SystemRandom,
     pointer: (f32, f32),
+    numbers: Numbers,
+    /// The group and the words the list was last filled for.
+    listed: Option<(Option<Id>, Zeroizing<String>)>,
 }
 
 /// One line of the list for each entry that fits the search.
@@ -427,6 +433,8 @@ pub struct Lines(pub Vec<Line>);
 
 pub struct Line {
     pub id: Id,
+    /// What the list knows it by.
+    key: u64,
     title: Zeroizing<String>,
     user: Zeroizing<String>,
     group: String,
@@ -438,7 +446,7 @@ impl Items for Lines {
     }
 
     fn id(&self, index: usize) -> u64 {
-        self.0.get(index).map_or(0, |l| short(&l.id))
+        self.0.get(index).map_or(0, |l| l.key)
     }
 
     fn row(&self, index: usize) -> Row {
@@ -457,10 +465,18 @@ impl Items for Lines {
     }
 }
 
-/// Ids are random, so half of one tells entries apart.
-fn short(id: &Id) -> u64 {
-    let (half, _) = id.split_at(8);
-    half.try_into().map_or(0, u64::from_le_bytes)
+/// The list wants a number for each entry that no other has and that stays
+/// with it. Part of an id would not do, as a file may hold any ids, the same
+/// one twice as well.
+#[derive(Default)]
+struct Numbers(BTreeMap<(Id, u32), u64>);
+
+impl Numbers {
+    /// The number of the entry that is the `nth` with this id.
+    fn of(&mut self, id: Id, nth: u32) -> u64 {
+        let next = self.0.len() as u64;
+        *self.0.entry((id, nth)).or_insert(next)
+    }
 }
 
 impl App {
@@ -513,6 +529,8 @@ impl App {
             searching: false,
             rng: SystemRandom,
             pointer: (0.0, 0.0),
+            numbers: Numbers::default(),
+            listed: None,
         };
         app.look(false);
         app.open();
@@ -709,6 +727,9 @@ impl App {
         let Some(vault) = self.session.as_ref().map(Session::vault) else {
             self.lines = Lines::default();
             self.list.reset();
+            // Nothing of this vault stays for the next one.
+            self.listed = None;
+            self.numbers = Numbers::default();
             return;
         };
         let groups = vault.groups();
@@ -723,7 +744,12 @@ impl App {
         let query = Zeroizing::new(query.map(|i| i.text.to_lowercase()).unwrap_or_default());
         let words: Vec<&str> = query.split_whitespace().collect();
         let mut found: Vec<(Zeroizing<String>, Line)> = Vec::new();
+        // Before this one, so that it keeps its number whatever is listed.
+        let mut seen: BTreeMap<Id, u32> = BTreeMap::new();
         for e in vault.entries() {
+            let nth = seen.entry(e.id).or_default();
+            let key = self.numbers.of(e.id, *nth);
+            *nth += 1;
             let wanted = match self.group {
                 _ if e.in_bin != bin => false,
                 Some(id) if !bin => within(&groups, e.group, id),
@@ -741,6 +767,7 @@ impl App {
             if words.iter().all(|w| all.contains(w)) {
                 let line = Line {
                     id: e.id,
+                    key,
                     title: e.title,
                     user: e.username,
                     group,
@@ -755,6 +782,17 @@ impl App {
             (true, true) => "回收筒是空的",
             (true, false) => "還沒有任何項目",
         };
+        // Another search or group starts from its top. A search only taken
+        // back leaves what was found with it selected.
+        let asked = (self.group, Zeroizing::new(words.join(" ")));
+        if self.listed.as_ref() != Some(&asked) {
+            let taken_back =
+                asked.1.is_empty() && self.listed.as_ref().is_some_and(|l| l.0 == asked.0);
+            if !taken_back {
+                self.list.reset();
+            }
+            self.listed = Some(asked);
+        }
         self.list.set_empty(empty, None);
         self.lines = Lines(lines);
         self.list.update(&self.lines);
@@ -1037,5 +1075,23 @@ pub fn icon_for(alert: Alert) -> Icon {
         Alert::Drafts => Icon::File,
         Alert::NoSecond | Alert::WeakKdf | Alert::Exposed => Icon::Info,
         _ => Icon::Warning,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_line_of_the_list_has_a_number_of_its_own() {
+        let mut numbers = Numbers::default();
+        let one = [1; 16];
+        // The same in its first half.
+        let mut other = one;
+        other[15] = 2;
+        let first = [numbers.of(one, 0), numbers.of(other, 0), numbers.of(one, 1)];
+        assert!(first[0] != first[1] && first[0] != first[2] && first[1] != first[2]);
+        let again = [numbers.of(one, 0), numbers.of(other, 0), numbers.of(one, 1)];
+        assert_eq!(first, again);
     }
 }

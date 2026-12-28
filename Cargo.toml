@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/fast-vault", "crates/vault-core", "crates/vault-flow", "crates/vault-store", "crates/vault-win"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT"
@@ -19,9 +19,9 @@ debug = "line-tables-only"
 
 [workspace.dependencies]
 # Shared by the Fast tools.
-fast-log = { git = "https://github.com/cct08311github/fast-common", rev = "f40aa5c8f0bda8ba8b1b92dcc7841e557195860e" }
-fast-look = { git = "https://github.com/cct08311github/fast-common", rev = "e427e46250297fc8c85bba638f40404439ce7be1" }
-fast-ui = { git = "https://github.com/cct08311github/fast-common", rev = "e427e46250297fc8c85bba638f40404439ce7be1" }
+fast-log = { git = "https://github.com/cct08311github/fast-common", rev = "395b251478f1c1dd05d12ebebe48a4352d49c118" }
+fast-look = { git = "https://github.com/cct08311github/fast-common", rev = "395b251478f1c1dd05d12ebebe48a4352d49c118" }
+fast-ui = { git = "https://github.com/cct08311github/fast-common", rev = "395b251478f1c1dd05d12ebebe48a4352d49c118" }
 vault-core = { path = "crates/vault-core" }
 vault-flow = { path = "crates/vault-flow" }
 vault-store = { path = "crates/vault-store" }

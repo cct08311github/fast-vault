@@ -1,0 +1,4 @@
+# The released program must start on a computer without the Visual C++
+# redistributable, so the C runtime is linked into it (tools/imports.py checks).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

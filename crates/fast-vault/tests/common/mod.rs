@@ -161,6 +161,10 @@ impl<'a> Stage<'a> {
     }
 
     pub fn click_at(&mut self, x: f32, y: f32) {
+        // As one who waits until a message is out of the way.
+        if self.app.toast.rect().contains(x, y) {
+            self.app.toast.hide();
+        }
         self.app.begin(self.now);
         for event in [Event::Move(x, y), Event::Down(x, y), Event::Up(x, y)] {
             self.view.mouse(&mut self.app, &event);

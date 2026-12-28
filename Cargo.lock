@@ -391,7 +391,7 @@ dependencies = [
 [[package]]
 name = "fast-log"
 version = "0.1.0"
-source = "git+https://github.com/cct08311github/fast-common?rev=f40aa5c8f0bda8ba8b1b92dcc7841e557195860e#f40aa5c8f0bda8ba8b1b92dcc7841e557195860e"
+source = "git+https://github.com/cct08311github/fast-common?rev=395b251478f1c1dd05d12ebebe48a4352d49c118#395b251478f1c1dd05d12ebebe48a4352d49c118"
 dependencies = [
  "windows-sys",
 ]
@@ -399,12 +399,12 @@ dependencies = [
 [[package]]
 name = "fast-look"
 version = "0.1.0"
-source = "git+https://github.com/cct08311github/fast-common?rev=e427e46250297fc8c85bba638f40404439ce7be1#e427e46250297fc8c85bba638f40404439ce7be1"
+source = "git+https://github.com/cct08311github/fast-common?rev=395b251478f1c1dd05d12ebebe48a4352d49c118#395b251478f1c1dd05d12ebebe48a4352d49c118"
 
 [[package]]
 name = "fast-ui"
 version = "0.1.0"
-source = "git+https://github.com/cct08311github/fast-common?rev=e427e46250297fc8c85bba638f40404439ce7be1#e427e46250297fc8c85bba638f40404439ce7be1"
+source = "git+https://github.com/cct08311github/fast-common?rev=395b251478f1c1dd05d12ebebe48a4352d49c118#395b251478f1c1dd05d12ebebe48a4352d49c118"
 dependencies = [
  "fast-look",
  "windows",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "fast-vault"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "fast-log",
  "fast-look",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "vault-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aes",
  "argon2",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "vault-flow"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64ct",
  "serde_json",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "vault-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "getrandom",
  "serde",
@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "vault-win"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "fast-log",
  "getrandom",

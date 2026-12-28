@@ -1794,3 +1794,186 @@ fn a_draft_with_a_new_empty_field_says_which() {
     s.unlock(ONE);
     s.sees("和現在不同的欄位：token");
 }
+
+#[test]
+fn a_press_held_while_a_button_is_disabled_never_fires() {
+    use fast_ui::input::Event;
+    use fast_ui::paint::Rect;
+    use fast_ui::widgets::{Button, ButtonKind};
+    use fast_vault::form::{Do, Form, Inputs, Part};
+    let parts = |disabled| {
+        let button = Button::new("儲存", ButtonKind::Primary);
+        vec![Part::<u8, u8>::Buttons(vec![
+            Do { act: 1, button }.disabled(disabled),
+        ])]
+    };
+    let mut form = Form::default();
+    let mut inputs = Inputs::new();
+    form.open(parts(false));
+    let area = Rect::new(0.0, 0.0, 400.0, 400.0);
+    form.place(area, &mut inputs, &common::Fake);
+    let r = form.button(1).unwrap().rect;
+    let (x, y) = (r.x + 2.0, r.y + 2.0);
+    form.event(&Event::Down(x, y), &mut inputs);
+    for disabled in [true, false] {
+        form.renew(parts(disabled));
+        form.place(area, &mut inputs, &common::Fake);
+    }
+    assert_eq!(form.event(&Event::Up(x, y), &mut inputs), None);
+    form.event(&Event::Down(x, y), &mut inputs);
+    assert!(form.event(&Event::Up(x, y), &mut inputs).is_some());
+}
+
+#[test]
+fn what_is_under_a_message_is_not_clicked() {
+    use fast_ui::input::Event;
+    use fast_ui::paint::Rect;
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    // Low enough for the message to lie over the button.
+    let mut bounds = Rect::new(0.0, 0.0, 1080.0, 720.0);
+    // The button moves up a little as the window gets lower.
+    for _ in 0..8 {
+        let button = s.app.form.button(Act::SuggestPassword).unwrap().rect;
+        bounds = Rect::new(0.0, 0.0, 1080.0, button.bottom() + 24.0);
+        s.view.place(&mut s.app, bounds, &common::Fake);
+    }
+    let r = s.app.form.button(Act::SuggestPassword).unwrap().rect;
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let say = |s: &mut Stage| {
+        s.app.say(&"很長的訊息".repeat(20));
+        s.view.place(&mut s.app, bounds, &common::Fake);
+        assert!(s.app.toast.rect().contains(x, y));
+    };
+    let send = |s: &mut Stage, events: &[Event]| {
+        for event in events {
+            s.view.mouse(&mut s.app, event);
+            s.view.place(&mut s.app, bounds, &common::Fake);
+        }
+    };
+    say(&mut s);
+    send(
+        &mut s,
+        &[Event::Move(x, y), Event::Down(x, y), Event::Up(x, y)],
+    );
+    assert!(s.app.typed(Slot::New).is_empty());
+
+    // Held below when the message comes, and let go on it.
+    s.app.toast.hide();
+    send(&mut s, &[Event::Move(x, y), Event::Down(x, y)]);
+    say(&mut s);
+    send(&mut s, &[Event::Up(x, y)]);
+    assert!(s.app.typed(Slot::New).is_empty());
+    s.app.toast.hide();
+    send(&mut s, &[Event::Up(x, y)]);
+    assert!(s.app.typed(Slot::New).is_empty());
+
+    send(&mut s, &[Event::Down(x, y), Event::Up(x, y)]);
+    assert!(!s.app.typed(Slot::New).is_empty());
+}
+
+/// A place on the lock button of the left side.
+const LOCK_BUTTON: (f32, f32) = (304.0, 26.0);
+
+#[test]
+fn a_button_of_the_side_under_a_message_or_the_menu_lets_go() {
+    use fast_ui::input::Event;
+    use fast_ui::paint::Rect;
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.app.toast.hide();
+    let (x, y) = LOCK_BUTTON;
+
+    let low = Rect::new(0.0, 0.0, 1080.0, 80.0);
+    s.app.say(&"很長的訊息".repeat(20));
+    s.view.place(&mut s.app, low, &common::Fake);
+    assert!(s.app.toast.rect().contains(x, y));
+    for event in [Event::Move(x, y), Event::Down(x, y), Event::Up(x, y)] {
+        s.view.mouse(&mut s.app, &event);
+    }
+    assert!(s.app.session.is_some());
+    s.app.toast.hide();
+
+    // The menu opens from the keyboard while the button is held.
+    s.place();
+    s.view.mouse(&mut s.app, &Event::Down(x, y));
+    assert!(s.app.chord('P', true));
+    s.place();
+    s.view.mouse(&mut s.app, &Event::Up(x, y));
+    s.key(Key::Escape);
+    s.view.mouse(&mut s.app, &Event::Up(x, y));
+    assert!(s.app.session.is_some());
+}
+
+#[test]
+fn the_second_click_that_closed_the_menu_reaches_nothing() {
+    use fast_ui::input::Event;
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.app.toast.hide();
+    let (x, y) = LOCK_BUTTON;
+    s.act(Act::Menu);
+    s.view.mouse(&mut s.app, &Event::Down(x, y));
+    assert!(s.app.menu.is_none());
+    for event in [Event::Up(x, y), Event::DoubleClick(x, y), Event::Up(x, y)] {
+        s.view.mouse(&mut s.app, &event);
+        s.place();
+    }
+    assert!(s.app.session.is_some());
+    // The next click is one of its own.
+    s.click_at(x, y);
+    assert!(s.app.session.is_none());
+}
+
+#[test]
+fn enter_opens_only_what_has_been_drawn_and_a_search_starts_at_the_top() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("a", "same", "Pw-1");
+    s.add("b", "same", "Pw-2");
+    s.app.search();
+    s.words();
+    s.key(Key::Down);
+    assert_eq!(s.secret_of_selected(), "Pw-2");
+    s.words();
+    s.type_into(Slot::Search, "same");
+    assert_eq!(s.secret_of_selected(), "Pw-1");
+    s.key(Key::Enter);
+    assert!(matches!(s.app.page, Page::Entry));
+    s.words();
+    s.key(Key::Enter);
+    assert!(matches!(s.app.page, Page::Edit(_)));
+}
+
+#[test]
+fn a_search_taken_back_keeps_what_was_found_and_another_group_starts_at_the_top() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::Groups);
+    s.type_into(Slot::Menu, "g");
+    s.key(Key::Enter);
+    s.add("a", "same", "Pw-1");
+    s.add("b", "same", "Pw-2");
+    s.app.search();
+    s.type_into(Slot::Search, "same");
+    s.words();
+    s.key(Key::Down);
+    assert_eq!(s.secret_of_selected(), "Pw-2");
+    s.key(Key::Escape);
+    assert!(s.app.typed(Slot::Search).is_empty());
+    assert_eq!(s.secret_of_selected(), "Pw-2");
+    s.words();
+    s.key(Key::Enter);
+    assert!(matches!(s.app.page, Page::Edit(_)));
+    assert_eq!(s.app.typed(Slot::Title), "b");
+    s.act(Act::Cancel);
+
+    s.act(Act::Groups);
+    s.type_into(Slot::Menu, "所有");
+    s.key(Key::Enter);
+    assert_eq!(s.secret_of_selected(), "Pw-1");
+}

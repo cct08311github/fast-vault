@@ -1,3 +1,5 @@
 # 看過、可以公開的內容。寫法見 fast-common 的 public-check/README.md。
 # 自造的測試資料
 private-address crates/*/tests/* 10\.0\.0\.1
+# 第三方授權全文裡的著作權人信箱，不可改動
+email licenses/third-party.txt jonasschievink@gmail\.com

@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// What is below a message or the menu is given this in place of an event.
+pub(crate) fn instead(event: &Event) -> Event {
+    match event {
+        Event::Up(..) | Event::CaptureLost => Event::CaptureLost,
+        _ => Event::Leave,
+    }
+}
+
 impl App {
     /// The user did something in this window.
     pub fn used(&mut self) {
@@ -9,13 +17,31 @@ impl App {
     }
 
     pub fn mouse(&mut self, event: &Event) {
+        if let Event::Move(x, y) | Event::Down(x, y) | Event::DoubleClick(x, y) | Event::Up(x, y) =
+            *event
+        {
+            self.pointer = (x, y);
+        }
         if !matches!(event, Event::Move(..) | Event::Leave) {
             self.used();
         }
         if self.toast.event(event, Instant::now()) {
             return;
         }
+        // What happens over a message is for nothing below it.
+        if self.over_toast() {
+            let below = instead(event);
+            match &mut self.menu {
+                Some(menu) => {
+                    menu.event(&below);
+                }
+                None => self.pass_by(&below),
+            }
+            return;
+        }
         if let Some(mut menu) = self.menu.take() {
+            // Nor is what happens to the menu.
+            self.pass_by(&instead(event));
             match menu.event(event) {
                 Some(Some(pick)) => self.pick(pick),
                 Some(None) => self.refresh(),
@@ -37,11 +63,20 @@ impl App {
         }
     }
 
+    /// Whether the pointer is on the message at the bottom.
+    pub fn over_toast(&self) -> bool {
+        let (x, y) = self.pointer;
+        self.toast.is_open() && self.toast.rect().contains(x, y)
+    }
+
+    /// Lets the list and the page know that an event is not theirs.
+    fn pass_by(&mut self, instead: &Event) {
+        self.list.event(instead, &self.lines);
+        self.form.event(instead, &mut self.inputs);
+    }
+
     /// The search and the list. True if the event was only for them.
     pub(super) fn side(&mut self, event: &Event) -> bool {
-        if let Event::Move(x, y) = *event {
-            self.pointer = (x, y);
-        }
         let (x, y) = self.pointer;
         if matches!(event, Event::Wheel(_)) {
             let on = self.list.rect().contains(x, y);
@@ -153,8 +188,13 @@ impl App {
             if !matches!(self.page, Page::Entry) && !self.leave_page() {
                 return;
             }
-            if key == K::Enter && self.selected().is_some() {
-                return self.act(Act::Edit);
+            if key == K::Enter {
+                // The list refuses one that has not been drawn yet.
+                let open = self.list.event(&event, &self.lines);
+                if matches!(open, Some(ListAction::Activated(..))) {
+                    self.act(Act::Edit);
+                }
+                return;
             }
             let before = self.list.selected_id();
             self.list.event(&event, &self.lines);

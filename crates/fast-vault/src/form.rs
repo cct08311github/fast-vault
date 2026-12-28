@@ -276,7 +276,8 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
                         kept.label.clone_from(&button.label);
                         kept.kind = button.kind;
                         kept.icon = button.icon;
-                        kept.disabled = button.disabled;
+                        // Disabled, it lets go of a press held on it.
+                        kept.set_disabled(button.disabled);
                         *button = kept;
                     }
                 }
