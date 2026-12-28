@@ -27,11 +27,13 @@
 
 - Windows：2026-12-28，提交 `ba85d41` 的 `check-release`（執行 52240121767），358 項通過、0 項失敗、5 項略過。之後的提交見 [HANDOFF.md](HANDOFF.md)。
 - 流程的測試在存檔、改主密碼、建立復原碼的每一步模擬斷電，重開後都打得開，已回報存好的內容都在。
+- 互通：2026-12-28 在 Windows 用 KeePassXC 2.8.0 官方可攜版（核對雜湊與簽章）與 `pykeepass` 4.2.0 跑過 7 項，全部通過（執行 [52258666623](https://github.com/cct08311github/fast-vault/actions/runs/52258666623)）；同樣 7 項在 Linux 用 2.8.0 也通過，其中 6 項之前用 2.7.6 也通過。
 
-以下兩項 2026-12-28 在 Linux 重跑過，程式是 `ba85d41` 加上第三輪審查後的修改：
+互通測試的內容：
 
-- 互通測試 6 項通過：和 `keepassxc-cli` 2.7.6、`pykeepass` 4.2.0 各輪流存檔 20 次，內容、附件、歷史與自訂欄位都在；自訂欄位的明文與密文互換後，兩者讀到的值與保護標記都正確，它們存檔後我們讀回也不變；KeePassXC 換主密碼、移進回收筒後能正確判定；復原檔可用印出的文字以 KeePassXC 開啟；用 KeePassXC 合併新舊兩份、別的保險箱與它自己建立的檔之後，兩邊的項目都在，較舊的紀錄會被認出來。KeePassXC 合併後留下哪一邊的紀錄無法預料，兩種結果都檢查過（合併測試重複 50 次）。平時不跑，要執行 `cargo test -p vault-core --test programs -- --ignored`。
-- `cargo deny check` 通過：沒有已知漏洞，沒有網路元件。
+- 和 `keepassxc-cli`、`pykeepass` 4.2.0 各輪流存檔 20 次，內容、附件、歷史與自訂欄位都在；自訂欄位的明文與密文互換後，兩者讀到的值與保護標記都正確，它們存檔後我們讀回也不變；KeePassXC 換主密碼、移進回收筒後能正確判定；復原檔可用印出的文字以 KeePassXC 開啟；用 KeePassXC 合併新舊兩份、別的保險箱與它自己建立的檔之後，兩邊的項目都在，較舊的紀錄會被認出來。KeePassXC 合併後留下哪一邊的紀錄無法預料，兩種結果都檢查過（合併測試重複 50 次）；KeePassXC 匯出的 CSV 能匯入。平時不跑：在 Windows 由 Check 的 `interop` 工作執行，在本機執行 `cargo test -p vault-core --test programs -- --ignored`。
+
+`cargo deny check` 2026-12-28 通過：沒有已知漏洞，沒有網路元件。
 
 ## 已知問題
 
