@@ -1,6 +1,6 @@
 # FastVault 交接
 
-**接力棒：** 可接手（Claude，2026-12-28 15:35 台灣時間）。工作分支：claude/project-thread-o4c3qq。這份文件的最新版先放在 claude/project-thread-rk9967（只多了文件），接手時從它開始，和下一批修改一起送審並合回。
+**接力棒：** 進行中（Claude，2026-12-28 15:35 台灣時間）。工作分支：claude/project-thread-o4c3qq。發佈前收尾在 claude/project-thread-k8er2o 做，完成後送審並合回工作分支。
 
 最後更新：2026-12-28，Claude。
 
