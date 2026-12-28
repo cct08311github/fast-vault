@@ -84,6 +84,14 @@ impl Binary {
         Self { protected, data }
     }
 
+    /// Of the data, which does not have to be opened for it.
+    pub(crate) fn len(&self) -> usize {
+        match &self.data {
+            Stored::Plain(data) => data.len(),
+            Stored::Sealed(sealed) => sealed.len(),
+        }
+    }
+
     pub fn data(&self, sealer: &Sealer) -> Zeroizing<Vec<u8>> {
         match &self.data {
             Stored::Plain(data) => data.clone(),

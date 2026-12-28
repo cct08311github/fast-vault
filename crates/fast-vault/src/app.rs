@@ -386,6 +386,9 @@ pub struct App {
     /// The new password needs no word about being only modest: the user had
     /// it, or the password is one we made. Ends with the next change.
     asked_modest: bool,
+    /// The user was told that this act on this entry loses what cannot be
+    /// brought back, and has done nothing else since.
+    asked_loss: Option<(Id, Act)>,
     /// The secret on show, and until when.
     reveal: Option<(Reveal, u64)>,
     clip_until: Option<u64>,
@@ -484,6 +487,7 @@ impl App {
             making: None,
             copy_as_is: None,
             asked_modest: false,
+            asked_loss: None,
             reveal: None,
             clip_until: None,
             clip_before: None,
@@ -607,6 +611,7 @@ impl App {
     fn drop_inputs(&mut self) {
         self.reveal = None;
         self.asked_modest = false;
+        self.asked_loss = None;
         self.inputs.retain(|slot, _| *slot == Slot::Search);
     }
 
@@ -854,6 +859,7 @@ impl App {
         self.making = None;
         self.copy_as_is = None;
         self.asked_modest = false;
+        self.asked_loss = None;
         self.reveal = None;
         if self.session.is_none() && !matches!(self.screen, Screen::Gate { .. }) {
             // Making the first vault: only what was typed has to go.

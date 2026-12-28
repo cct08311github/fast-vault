@@ -71,6 +71,8 @@ impl App {
         if self.session.is_some() && forced && !allowed {
             return;
         }
+        // Anything else in between, and it is asked again.
+        let asked = self.asked_loss.take();
         // Looking at a secret leaves what the page says.
         if !matches!(act, Act::ShowField(_) | Act::ShowTyped(_)) {
             self.problem = None;
@@ -201,6 +203,7 @@ impl App {
                     entry,
                     shown: Some(n),
                 } = self.page
+                    && self.may_lose(asked, (entry, Act::Version(n)), words::RESTORE_LOSES)
                 {
                     let now = self.now.secs;
                     self.change(Then::Leave("已還原成那一版"), |v, _| {
@@ -223,10 +226,15 @@ impl App {
                 }
             }
             Act::RemoveAttachment(n) => {
-                if let Some(id) = self.selected() {
+                if let Some(id) = self.selected()
+                    && self.may_lose(asked, (id, act), words::REMOVE_LOSES)
+                {
                     let now = self.now.secs;
                     self.change(
-                        Then::Said("附件已移除，修改歷程裡還有"),
+                        Then::Said(match self.keeps_history() {
+                            true => "附件已移除，修改歷程裡還有",
+                            false => "附件已移除",
+                        }),
                         |vault, _| {
                             let names = vault.attachment_names(&id);
                             let name = names.get(n).ok_or(VaultError::NotFound)?;
@@ -434,6 +442,21 @@ impl App {
             }
         }
         self.refresh();
+    }
+
+    fn keeps_history(&self) -> bool {
+        self.vault().is_some_and(|v| v.history_limit() != Some(0))
+    }
+
+    /// Whether to go on with what drops content for good: at once while there
+    /// is a history to go back to, and otherwise at the second press.
+    fn may_lose(&mut self, asked: Option<(Id, Act)>, this: (Id, Act), words: &str) -> bool {
+        if self.keeps_history() || asked == Some(this) {
+            return true;
+        }
+        self.asked_loss = Some(this);
+        self.problem = Some(words.into());
+        false
     }
 
     fn browse(&mut self, what: Browse) {

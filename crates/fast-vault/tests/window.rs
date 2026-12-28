@@ -9,6 +9,9 @@ use fast_ui::input::Key;
 use fast_ui::theme::{DARK, LIGHT};
 use fast_vault::app::{Act, Alert, At, Browse, Field, Page, Reveal, Screen, Slot, Want};
 use fast_vault::form::Kind;
+use vault_core::kdbx::Locked;
+use vault_core::kdf::CompositeKey;
+use vault_core::random::SystemRandom;
 use vault_store::disk::Disk;
 use vault_store::fake::FakeDisk;
 use zeroize::Zeroizing;
@@ -1482,4 +1485,137 @@ fn a_value_with_line_breaks_gets_a_box_of_many_lines() {
     s.fill(Slot::Custom(0), "one\r\ntwo");
     s.click(Act::Save);
     assert_eq!(saved(&s), "one\r\ntwo");
+}
+
+/// Sets, as another program may, how many versions the vault keeps, and comes
+/// back to the first entry.
+fn keeps(s: &mut Stage, disk: &FakeDisk, versions: &str) {
+    s.lock();
+    let mut files = disk.files().into_iter();
+    let path = files.find(|p| p.ends_with("vault.kdbx")).unwrap();
+    let file = Locked::parse(&disk.get(&path).unwrap()).unwrap();
+    let password = CompositeKey::from_password(ONE);
+    let key = file.kdf().derive(&password, 8 << 30).unwrap();
+    let mut db = file.open(&key, &mut SystemRandom).unwrap();
+    let meta = db.root.child_mut("Meta").unwrap();
+    meta.set_text("HistoryMaxItems", versions);
+    disk.put(&path, &db.write(&key, &mut SystemRandom).unwrap());
+    // The gate has what was there when it was locked.
+    s.act(Act::Look);
+    s.unlock(ONE);
+    in_list(s, Key::Home);
+}
+
+fn versions(s: &Stage) -> usize {
+    let id = s.app.selected().unwrap();
+    s.app.vault().unwrap().version_times(&id).len()
+}
+
+fn attachments(s: &Stage) -> usize {
+    let id = s.app.selected().unwrap();
+    s.app.vault().unwrap().attachment_names(&id).len()
+}
+
+fn attach(s: &mut Stage) {
+    let id = s.app.selected().unwrap();
+    s.act(Act::Attach);
+    let bytes = Zeroizing::new(b"x".to_vec());
+    let path = PathBuf::from("/x/att.bin");
+    s.app.take_in(Browse::Attachment(id), path, bytes);
+    s.settle();
+    assert_eq!(attachments(s), 1);
+}
+
+/// A vault with an entry that has one earlier version.
+fn with_a_version<'a>(disk: &'a FakeDisk) -> Stage<'a> {
+    let mut s = Stage::new(disk);
+    s.make_vault(ONE);
+    s.add("a", "u", "Pw-1-old");
+    s.act(Act::Edit);
+    s.fill(Slot::Secret, "Pw-2-new");
+    s.click(Act::Save);
+    in_list(&mut s, Key::Home);
+    s
+}
+
+const NOT_KEPT: &str = "設定為不保留修改歷程";
+
+#[test]
+fn nothing_is_asked_where_there_is_a_history_to_go_back_to() {
+    let disk = FakeDisk::new();
+    let mut s = with_a_version(&disk);
+    s.act(Act::Edit);
+    assert!(!s.words().contains(NOT_KEPT));
+    s.act(Act::Cancel);
+    s.act(Act::History);
+    s.act(Act::Version(0));
+    s.sees("可以再換回來");
+    s.click(Act::RestoreVersion);
+    assert!(matches!(s.app.page, Page::Entry));
+    assert_eq!(s.secret_of_selected(), "Pw-1-old");
+    attach(&mut s);
+    s.click(Act::RemoveAttachment(0));
+    assert_eq!(attachments(&s), 0);
+    s.sees("修改歷程裡還有");
+}
+
+#[test]
+fn what_cannot_be_brought_back_is_asked_about_first() {
+    let disk = FakeDisk::new();
+    let mut s = with_a_version(&disk);
+    keeps(&mut s, &disk, "0");
+    s.act(Act::Edit);
+    s.sees("儲存後先前的版本會移除");
+    s.act(Act::Cancel);
+
+    s.act(Act::History);
+    s.act(Act::Version(0));
+    s.sees("只能從較早的備份找回");
+    assert!(!s.words().contains("換回來"));
+    s.click(Act::RestoreVersion);
+    s.sees("請再確認一次");
+    s.sees("要照做，請再按一次");
+    assert_eq!(versions(&s), 1);
+    let id = s.app.selected().unwrap();
+    let present = s.app.vault().unwrap().field(&id, "Password").unwrap();
+    assert_eq!(present.as_str(), "Pw-2-new");
+    // Left and come back to, it is asked again.
+    s.act(Act::Back);
+    s.act(Act::Version(0));
+    s.click(Act::RestoreVersion);
+    assert!(matches!(s.app.page, Page::History { .. }));
+    s.click(Act::RestoreVersion);
+    assert!(matches!(s.app.page, Page::Entry), "{}", s.words());
+    assert_eq!(s.secret_of_selected(), "Pw-1-old");
+    assert_eq!(versions(&s), 0);
+    s.act(Act::Edit);
+    assert!(!s.words().contains(NOT_KEPT));
+    s.act(Act::Cancel);
+
+    attach(&mut s);
+    s.click(Act::RemoveAttachment(0));
+    s.sees("要照做，請再按一次");
+    assert_eq!(attachments(&s), 1);
+    // Something else in between.
+    s.act(Act::Edit);
+    s.act(Act::Cancel);
+    s.click(Act::RemoveAttachment(0));
+    assert_eq!(attachments(&s), 1);
+    s.click(Act::RemoveAttachment(0));
+    assert_eq!(attachments(&s), 0);
+    s.sees("附件已移除");
+    assert!(!s.words().contains("修改歷程裡還有"));
+}
+
+#[test]
+fn saving_an_edit_drops_the_versions_that_are_not_to_be_kept() {
+    let disk = FakeDisk::new();
+    let mut s = with_a_version(&disk);
+    keeps(&mut s, &disk, "0");
+    assert_eq!(versions(&s), 1);
+    s.act(Act::Edit);
+    s.sees("儲存後先前的版本會移除");
+    s.fill(Slot::User, "v");
+    s.click(Act::Save);
+    assert_eq!(versions(&s), 0);
 }

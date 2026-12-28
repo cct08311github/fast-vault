@@ -119,8 +119,19 @@ fn strings(e: &Element) -> impl Iterator<Item = (String, Option<&Element>)> {
     strings.filter_map(|e| Some((e.text_of("Key")?, e.child("Value"))))
 }
 
-fn files(e: &Element, db: &Database) -> BTreeMap<String, Zeroizing<Vec<u8>>> {
-    first(attached(e, db).map(|(name, b)| (name, b.data(&db.sealer))))
+/// Whether two entries hold the same attachments. One is opened only if
+/// nothing else tells: they can be large.
+fn same_files(mine: &Element, db: &Database, theirs: &Element, other: &Database) -> bool {
+    let (mine, theirs) = (first(attached(mine, db)), first(attached(theirs, other)));
+    mine.len() == theirs.len()
+        && mine
+            .iter()
+            .zip(&theirs)
+            .all(|((name, a), (other_name, b))| {
+                name == other_name
+                    && (std::ptr::eq(*a, *b)
+                        || a.len() == b.len() && a.data(&db.sealer) == b.data(&other.sealer))
+            })
 }
 
 fn modified(e: &Element) -> Option<i64> {
@@ -402,7 +413,7 @@ impl Database {
         };
         (mine.group, mine.in_bin) == (theirs.group, theirs.in_bin)
             && fields(mine.entry, &self.sealer) == fields(theirs.entry, &other.sealer)
-            && files(mine.entry, self) == files(theirs.entry, other)
+            && same_files(mine.entry, self, theirs.entry, other)
     }
 
     pub(crate) fn same_credentials(&self, mine: &Placed, other: &Self, theirs: &Placed) -> bool {
@@ -627,7 +638,7 @@ impl Database {
         );
         Some(Changes {
             fields,
-            attachments: files(old, self) != files(new, self),
+            attachments: !same_files(old, self, new, self),
         })
     }
 

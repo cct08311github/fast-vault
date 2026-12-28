@@ -146,6 +146,11 @@ fn file(e: &FileError) -> &'static str {
 pub const MODEST: &str =
     "這個主密碼可以用，但檔案萬一外流，比較容易被猜出。加長會更安全；要照用，請再按一次。";
 
+// Asked where the vault keeps no earlier versions, as another program may
+// have set it.
+pub const RESTORE_LOSES: &str = "這個保險箱設定為不保留修改歷程：還原後，現在的內容和其他版本都會移除，只能從較早的備份找回。要照做，請再按一次。";
+pub const REMOVE_LOSES: &str = "這個保險箱設定為不保留修改歷程：移除後，這個附件和先前的版本都會移除，只能從較早的備份找回。要照做，請再按一次。";
+
 pub fn weak(w: WeakPassword) -> &'static str {
     match w {
         WeakPassword::Unseen => "夾帶了看不見的字元，之後會打不出來。請用鍵盤輸入",

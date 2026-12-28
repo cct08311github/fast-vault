@@ -1371,3 +1371,45 @@ fn recycling_nothing_makes_no_bin() {
     assert_eq!(gone.err(), Some(Error::NotFound));
     assert_eq!(vault.groups().len(), 1);
 }
+
+/// Attachments of a version are told from the next by what they hold, however
+/// they are numbered.
+#[test]
+fn a_change_of_attachments_is_told_by_their_content() {
+    let mut vault = create();
+    let a = add(&mut vault, "a", "x1");
+    let bytes = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+        attach(db, 0, "f", b"same");
+    });
+    let (mut vault, _) = unlock(&bytes, "one", None);
+    // The version and the present entry point at one and the same.
+    vault.edit_entry(&a, &[set("Password", "x2")], NOW).unwrap();
+    assert!(!vault.version_changes(&a, 0).unwrap().attachments);
+
+    // What the present entry holds under a name, as another program may set it.
+    let told = |name: &str, data: Option<&[u8]>| {
+        let bytes = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+            let number = match data {
+                Some(data) => {
+                    db.binaries.push(Binary::new(false, data, &db.sealer));
+                    db.binaries.len() - 1
+                }
+                // Dangling.
+                None => 99,
+            };
+            let entry = top(db).elements_mut().find(|e| e.name == "Entry").unwrap();
+            let binary = entry.child_mut("Binary").unwrap();
+            binary.set_text("Key", name);
+            let value = binary.child_mut("Value").unwrap();
+            value.attributes = vec![("Ref".into(), number.to_string())];
+        });
+        let (other, _) = unlock(&bytes, "one", None);
+        other.version_changes(&a, 0).unwrap().attachments
+    };
+    assert!(!told("f", Some(b"same")));
+    assert!(told("f", Some(b"else")));
+    assert!(told("f", Some(b"longer")));
+    assert!(told("g", Some(b"same")));
+    // One that leads nowhere counts as not there.
+    assert!(told("f", None));
+}

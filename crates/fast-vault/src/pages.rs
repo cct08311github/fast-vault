@@ -171,7 +171,7 @@ pub fn parts(app: &App) -> Vec<Part> {
     if let Some(problem) = &app.problem {
         let at = 1.min(parts.len());
         let title = match problem.as_str() {
-            words::MODEST => "請再確認一次",
+            words::MODEST | words::RESTORE_LOSES | words::REMOVE_LOSES => "請再確認一次",
             _ => "沒有完成",
         };
         parts.insert(at, card(CardKind::Error, title, problem, "", Vec::new()));
@@ -532,6 +532,16 @@ fn edit(app: &App, editor: &Editor) -> Vec<Part> {
         ),
         P::Input(Slot::Notes),
     ];
+    // Saving drops the versions there still are.
+    if let Some(vault) = app.vault()
+        && vault.history_limit() == Some(0)
+        && !vault.version_times(&editor.entry).is_empty()
+    {
+        parts.insert(
+            2,
+            dim("這個保險箱設定為不保留修改歷程，儲存後先前的版本會移除。"),
+        );
+    }
     for (n, (_, protected)) in editor.custom.iter().enumerate() {
         parts.push(P::Input(Slot::Custom(n)));
         let switch = match protected {
@@ -590,7 +600,10 @@ fn history(app: &App, entry: &Id, version: Option<usize>) -> Vec<Part> {
     let name = vault.version_field(entry, n, "Title").unwrap_or_default();
     let mut parts = vec![title(name.as_str()), dim(format!("{} 的版本", when(n)))];
     parts.extend(fields(app));
-    parts.push(dim("還原後，現在的內容會記在修改歷程裡，可以再換回來。"));
+    parts.push(dim(match vault.history_limit() {
+        Some(0) => "這個保險箱設定為不保留修改歷程：還原後，現在的內容和其他版本都會移除，只能從較早的備份找回。",
+        _ => "還原後，現在的內容會記在修改歷程裡，可以再換回來。",
+    }));
     parts.push(P::Buttons(vec![
         act(Act::RestoreVersion, "還原成這一版", B::Primary),
         act(Act::Back, "返回", B::Normal),
