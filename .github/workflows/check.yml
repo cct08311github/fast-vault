@@ -133,9 +133,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     env:
-      # Of the zip below. Until it is filled in here the job fails, after
-      # printing what the download has.
-      KEEPASSXC_SHA256: unknown
+      # Of the zip below, as downloaded on 2026-12-28; the program in it was
+      # signed by DroidMonkey Apps, LLC, who publish KeePassXC.
+      KEEPASSXC_SHA256: 48ff4f088e9ce70e241da1270e5081528dba77c38b17dae4aa6690ffc50fc828
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -199,6 +199,8 @@ jobs:
       KIND: ${{ matrix.kind }}
       # Seconds for each process.
       FASTVAULT_FUZZ: '10800'
+      # A number that wraps around is a mistake too, though the release lets it pass.
+      CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
