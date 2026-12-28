@@ -142,7 +142,8 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       # Nothing from the zip is run before both its hash and its signature pass.
-      - shell: powershell
+      - timeout-minutes: 5
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
@@ -154,6 +155,7 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath target/interop/keepassxc
           $cli = Get-ChildItem -Recurse -File -Filter keepassxc-cli.exe target/interop/keepassxc | Select-Object -First 1
           if (-not $cli) { throw 'keepassxc-cli.exe is not in the zip' }
+          "folder $($cli.DirectoryName)"
           $signature = Get-AuthenticodeSignature -LiteralPath $cli.FullName
           "signature $($signature.Status)"
           "signer $($signature.SignerCertificate.Subject)"
@@ -161,7 +163,8 @@ jobs:
           if ($signature.Status -ne 'Valid') { throw 'the signature is not valid' }
           $cli.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       # The tests call `python3`, which has to be the interpreter that has the packages.
-      - shell: powershell
+      - timeout-minutes: 5
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           py -3.13 -m venv target/interop/venv
@@ -171,11 +174,49 @@ jobs:
           & "$scripts/python.exe" -m pip install --require-hashes --only-binary :all: -r tools/interop-requirements.txt
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $scripts | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - shell: powershell
+      # Alone, with a limit of its own: if it hangs, the log has to say why.
+      - name: 能啟動
+        timeout-minutes: 3
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          keepassxc-cli --version
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $cli = (Get-Command keepassxc-cli.exe).Source
+          New-Item -ItemType File -Force target/interop/stdin.txt | Out-Null
+          $p = Start-Process -FilePath $cli -ArgumentList '--version' -PassThru -NoNewWindow -RedirectStandardInput target/interop/stdin.txt -RedirectStandardOutput target/interop/stdout.txt -RedirectStandardError target/interop/stderr.txt
+          # Windows PowerShell has no ExitCode unless the handle was read while it ran.
+          $null = $p.Handle
+          $ended = $p.WaitForExit(30000)
+          '--- stdout'
+          Get-Content target/interop/stdout.txt
+          '--- stderr'
+          Get-Content target/interop/stderr.txt
+          if ($ended) {
+            "exit code $($p.ExitCode)"
+            if ($p.ExitCode -ne 0) { throw 'keepassxc-cli --version failed' }
+            exit 0
+          }
+          # What cannot be told must not keep the process from being stopped.
+          $ErrorActionPreference = 'Continue'
+          $p.Refresh()
+          '--- still running after 30 seconds'
+          "window title: $($p.MainWindowTitle)"
+          '--- modules'
+          $p.Modules | ForEach-Object { "$($_.ModuleName)  $($_.FileName)" }
+          '--- threads'
+          $p.Threads | ForEach-Object {
+            $reason = if ($_.ThreadState -eq 'Wait') { $_.WaitReason }
+            "$($_.Id)  $($_.ThreadState)  $reason"
+          }
+          '--- windows with a title'
+          Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { "$($_.Id)  $($_.ProcessName)  $($_.MainWindowTitle)" }
+          '--- files next to keepassxc-cli.exe'
+          Get-ChildItem -LiteralPath (Split-Path $cli) | ForEach-Object { "$($_.Name)  $($_.Length)" }
+          $p.Kill()
+          throw 'keepassxc-cli --version did not end'
+      - timeout-minutes: 15
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
           cargo test --locked -p vault-core --test programs -- --ignored --test-threads 1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
