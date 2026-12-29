@@ -1,15 +1,17 @@
 # FastVault 交接
 
-**接力棒：** 進行中，Claude，2026-12-30 00:40（台灣時間），分支 `claude/project-thread-15mdqj`（從 `codex/14-vault-review` 開出，完成後併回），只把 fast-common 換成定案版，[Issue #14](https://github.com/cct08311github/fast-vault/issues/14)。
+**接力棒：** 進行中（送審凍結），Claude，2026-12-30（台灣時間），分支 `claude/project-thread-15mdqj`，只換 fast-common 定案版，[Issue #14](https://github.com/cct08311github/fast-vault/issues/14)。併回 `codex/14-vault-review` 後即為**可接手**，由主責 Codex 從「下一步」接續。
 
 **審查規則已更新（使用者 2026-12-29）：** 最多三輪，只剩低風險時列清單一次決定，合併和發佈前先問。見 [AGENTS.md](../AGENTS.md) 的「審查與交付」。
 
-**目前用候選版，等 fast-common 定案**。`main` 仍為 `1e9e05f`。定案前不合併、不發佈。
+**fast-common 已換成定案版 `f60e38a`**（2026-12-30）。`main` 仍為 `1e9e05f`。全版複審通過前不合併到 `main`、不發佈。
 
-## [候選版換版 #13](https://github.com/cct08311github/fast-vault/issues/13) 與全版審查
+## 換版與全版審查
 
-- `fast-log`、`fast-look`、`fast-ui` 固定在 [fast-common `f4ea945`](https://github.com/cct08311github/fast-common/commit/f4ea94599a9e471a42a49176963c5c0e99c1e6f5)。同步 `Cargo.lock` 及 `licenses/third-party.txt`，其餘依賴未變。
-- [fast-common 公告](https://github.com/cct08311github/fast-common/pull/1) 另列候選 `268d260`，保留指定的 `f4ea945`。
+- `fast-log`、`fast-look`、`fast-ui` 固定在 fast-common 定案版 [`f60e38a`](https://github.com/cct08311github/fast-common/commit/f60e38acaaefc259b5db16d2c0125065ba5cc706)（[公告](https://github.com/cct08311github/fast-common/pull/1)）。這三個套件與它們用到的工作區設定，和先前的候選版 `f4ea945` 逐位元相同，程式不用改。這個提交目前只在 fast-common 的 `claude/project-thread-b0sqt4`，合併進它的 `main`（merge commit）前不可刪那個分支。保險箱沒有用到 `--request`、具名管道、`sandbox` 與 `read`。
+- 換版提交 `c30744b`：Linux 349 項、Clippy（含 Windows MSVC）、授權清單、Wine 視窗測試通過。[Windows 完整檢查](https://github.com/cct08311github/fast-vault/actions/runs/52566064055)的 `windows` 工作通過，測試 394 項。[互通 7 項](https://github.com/cct08311github/fast-vault/actions/runs/52566068112)通過。獨立 Code Review 通過。
+- `cargo deny` 的來源、授權、禁用套件通過，但 2026-12-30 起多一項公告：`chrono` 停止維護（RUSTSEC-2026-0543）。它只經由測試對照用的 `keepass` 進來，不在成品裡，換版前就有。發佈前要處理。
+- 完整檢查那次的 `interop` 有 1 項失敗，同一提交另一次通過。失敗的是 KeePassXC 2.8.0 自己存檔時回報 `Cannot process 0 length data`。依它的原始碼推測（未重現）：外層用 ChaCha20，而且內容長度剛好是 1,024 的倍數時存不成，機率約千分之一，這項測試存 40 多次，約 4% 會遇到。和換版無關。
 - `982ce4d` 換版差異審查、[Windows 370 項及互通 7 項](https://github.com/cct08311github/fast-vault/actions/runs/52511932038)通過。1.0 全版 15 段已有意見，尚未取得通過收據。
 - #14 從 `main` 開分支，`62f9ed6` 整合 #13。`739ce69` 整批提交資料往返、存檔與備份、介面及驗收工具修正。尚未合併到 `main`，未建草稿或發佈。
 - 本機已做整批 Code Review 與安全檢查。只用虛構資料。格式、Clippy（含 Windows MSVC）、授權、cargo deny 通過。macOS 一般與最佳化各 349 項、驗收工具 4 項通過。
@@ -18,7 +20,9 @@
 
 ## 下一步
 
-1. fast-common 須以 merge commit 定案。合併與建草稿前核對三套件。若編號不同，更新版本、鎖定檔與授權清單，重跑本機、Wine、Windows 完整檢查與互通。公開內容 hook 待定案及 Windows 通過才更新。
+1. 處理 `cargo deny` 的 `chrono` 公告：查 `keepass` 有沒有不用 `chrono` 的版本；沒有就在 `deny.toml` 只為這一項寫明理由的例外，連同全版送審。
+   - `.githooks/pre-push` 還沒換：fast-common 要先在 Windows 實際推送測試，再依它的交接文件更新。
+   - 決定 `interop` 遇到上述 KeePassXC 錯誤時怎麼辦：預設外層改用 AES-256，或測試只對這一句錯誤重存一次並寫明原因。不可直接略過。
 2. [1.0 全版含安全待審](reviews/pending.md)。核對前次意見，修正後重做 Code Review、驗證及安全檢查，再用 `ai-review` 整批複審最終版本。須核實全版、整合差異、共用來源收據及必要檢查才可合併。
 3. 合併後依 [README](../README.md#發佈新版) 在 `main` 跑 `publish` 建不公開草稿。核對提交、兩項工作、SHA-256 與出處證明，保留同次建置的程式及符號檔。
 4. 1.0 已獲有條件同意，公開前再問一次。須用**同一份草稿**做[真機檢查](machine-check.md)，通過後才可公開。
