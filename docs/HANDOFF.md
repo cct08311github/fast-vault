@@ -15,7 +15,7 @@
 - `982ce4d` 換版差異審查、[Windows 370 項及互通 7 項](https://github.com/cct08311github/fast-vault/actions/runs/52511932038)通過。1.0 全版 15 段已有意見，尚未取得通過收據。
 - #14 從 `main` 開分支，`62f9ed6` 整合 #13。`739ce69` 整批提交資料往返、存檔與備份、介面及驗收工具修正。尚未合併到 `main`，未建草稿或發佈。
 - 本機已做整批 Code Review 與安全檢查。只用虛構資料。格式、Clippy（含 Windows MSVC）、授權、cargo deny 通過。macOS 一般與最佳化各 349 項、驗收工具 4 項通過。
-- Wine 視窗、雙擊、換檔各 1 項通過。[Windows 檢查](https://github.com/cct08311github/fast-vault/actions/runs/52532173857)的 KeePassXC 與 pykeepass 互通 7 項通過。Windows 仍在執行，先查結果。
+- Wine 視窗、雙擊、換檔各 1 項通過。[Windows 檢查](https://github.com/cct08311github/fast-vault/actions/runs/52532173857)全部通過，含 KeePassXC 與 pykeepass 互通 7 項。
 - 本輪已清點全版與預檢三段差異，尚未送複審。三項資產與清單已確認。
 
 ## 下一步
