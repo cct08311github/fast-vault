@@ -1911,25 +1911,25 @@ fn a_double_click_after_an_empty_result_belongs_only_to_the_same_menu() {
     use fast_ui::input::Event;
     use fast_ui::paint::Shape;
 
-    let disk = FakeDisk::new();
-    let mut s = Stage::new(&disk);
-    s.make_vault(ONE);
-    s.act(Act::Menu);
-    s.type_into(Slot::Menu, "設定");
-    let row = s
-        .shapes(LIGHT)
-        .into_iter()
-        .rev()
-        .find_map(|shape| match shape {
-            Shape::Text(t) if t.text() == "設定" => Some(t.rect()),
-            _ => None,
-        })
-        .unwrap();
-    let (x, y) = (row.x + row.w / 2.0, row.y + row.h / 2.0);
-
     // The first click picked nothing. Changing the filter keeps that click,
     // but closing and reopening the menu must forget it.
     for reopen in [true, false] {
+        let disk = FakeDisk::new();
+        let mut s = Stage::new(&disk);
+        s.make_vault(ONE);
+        s.act(Act::Menu);
+        s.type_into(Slot::Menu, "設定");
+        let row = s
+            .shapes(LIGHT)
+            .into_iter()
+            .rev()
+            .find_map(|shape| match shape {
+                Shape::Text(t) if t.text() == "設定" => Some(t.rect()),
+                _ => None,
+            })
+            .unwrap();
+        let (x, y) = (row.x + row.w / 2.0, row.y + row.h / 2.0);
+
         s.type_into(Slot::Menu, "不存在的指令");
         s.sees("沒有符合的");
         s.click_at(x, y);
@@ -1946,8 +1946,13 @@ fn a_double_click_after_an_empty_result_belongs_only_to_the_same_menu() {
         assert!(s.app.menu.is_some());
         assert!(!matches!(s.app.page, Page::Settings));
         s.view.mouse(&mut s.app, &Event::Up(x, y));
-        assert_eq!(s.app.menu.is_some(), reopen);
-        assert_eq!(matches!(s.app.page, Page::Settings), !reopen);
+        if reopen {
+            assert!(s.app.menu.is_some());
+            assert!(!matches!(s.app.page, Page::Settings));
+            s.click_at(x, y);
+        }
+        assert!(s.app.menu.is_none());
+        assert!(matches!(s.app.page, Page::Settings));
     }
 }
 
