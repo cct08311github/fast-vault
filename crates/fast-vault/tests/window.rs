@@ -1918,20 +1918,16 @@ fn a_double_click_after_an_empty_result_belongs_only_to_the_same_menu() {
         let mut s = Stage::new(&disk);
         s.make_vault(ONE);
         s.act(Act::Menu);
-        s.type_into(Slot::Menu, "設定");
-        let row = s
+        s.type_into(Slot::Menu, "不存在的指令");
+        let empty = s
             .shapes(LIGHT)
             .into_iter()
-            .rev()
             .find_map(|shape| match shape {
-                Shape::Text(t) if t.text() == "設定" => Some(t.rect()),
+                Shape::Text(t) if t.text() == "沒有符合的" => Some(t.rect()),
                 _ => None,
             })
-            .unwrap();
-        let (x, y) = (row.x + row.w / 2.0, row.y + row.h / 2.0);
-
-        s.type_into(Slot::Menu, "不存在的指令");
-        s.sees("沒有符合的");
+            .expect("empty command list");
+        let (x, y) = (empty.x + empty.w / 2.0, empty.y + empty.h / 2.0);
         s.click_at(x, y);
         assert!(s.app.menu.is_some());
         if reopen {
@@ -1940,8 +1936,18 @@ fn a_double_click_after_an_empty_result_belongs_only_to_the_same_menu() {
             s.act(Act::Menu);
             assert!(s.app.menu.is_some());
         }
-        s.type_into(Slot::Menu, "設定");
-        s.sees("設定");
+        s.type_into(Slot::Menu, "設");
+        let shapes = s.shapes(LIGHT);
+        let input = s.app.menu.as_ref().unwrap().edit_rect().unwrap();
+        assert!(!input.contains(x, y));
+        assert!(
+            !shapes
+                .iter()
+                .any(|shape| { matches!(shape, Shape::Text(t) if t.text() == "沒有符合的") })
+        );
+        assert!(shapes.iter().any(|shape| {
+            matches!(shape, Shape::Text(t) if t.text() == "設定" && t.rect().contains(x, y))
+        }));
         s.view.mouse(&mut s.app, &Event::DoubleClick(x, y));
         assert!(s.app.menu.is_some());
         assert!(!matches!(s.app.page, Page::Settings));
@@ -1951,8 +1957,8 @@ fn a_double_click_after_an_empty_result_belongs_only_to_the_same_menu() {
             assert!(!matches!(s.app.page, Page::Settings));
             s.click_at(x, y);
         }
-        assert!(s.app.menu.is_none());
-        assert!(matches!(s.app.page, Page::Settings));
+        assert!(s.app.menu.is_none(), "reopen={reopen}");
+        assert!(matches!(s.app.page, Page::Settings), "reopen={reopen}");
     }
 }
 
