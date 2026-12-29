@@ -1,22 +1,24 @@
 # FastVault 交接
 
-**接力棒：** 進行中：Codex，2026-12-29 21:13（台灣時間），分支 `codex/14-vault-review`，[Issue #14](https://github.com/cct08311github/fast-vault/issues/14)。
+**接力棒：** 可接手，上棒 Codex，2026-12-29 21:41（台灣時間），分支 `codex/14-vault-review`，[Issue #14](https://github.com/cct08311github/fast-vault/issues/14)。
 
-**目前用候選版，等 fast-common 定案**。定案前不可合併到 `main`，也不可發佈。`main`（`1e9e05f`）已先合併 1.0 準備工作，仍待全版審查，不可發佈。
+**目前用候選版，等 fast-common 定案**。`main` 仍為 `1e9e05f`。定案前不合併、不發佈。
 
 ## [候選版換版 #13](https://github.com/cct08311github/fast-vault/issues/13) 與全版審查
 
 - `fast-log`、`fast-look`、`fast-ui` 固定在 [fast-common `f4ea945`](https://github.com/cct08311github/fast-common/commit/f4ea94599a9e471a42a49176963c5c0e99c1e6f5)。同步 `Cargo.lock` 及 `licenses/third-party.txt`，其餘依賴未變。
-- 開選單時呼叫 `CommandList::appear`。空清單點過一次，結果出現後第二下放開才選取，重開不沿用。
-- `982ce4d` 換版差異審查通過。1.0 全版 15 段已收齊意見，待整批修正、Code Review、複驗及獨立複審。
-- `982ce4d` 全程用虛構資料。macOS 格式、Clippy（含 Windows MSVC 目標）、授權、cargo deny 通過，測試與最佳化版各 330 項通過。Wine 視窗及雙擊各 1 項通過。
-- [Windows 完整檢查 `982ce4d`](https://github.com/cct08311github/fast-vault/actions/runs/52511932038) 370 項通過，含雙擊、日誌及存檔時終止程序 500 次。KeePassXC 2.8.0 和 pykeepass 4.2.0 互通 7 項通過。
+- [fast-common 公告](https://github.com/cct08311github/fast-common/pull/1) 另列候選 `268d260`，保留指定的 `f4ea945`。
+- `982ce4d` 換版差異審查、[Windows 370 項及互通 7 項](https://github.com/cct08311github/fast-vault/actions/runs/52511932038)通過。1.0 全版 15 段已有意見，尚未取得通過收據。
+- #14 從 `main` 開分支，`62f9ed6` 整合 #13。`739ce69` 整批提交資料往返、存檔與備份、介面及驗收工具修正。尚未合併到 `main`，未建草稿或發佈。
+- 本機已做整批 Code Review 與安全檢查。只用虛構資料。格式、Clippy（含 Windows MSVC）、授權、cargo deny 通過。macOS 一般與最佳化各 349 項、驗收工具 4 項通過。
+- Wine 視窗、雙擊、換檔各 1 項通過。[Windows 檢查](https://github.com/cct08311github/fast-vault/actions/runs/52532173857)的 KeePassXC 與 pykeepass 互通 7 項通過。Windows 仍在執行，先查結果。
+- 本輪已清點全版與預檢三段差異，尚未送複審。三項資產與清單已確認。
 
 ## 下一步
 
-1. fast-common 須用 merge commit，不可 squash 或 rebase。合併及建草稿前核對三套件均鎖定其主線定案提交。**若提交不同，三個套件須再換版、同步鎖定檔與授權清單，重跑本機、Wine、Windows 完整檢查和互通測試。** 公開內容檢查 hook 待定案並通過 Windows 驗證才更新。
-2. FastVault 1.0 [全版（含安全）待審](reviews/pending.md)，用 `ai-review` 審查、修正並複查。Gemini 訂閱版 `1e9e05f..3690a97` 差異收據已核實（摘要前綴 `ea52c4afa37b7a75`），不含後續提交及 fast-common 原始碼。核實定案版本、全版收據及必要檢查後才可合併。
-3. 合併後依 [README](../README.md#發佈新版) 在 `main` 跑 `publish` 建不公開草稿。核對分支、提交、兩項工作、執行紀錄的 SHA-256 及出處證明。長存同次建置的程式與符號檔。分支產物只供測試。
+1. fast-common 須以 merge commit 定案。合併與建草稿前核對三套件。若編號不同，更新版本、鎖定檔與授權清單，重跑本機、Wine、Windows 完整檢查與互通。公開內容 hook 待定案及 Windows 通過才更新。
+2. [1.0 全版含安全待審](reviews/pending.md)。核對前次意見，修正後重做 Code Review、驗證及安全檢查，再用 `ai-review` 整批複審最終版本。須核實全版、整合差異、共用來源收據及必要檢查才可合併。
+3. 合併後依 [README](../README.md#發佈新版) 在 `main` 跑 `publish` 建不公開草稿。核對提交、兩項工作、SHA-256 與出處證明，保留同次建置的程式及符號檔。
 4. 1.0 已獲有條件同意。須用**同一份草稿**做[真機檢查](machine-check.md)，通過後才可公開。
    - 冷開機及忙碌時啟動正常。Win+L、遠端斷線、閒置均鎖定。完整傾印先在解鎖時找到測試密碼，鎖定後 UTF-8、UTF-16 均找不到主密碼及項目密碼。
    - 輸入框複製後立即鎖定或再按複製，皆按時清空且歷程無殘留。第二備份在 NTFS 隨身碟、exFAT、不同帳號網路共用須逐位元組相同，接回後補齊。
