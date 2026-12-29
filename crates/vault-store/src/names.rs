@@ -45,7 +45,7 @@ pub(crate) fn random() -> Result<String, Error> {
     Ok(hex(bytes.iter()))
 }
 
-fn is_random(s: &str) -> bool {
+pub(crate) fn is_random(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

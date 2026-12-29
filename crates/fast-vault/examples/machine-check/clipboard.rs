@@ -3,7 +3,9 @@
 
 use std::time::Instant;
 
-use windows::ApplicationModel::DataTransfer::{Clipboard, ClipboardHistoryItemsResultStatus};
+use windows::ApplicationModel::DataTransfer::{
+    Clipboard, ClipboardHistoryItemsResultStatus, StandardDataFormats,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 use crate::driver::*;
@@ -13,12 +15,23 @@ use crate::report::{Outcome, Report};
 const LIMIT: f32 = 20.0;
 
 /// Seconds until the text is gone, or `None` after `most`.
-fn gone(text: &str, most: u64) -> Option<f32> {
+fn gone(text: &str, most: u64) -> Result<Option<f32>, String> {
     let start = Instant::now();
-    wait(most, || clipboard_text().as_deref() != Some(text)).then(|| start.elapsed().as_secs_f32())
+    loop {
+        match read_clipboard()? {
+            None => return Ok(Some(start.elapsed().as_secs_f32())),
+            Some(value) if value != text => return Err("剪貼簿已被其他內容取代".into()),
+            _ if start.elapsed().as_secs() >= most => return Ok(None),
+            _ => pause(100),
+        }
+    }
 }
 
-fn timed(report: &mut Report, name: &str, took: Option<f32>, from: f32, to: f32) {
+fn timed(report: &mut Report, name: &str, result: Result<Option<f32>, String>, from: f32, to: f32) {
+    let took = match result {
+        Ok(took) => took,
+        Err(why) => return report.check(Outcome::Unverified, name, why),
+    };
     let detail = match took {
         Some(s) => format!("{s:.1} 秒後清掉，應在 {from} 到 {to} 秒"),
         None => format!("超過 {to} 秒還在剪貼簿"),
@@ -48,7 +61,9 @@ fn history() -> Result<Vec<String>, String> {
         }
         let mut texts = Vec::new();
         for item in result.Items()? {
-            if let Ok(text) = item.Content()?.GetTextAsync().and_then(|t| t.join()) {
+            let content = item.Content()?;
+            if content.Contains(&StandardDataFormats::Text()?)? {
+                let text = content.GetTextAsync()?.join()?;
                 texts.push(text.to_string());
             }
         }

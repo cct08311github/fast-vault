@@ -12,7 +12,7 @@
 
 ## 需要登入桌面（遠端桌面即可）
 
-執行期間不要碰鍵盤與滑鼠，不要遮住或最小化視窗。
+請用同一個帳號與同一版工具完成整輪驗收。舊版準備的資料夾不可沿用。執行期間不要碰鍵盤與滑鼠，不要遮住或最小化視窗。
 
 | 指令 | 內容與備註 |
 |---|---|
@@ -22,13 +22,13 @@
 | `machine-check lock screen` | 會鎖定 Windows，重新登入後看結果。 |
 | `machine-check lock disconnect` | 依提示關掉遠端桌面視窗（不要登出），約 30 秒後連回來。 |
 | `machine-check second --dir <資料夾>` | 第二備份位置，見下節。 |
-| `machine-check start prepare`，重新開機，登入後 15 分鐘內 `start run`，最後 `start clean` | 冷開機後與忙碌時各啟動 10 次。`start all` 不重開機一次跑完，冷開機那項會是未驗證。 |
+| `machine-check start prepare`，重新開機，開機後 15 分鐘內登入並執行 `start run`，最後 `start clean` | 冷開機後與忙碌時各啟動 10 次。`start all` 不重開機一次跑完，冷開機那項會是未驗證。 |
 
 剪貼簿歷程記錄要先開啟才驗得到（沒開就是未驗證）：在「設定 → 系統 → 剪貼簿」開啟，或把 `HKCU\Software\Microsoft\Clipboard` 的 `EnableClipboardHistory` 設為 1。檢查完改回原值並清除歷程記錄。
 
 ## 第二備份位置
 
-第二位置經由正式程式的 `settings.txt`（`second=`）指定，走的就是使用者的路徑。`--dir` 要是已存在的空資料夾。沒給 `--detach`、`--attach` 時，程式會停下來等人拿走或接回，再按 Enter。程式在存檔後才複製，所以接回後是在下一次存檔補齊。
+第二位置經由正式程式的 `settings.txt`（`second=`）指定，走的就是使用者的路徑。`--dir` 要是已存在的空資料夾。工具在裡面建立本輪專用子資料夾，接回後核對磁碟、資料夾識別碼及標記，再比對所有備份與復原檔。核對失敗時保留第二位置的檔案供檢查。沒給 `--detach`、`--attach` 時，程式會停下來等人拿走或接回，再按 Enter。程式在存檔後才複製，所以接回後是在下一次存檔補齊。
 
 **exFAT**（系統管理員）。把下面五行存成 `make.txt`，執行 `diskpart /s make.txt`（`X` 換成沒用到的代號）：
 
@@ -55,8 +55,8 @@ machine-check second --dir X:\copy --detach "diskpart /s detach.txt" --attach "d
 
 全部用系統管理員執行。不開視窗，走 `vault-flow`、`vault-store` 的存檔路徑。
 
-1. `machine-check power install [--target 20]`：建立測試保險箱與以 SYSTEM 執行的開機工作 `FastVaultPowerCheck`，檔案放在 `%ProgramFiles%\FastVaultCheck`。改用 `--dir` 時，資料夾只能讓系統管理員寫入。
-2. 正常重新開機一次，存檔迴圈開始。
+1. `machine-check power install [--target 20]`：建立測試保險箱與以 SYSTEM 執行的開機工作 `FastVaultPowerCheck`，檔案放在 `%ProgramFiles%\FastVaultCheck`。安裝只接受此位置。指定 `--ack-dir` 時，工具在該處建立專用子資料夾存放本輪成功紀錄。
+2. 正常重新開機一次，存檔迴圈開始。這次只建立基準，從下一次開機起才計入斷電次數。
 3. 反覆：開機後等 3 分鐘以上，在控制端執行 `az vm stop --skip-shutdown -g <群組> -n <虛擬機>`，再 `az vm start -g <群組> -n <虛擬機>`。
 4. `machine-check power status`：沒有任何失敗，且「非正常關機後通過」達到目標次數（預設 20）才是 PASS。
 5. `machine-check power remove`：刪除排程與資料夾。

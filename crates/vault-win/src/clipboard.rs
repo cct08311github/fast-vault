@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -136,7 +136,7 @@ pub fn copy(owner: HWND, text: &str) -> io::Result<Copied> {
 pub fn clear(owner: HWND, copied: &Copied) -> io::Result<()> {
     let ours = format(OURS)?;
     let _open = Open::new(owner)?;
-    if mark(ours) == Some(copied.0) {
+    if mark(ours)? == Some(copied.0) {
         // SAFETY: the clipboard is open.
         ok(unsafe { EmptyClipboard() })?;
     }
@@ -144,21 +144,27 @@ pub fn clear(owner: HWND, copied: &Copied) -> io::Result<()> {
 }
 
 /// The clipboard must be open.
-fn mark(format: u32) -> Option<[u8; 16]> {
+fn mark(format: u32) -> io::Result<Option<[u8; 16]>> {
     let mut mark = [0; 16];
     // SAFETY: the block belongs to the clipboard, which stays open; no more is
     // read than it holds.
     unsafe {
+        if IsClipboardFormatAvailable(format) == 0 {
+            return Ok(None);
+        }
         let block = GetClipboardData(format);
-        if block.is_null() || GlobalSize(block) < mark.len() {
-            return None;
+        if block.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        if GlobalSize(block) < mark.len() {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         let place = GlobalLock(block).cast::<u8>();
         if place.is_null() {
-            return None;
+            return Err(io::Error::last_os_error());
         }
         copy_nonoverlapping(place, mark.as_mut_ptr(), mark.len());
         GlobalUnlock(block);
     }
-    Some(mark)
+    Ok(Some(mark))
 }

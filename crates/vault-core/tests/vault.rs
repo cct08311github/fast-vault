@@ -118,6 +118,20 @@ fn put_grant(db: &mut Database, id: &Id) {
     ));
 }
 
+fn assert_grants(vault: &Vault, ids: &[Id]) {
+    use base64ct::{Base64, Encoding};
+    let expected = ids
+        .iter()
+        .map(|id| {
+            (
+                format!("FastVault.Grant.{}", Base64::encode_string(id)),
+                "test grant".to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(vault.grants(), expected);
+}
+
 fn top(db: &mut Database) -> &mut Element {
     let root = db.root.child_mut("Root").unwrap();
     root.child_mut("Group").unwrap()
@@ -370,7 +384,7 @@ fn shared_ids_make_the_vault_read_only_until_repaired() {
 
     vault.repair(&mut SystemRandom).unwrap();
     // Of the shared entry neither copy keeps the grant; the other one does.
-    assert_eq!(vault.grants().len(), 1);
+    assert_grants(&vault, &[b]);
     let titles: Vec<String> = vault
         .entries()
         .iter()
@@ -711,18 +725,24 @@ fn restoring_takes_the_contents_and_nothing_else() {
     assert_eq!(notices, FINE);
 
     // The backup has a grant of its own, which must not come along.
-    let backup = elsewhere(&old.bytes, "one", "one", |db| put_grant(db, &gone));
-    let (backup, _) = unlock(&backup, "one", None);
+    let (backup, seen) = with_grant(&old, &[gone]);
+    let (backup, notices) = unlock(&backup, "one", Some(&seen));
+    assert_eq!(notices, FINE);
+    assert_grants(&backup, &[gone]);
+    assert_grants(&vault, &[a, b]);
     vault.restore(&backup, NOW).unwrap();
     assert_eq!(
         [a, b, gone].map(|id| password(&vault, &id)),
         ["x1", "x2", "x3"]
     );
-    assert_eq!(vault.grants().len(), 1);
+    assert_grants(&vault, &[b]);
     let q = prepare(&vault);
     assert_eq!((q.key_id, q.vault_id), (p.key_id, p.vault_id));
     assert!(q.revision > p.revision);
-    assert_eq!(unlock(&q.bytes, "two", Some(&known(&q))).1, FINE);
+    let (again, notices) = unlock(&q.bytes, "two", Some(&known(&q)));
+    assert_eq!(notices, FINE);
+    assert_grants(&again, &[b]);
+    assert!(again.changes_to(&backup).is_empty());
 }
 
 fn digest_of(bytes: &[u8], password: &str) -> [u8; 32] {
@@ -782,12 +802,18 @@ fn importing_a_vault_renames_only_what_clashes() {
         attach(db, 0, "f", b"attachment");
         put_grant(db, &a);
     });
-    let (mut other, _) = unlock(&bytes, "one", None);
+    let seen = Known {
+        grants: Some(digest_of(&bytes, "one")),
+        ..known(&p)
+    };
+    let (mut other, notices) = unlock(&bytes, "one", Some(&seen));
+    assert_eq!(notices, FINE);
     let rng = &mut SystemRandom;
     let new = add(&mut other, "new", "x5");
     let trash = add(&mut other, "trash", "x6");
     other.recycle(&trash, NOW, rng).unwrap();
 
+    assert_grants(&other, &[a]);
     let group = vault.import_vault(&other, "匯入", NOW, rng).unwrap();
     assert!(vault.grants().is_empty());
     let entries = vault.entries();
@@ -797,6 +823,10 @@ fn importing_a_vault_renames_only_what_clashes() {
         .find(|e| *e.title == "a" && e.id != a)
         .unwrap();
     assert_eq!(copy.group, group);
+    assert_eq!(
+        vault.attachment(&copy.id, "f").unwrap().as_slice(),
+        b"attachment"
+    );
     assert_eq!(password(&vault, &copy.id), "x2");
     assert_eq!(password(&vault, &new), "x5");
     assert!(entries.iter().any(|e| e.id == new && e.group == group));
@@ -810,6 +840,7 @@ fn importing_a_vault_renames_only_what_clashes() {
     // Twice is fine as well.
     let (mut vault, notices) = unlock(&p.bytes, "one", Some(&known(&p)));
     assert_eq!(notices, FINE);
+    assert_grants(&vault, &[]);
     vault.import_vault(&other, "匯入", NOW, rng).unwrap();
     assert_eq!(vault.entries().len(), 5);
     prepare(&vault);
@@ -972,6 +1003,156 @@ fn many_entries_are_compared_and_restored_in_moments() {
     assert!(vault.changes_to(&other).is_empty());
     vault.restore(&other, NOW).unwrap();
     assert!(start.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn protected_draft_values_and_valid_names_survive() {
+    let vault = create();
+    let rng = &mut SystemRandom;
+    let mut mine = draft(
+        &vault,
+        Vault::new_id(rng).unwrap(),
+        &[
+            ("Password", "p\0x"),
+            ("Notes", "n\u{1}"),
+            ("PIN\u{1}", "a\u{b}"),
+            ("PIN", "b"),
+        ],
+    );
+    mine.fields[1].protected = true;
+    mine.fields[2].protected = true;
+    let bytes = vault.draft_file(&mine, None, NOW, rng).unwrap();
+    let open = vault.open_draft(&bytes, None, RAM, rng).unwrap().draft();
+    for (name, value, protected) in [
+        ("Password", "p\0x", true),
+        ("Notes", "n\u{1}", true),
+        ("PIN_", "a\u{b}", true),
+        ("PIN", "b", false),
+    ] {
+        let field = open.fields.iter().find(|f| f.name == name).unwrap();
+        assert_eq!((field.value.as_str(), field.protected), (value, protected));
+    }
+}
+
+#[test]
+fn restore_keeps_the_current_password_date_even_when_protected_or_missing() {
+    let backup = create();
+    let p = prepare(&backup);
+    for protected in [true, false] {
+        let file = elsewhere(&p.bytes, "one", "one", |db| {
+            let meta = db.root.child_mut("Meta").unwrap();
+            meta.remove_elements(|e| e.name == "MasterKeyChanged");
+            if protected {
+                meta.push(Element::protected(
+                    "MasterKeyChanged",
+                    db.sealer.seal(b"current"),
+                ));
+            }
+        });
+        let (mut current, _) = unlock(&file, "one", None);
+        current.restore(&backup, NOW).unwrap();
+        let db = raw(&prepare(&current).bytes, "one");
+        let changed = db.root.child("Meta").unwrap().child("MasterKeyChanged");
+        if protected {
+            assert_eq!(
+                *db.sealer.open(changed.unwrap().sealed.as_ref().unwrap()),
+                b"current"
+            );
+        } else {
+            assert!(changed.is_none());
+        }
+    }
+}
+
+#[test]
+fn a_restored_version_keeps_its_current_location() {
+    let mut vault = create();
+    let a = add(&mut vault, "old", "v");
+    vault
+        .edit_entry(&a, &[set("Title", "current")], NOW + 1)
+        .unwrap();
+    let file = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+        db.minor_version = 1
+    });
+    let (mut vault, _) = unlock(&file, "one", None);
+    let root = vault.groups()[0].id;
+    let group = vault
+        .add_group(&root, "inside", NOW + 2, &mut SystemRandom)
+        .unwrap();
+    vault.move_to(&a, &group, NOW + 3).unwrap();
+    let location = |v: &Vault| {
+        let mut db = raw(&prepare(v).bytes, "one");
+        let e = top(&mut db).child("Group").unwrap().child("Entry").unwrap();
+        (
+            e.text_of("PreviousParentGroup").unwrap(),
+            e.child("Times")
+                .unwrap()
+                .text_of("LocationChanged")
+                .unwrap(),
+        )
+    };
+    let before = location(&vault);
+    let prior = vault.clone();
+    vault.restore_version(&a, 0, NOW + 4).unwrap();
+    assert_eq!(before, location(&vault));
+    assert_eq!(prior.changes_to(&vault)[0].title.as_str(), "current");
+}
+
+#[test]
+fn importing_deleted_ids_updates_their_references() {
+    let mut vault = create();
+    let id = add(&mut vault, "once", "v1");
+    vault
+        .edit_entry(&id, &[set("Password", "v2")], NOW + 1)
+        .unwrap();
+    let file = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+        let top = top(db);
+        let entry = top.child("Entry").unwrap().text_of("UUID").unwrap();
+        top.set_text("LastTopVisibleEntry", &entry);
+    });
+    let (other, _) = unlock(&file, "one", None);
+    vault.delete(&id, NOW + 2).unwrap();
+    vault
+        .import_vault(&other, "copy", NOW + 3, &mut SystemRandom)
+        .unwrap();
+    assert_ne!(vault.entries()[0].id, id);
+    let mut db = raw(&prepare(&vault).bytes, "one");
+    let group = top(&mut db).child("Group").unwrap();
+    let entry = group.child("Entry").unwrap();
+    assert_eq!(group.text_of("LastTopVisibleEntry"), entry.text_of("UUID"));
+    assert_eq!(
+        entry
+            .child("History")
+            .unwrap()
+            .child("Entry")
+            .unwrap()
+            .text_of("UUID"),
+        entry.text_of("UUID")
+    );
+}
+
+#[test]
+fn imported_csv_values_round_trip_including_line_endings() {
+    let csv = "Group,Title,Username,Password,URL,Notes,TOTP\r\n\"g\r\n0\",\"a\r\n1\",\"u\r\n2\",\"p\r\n3\",\"v\r\n4\",\"n\r\n5\",\"OtPaUtH://totp/\r\n6\"\r\n";
+    let found = import::parse(csv.as_bytes(), None, &Columns::Auto, &[]).unwrap();
+    let mut vault = create();
+    vault
+        .import_rows(&[&found.rows[0]], "copy", NOW, &mut SystemRandom)
+        .unwrap();
+    let (vault, _) = unlock(&prepare(&vault).bytes, "one", None);
+    let id = vault.entries()[0].id;
+    assert_eq!(vault.groups()[2].name, "g\r\n0");
+    for (name, expected) in [
+        ("Title", "a\r\n1"),
+        ("UserName", "u\r\n2"),
+        ("Password", "p\r\n3"),
+        ("URL", "v\r\n4"),
+        ("Notes", "n\r\n5"),
+        ("otp", "OtPaUtH://totp/\r\n6"),
+    ] {
+        assert_eq!(*vault.field(&id, name).unwrap(), expected);
+    }
+    assert!(vault.field(&id, "TOTP Seed").is_none());
 }
 
 #[test]
@@ -1453,6 +1634,7 @@ fn a_csv_file_cannot_ask_for_endless_groups() {
         let made = vault.import_rows(&rows, "in", NOW, &mut SystemRandom);
         assert_eq!(made.err(), Some(Error::TooLarge));
         assert!(vault.entries().is_empty());
+        assert_eq!(vault.groups().len(), 1);
     }
     let fits = rows(&["a/".repeat(32)]);
     let rows: Vec<_> = fits.rows.iter().collect();

@@ -86,6 +86,29 @@ fn saved(desk: &mut Desk, session: &mut Session, changed: &Vault) {
     assert!(matches!(after, After::Done(again) if again.is_empty()));
 }
 
+#[test]
+fn a_view_or_stale_revision_cannot_start_a_save() {
+    let d = disk();
+    let (mut desk, mut session, _) = start(&d);
+    let old = session.vault().clone();
+    let mut view = session.view();
+    assert!(view.begin_save(&old, w!()).is_err());
+    saved(&mut desk, &mut session, &old);
+    assert!(matches!(
+        session.begin_save(&old, w!()),
+        Err(Error::NotInPlace)
+    ));
+}
+
+#[test]
+fn unreadable_backup_is_not_an_empty_vault() {
+    let d = disk();
+    let s = Store::new(&d, layout());
+    let file = s.backup(&[1; 16], 1, NOW, b"synthetic").unwrap();
+    d.set_closed(&file, true);
+    assert!(desk(&d).look(false).is_err());
+}
+
 /// A saved vault with one entry.
 fn start(d: &FakeDisk) -> (Desk<'_>, Session, Id) {
     let mut desk = desk(d);

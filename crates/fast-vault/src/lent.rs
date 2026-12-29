@@ -1,7 +1,7 @@
 //! What a lane may use only until the vault is locked.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 
 struct Inner<T> {
     value: Mutex<Option<T>>,
@@ -15,9 +15,12 @@ pub struct Lent<T>(Arc<Inner<T>>);
 
 impl<T> Inner<T> {
     fn empty_if_over(&self) {
-        if self.over.load(Ordering::SeqCst)
-            && let Ok(mut value) = self.value.try_lock()
-        {
+        if self.over.load(Ordering::SeqCst) {
+            let mut value = match self.value.try_lock() {
+                Ok(v) => v,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
             *value = None;
         }
     }
@@ -56,15 +59,18 @@ trait TakeBack: Send {
     fn is_over(&self) -> bool;
 }
 
-impl<T: Send> TakeBack for Arc<Inner<T>> {
+// Only the job owns the value. Its completion releases it without
+// waiting for another job to start or for the window to lock.
+impl<T: Send> TakeBack for Weak<Inner<T>> {
     fn take_back(&self) {
-        self.over.store(true, Ordering::SeqCst);
-        self.empty_if_over();
+        if let Some(loan) = self.upgrade() {
+            loan.over.store(true, Ordering::SeqCst);
+            loan.empty_if_over();
+        }
     }
 
     fn is_over(&self) -> bool {
-        // The lane has dropped its half.
-        Arc::strong_count(self) == 1
+        self.strong_count() == 0
     }
 }
 
@@ -79,7 +85,7 @@ impl Loans {
             value: Mutex::new(Some(value)),
             over: AtomicBool::new(false),
         });
-        self.0.push(Box::new(inner.clone()));
+        self.0.push(Box::new(Arc::downgrade(&inner)));
         Lent(inner)
     }
 
@@ -129,6 +135,17 @@ mod tests {
             assert!(told.try_recv().is_err());
         });
         assert!(made.is_none() && !lent.is_wanted());
+        assert!(told.try_recv().is_ok());
+    }
+
+    #[test]
+    fn the_last_use_releases_the_value_without_waiting_for_lock() {
+        let mut loans = Loans::default();
+        let (gone, told) = channel();
+        let lent = loans.lend(Tells(gone));
+        assert_eq!(lent.with(|_| 11), Some(11));
+        drop(lent);
+        assert!(loans.is_empty());
         assert!(told.try_recv().is_ok());
     }
 

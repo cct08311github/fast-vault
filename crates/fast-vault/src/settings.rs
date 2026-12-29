@@ -15,6 +15,7 @@ pub struct Settings {
     /// Seconds a password stays on the clipboard.
     pub clip: u64,
     pub second: Option<PathBuf>,
+    load_error: Option<DiskError>,
 }
 
 const FILE: &str = "settings.txt";
@@ -29,18 +30,37 @@ impl Default for Settings {
             unused: 15,
             clip: 20,
             second: None,
+            load_error: None,
         }
     }
 }
 
 impl Settings {
-    /// The defaults if there is no file that can be read.
+    /// If there is a file we cannot read, keep the vault accessible
+    /// without replacing its settings with defaults.
     pub fn load(disk: &dyn Disk, root: &Path) -> Self {
-        let bytes = disk.read(&root.join(FILE), 64 << 10).unwrap_or_default();
-        Self::read(&String::from_utf8_lossy(&bytes))
+        let error = match disk.read(&root.join(FILE), 64 << 10) {
+            Ok(bytes) => match std::str::from_utf8(&bytes) {
+                Ok(text) => return Self::read(text),
+                Err(_) => DiskError::Other(std::io::ErrorKind::InvalidData),
+            },
+            Err(DiskError::NotFound) => return Self::default(),
+            Err(e) => e,
+        };
+        Self {
+            load_error: Some(error),
+            ..Self::default()
+        }
+    }
+
+    pub fn temporary(&self) -> bool {
+        self.load_error.is_some()
     }
 
     pub fn store(&self, disk: &dyn Disk, root: &Path) -> Result<(), DiskError> {
+        if let Some(e) = self.load_error {
+            return Err(e);
+        }
         let (file, partial) = (root.join(FILE), root.join(format!("{FILE}.partial")));
         disk.create_dir(root)?;
         match disk.remove(&partial) {
@@ -138,6 +158,28 @@ mod tests {
             s.store(&disk, root).unwrap();
             assert_eq!(Settings::load(&disk, root), s);
         }
+    }
+
+    #[test]
+    fn a_transient_error_never_overwrites_the_settings() {
+        let (disk, root) = (vault_store::fake::FakeDisk::new(), Path::new("/r"));
+        let file = root.join(FILE);
+        let saved = Settings {
+            idle: 1,
+            second: Some(std::env::temp_dir().join("second")),
+            ..Settings::default()
+        };
+        saved.store(&disk, root).unwrap();
+        disk.set_closed(&file, true);
+        let mut loaded = Settings::load(&disk, root);
+        assert!(loaded.temporary());
+        disk.set_closed(&file, false);
+        loaded.step_clip(true);
+        assert_eq!(loaded.store(&disk, root), Err(DiskError::Busy));
+        assert_eq!(Settings::load(&disk, root), saved);
+        disk.put(&file, &[255, 254]);
+        assert!(Settings::load(&disk, root).store(&disk, root).is_err());
+        assert_eq!(disk.get(&file).unwrap(), [255, 254]);
     }
 
     #[test]

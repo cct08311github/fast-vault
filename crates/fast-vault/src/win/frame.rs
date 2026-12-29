@@ -406,8 +406,12 @@ impl Frame {
         let secret = self.app.secret_slot().is_some();
         let key = VIRTUAL_KEY(code);
         if secret && (ctrl && key == VK_V || shift && key == VK_INSERT) {
-            if let Some(text) = asks::pasted(self.hwnd) {
-                self.app.paste(&text);
+            if !again {
+                if let Some(text) = asks::pasted(self.hwnd) {
+                    self.app.paste(&text);
+                } else {
+                    self.app.say("無法貼上，請確認剪貼簿有文字再試一次");
+                }
             }
             return true;
         }
@@ -417,6 +421,9 @@ impl Frame {
                 return true;
             }
             let letter = u8::try_from(code).ok().filter(u8::is_ascii_uppercase);
+            if again && letter.is_some() {
+                return true;
+            }
             return letter.is_some_and(|l| self.app.chord(char::from(l), shift));
         }
         let Some(key) = key_of(key) else {
@@ -813,14 +820,19 @@ pub fn create(root: PathBuf) -> Result<HWND> {
         // Secrets are typed into the window itself, without input methods,
         // which may keep what goes through them.
         ImmAssociateContext(hwnd, HIMC::default());
-        // Without these two, only the time that passes locks the vault.
-        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
-        let _ = RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE);
-        let _ = RegisterPowerSettingNotification(
+        // Keep the idle timers active even on a system missing an event source.
+        let session = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        let suspend =
+            RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE);
+        let display = RegisterPowerSettingNotification(
             HANDLE(hwnd.0),
             &GUID_CONSOLE_DISPLAY_STATE,
             DEVICE_NOTIFY_WINDOW_HANDLE,
         );
+        if session.is_err() || suspend.is_err() || display.is_err() {
+            fast_log::error("Window", "LockEvents");
+            super::expose();
+        }
         // Windows 10 before 2004 knows only the older kind, which leaves a
         // black window in pictures.
         if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err()

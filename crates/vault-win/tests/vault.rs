@@ -121,14 +121,25 @@ fn killing_the_program_while_it_saves_loses_nothing() {
             .args(["--exact", "child_that_saves_until_killed", "--nocapture"])
             .env(FOLDER, &root)
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         // A different moment each time.
         std::thread::sleep(Duration::from_millis(150 + round * 37 % 211));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child exited before interruption in round {round}"
+        );
         child.kill().unwrap();
         let out = child.wait_with_output().unwrap();
-        let out = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(!out.contains("panicked"), "{out}");
+        assert!(!out.status.success());
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !errors.contains("panicked"),
+            "child panicked in round {round}"
+        );
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.contains("panicked"), "child panicked in round {round}");
         let said = out
             .lines()
             .filter_map(|l| l.split("saved ").nth(1)?.parse().ok());

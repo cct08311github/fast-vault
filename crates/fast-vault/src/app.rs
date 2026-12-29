@@ -269,6 +269,7 @@ pub struct Editor {
     pub group: Id,
     /// Name, and whether it is protected.
     pub custom: Vec<(String, bool)>,
+    protected: Vec<Slot>,
     /// The draft this comes from.
     draft: Option<String>,
 }
@@ -320,6 +321,7 @@ enum Then {
     Said(&'static str),
     /// Closes the page as well.
     Leave(&'static str),
+    Restore,
     /// Shows the new group, or puts the entry being edited into it.
     Group {
         id: Id,

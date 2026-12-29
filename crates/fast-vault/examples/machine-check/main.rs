@@ -2,6 +2,8 @@
 //! outside: it is not changed and has no door for tests. All data is made up.
 //! See docs/machine-check.md.
 
+#[cfg(any(windows, test))]
+mod checks;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
@@ -57,4 +59,5 @@ fn run() -> Result<i32, String> {
 #[cfg(not(windows))]
 fn main() {
     eprintln!("The checks of a computer run on Windows only.");
+    std::process::exit(2);
 }

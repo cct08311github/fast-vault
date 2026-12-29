@@ -86,6 +86,13 @@ pub(crate) fn new_id(rng: &mut dyn Random) -> Result<Id> {
     Ok(id)
 }
 
+/// Never give a record an id already claimed by another one. Treat a
+/// collision in the generated values as a random source failure.
+pub(crate) fn reserve_id(used: &mut BTreeSet<Id>, rng: &mut dyn Random) -> Result<Id> {
+    let id = new_id(rng)?;
+    used.insert(id).then_some(id).ok_or(Error::Random)
+}
+
 fn is(e: &Element, name: &str) -> bool {
     e.name == name
 }
@@ -299,12 +306,50 @@ impl Database {
         problem
     }
 
+    /// A deletion record also claims its id during an import. Reusing it
+    /// would cause the imported copy to look like the deleted original.
+    pub(crate) fn reserved_ids(&self) -> BTreeSet<Id> {
+        let mut ids = BTreeSet::new();
+        self.visit(&mut |e, _, _| ids.extend(id_of(e, "UUID")));
+        if let Some(deleted) = self
+            .root
+            .child("Root")
+            .and_then(|r| r.child("DeletedObjects"))
+        {
+            ids.extend(deleted.elements().filter_map(|e| id_of(e, "UUID")));
+        }
+        ids
+    }
+
+    /// An explicitly recovered draft brings the original entry back.
+    pub(crate) fn revive(
+        &mut self,
+        group: &Id,
+        id: &Id,
+        edits: &[FieldEdit],
+        now: i64,
+    ) -> Result<()> {
+        if *id == NIL || contains_id(self.top()?, id) {
+            return Err(Error::SelfCheck);
+        }
+        self.add_entry(group, id, edits, now)?;
+        if let Some(deleted) = self
+            .root
+            .child_mut("Root")
+            .and_then(|r| r.child_mut("DeletedObjects"))
+        {
+            deleted.remove_elements(|e| is(e, "DeletedObject") && id_of(e, "UUID") == Some(*id));
+        }
+        Ok(())
+    }
+
     /// Gives every later duplicate a new id, together with its history, and
     /// removes the grants of all entries that shared one.
     pub(crate) fn repair_ids(&mut self, rng: &mut dyn Random) -> Result<()> {
         fn fix(
             e: &mut Element,
             seen: &mut BTreeSet<Id>,
+            reserved: &mut BTreeSet<Id>,
             shared: &mut BTreeSet<Id>,
             rng: &mut dyn Random,
         ) -> Result<()> {
@@ -312,7 +357,7 @@ impl Database {
             let id = id_of(e, "UUID");
             if !id.is_some_and(|id| seen.insert(id)) {
                 shared.extend(id);
-                let id = id_text(&new_id(rng)?);
+                let id = id_text(&reserve_id(reserved, rng)?);
                 e.set_text("UUID", &id);
                 if entry && let Some(history) = e.child_mut("History") {
                     let old = history.elements_mut().filter(|e| is(e, "Entry"));
@@ -322,13 +367,20 @@ impl Database {
             if !entry {
                 let inside = |e: &&mut Element| is(e, "Entry") || is(e, "Group");
                 for child in e.elements_mut().filter(inside) {
-                    fix(child, seen, shared, rng)?;
+                    fix(child, seen, reserved, shared, rng)?;
                 }
             }
             Ok(())
         }
         let mut shared = BTreeSet::new();
-        fix(self.top_mut()?, &mut Default::default(), &mut shared, rng)?;
+        let mut reserved = self.reserved_ids();
+        fix(
+            self.top_mut()?,
+            &mut Default::default(),
+            &mut reserved,
+            &mut shared,
+            rng,
+        )?;
         self.retain_grants(|id| !shared.contains(id))?;
         Ok(())
     }
@@ -444,7 +496,7 @@ impl Database {
         self.entry(entry).map(names).unwrap_or_default()
     }
 
-    fn protects(&self, name: &str) -> Option<bool> {
+    pub(crate) fn protects(&self, name: &str) -> Option<bool> {
         let (_, flag, default) = STANDARD.iter().find(|s| s.0 == name)?;
         let set = self
             .root
@@ -455,12 +507,16 @@ impl Database {
     }
 
     /// Protects the standard fields as `other` does.
-    pub(crate) fn protect_like(&mut self, other: &Self) -> Result<()> {
+    pub(crate) fn protect_like(
+        &mut self,
+        other: &Self,
+        protected: impl Fn(&str) -> bool,
+    ) -> Result<()> {
         let meta = self.meta_mut()?;
         meta.remove_elements(|e| is(e, "MemoryProtection"));
         let mut protection = Element::new("MemoryProtection");
         for (name, flag, _) in STANDARD {
-            let on = other.protects(name) == Some(true);
+            let on = other.protects(name) == Some(true) || protected(name);
             protection.set_text(flag, if on { "True" } else { "False" });
         }
         meta.push(protection);
@@ -654,6 +710,24 @@ impl Database {
         let mut entry = self.versions(id).nth(n).ok_or(Error::NotFound)?.clone();
         let present = self.entry(id).ok_or(Error::NotFound)?;
         entry.set_text("UUID", &id_text(id));
+        // Restoring fields is not a move. Keep the current location metadata,
+        // including the absence of a previous parent in a 4.0 file.
+        entry.remove_elements(|e| is(e, "PreviousParentGroup"));
+        if let Some(parent) = present.child("PreviousParentGroup") {
+            entry.push(parent.clone());
+        }
+        if entry.child("Times").is_none() {
+            entry.push(new_times(now));
+        }
+        if let Some(times) = entry.child_mut("Times") {
+            times.remove_elements(|e| is(e, "LocationChanged"));
+            if let Some(changed) = present
+                .child("Times")
+                .and_then(|t| t.child("LocationChanged"))
+            {
+                times.push(changed.clone());
+            }
+        }
         entry.remove_elements(|e| is(e, "History"));
         if let Some(history) = present.child("History") {
             entry.push(history.clone());
@@ -709,14 +783,7 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) fn add_group(
-        &mut self,
-        parent: &Id,
-        name: &str,
-        now: i64,
-        rng: &mut dyn Random,
-    ) -> Result<Id> {
-        let id = new_id(rng)?;
+    pub(crate) fn add_group(&mut self, parent: &Id, name: &str, now: i64, id: Id) -> Result<Id> {
         find_mut(self.top_mut()?, "Group", parent)
             .ok_or(Error::NotFound)?
             .push(new_group(&id, name, "48", now));
@@ -797,7 +864,7 @@ impl Database {
         let bin = match bin {
             Some(bin) => bin,
             None => {
-                let bin = new_id(rng)?;
+                let bin = reserve_id(&mut self.reserved_ids(), rng)?;
                 let mut group = new_group(&bin, "Recycle Bin", BIN_ICON, now);
                 group.set_text("EnableAutoType", "false");
                 group.set_text("EnableSearching", "false");
@@ -873,11 +940,18 @@ impl Database {
         remove_group(&mut top, bin);
         top.set_text("Name", name);
 
-        let mut used = BTreeSet::new();
-        self.visit(&mut |e, _, _| used.extend(id_of(e, "UUID")));
+        let mut used = self.reserved_ids();
+        let mut incoming = BTreeSet::new();
+        walk(&top, None, None, false, &mut |e, _, _| {
+            incoming.extend(id_of(e, "UUID"))
+        });
+        let conflicts: Vec<_> = incoming.intersection(&used).copied().collect();
+        used.extend(other.reserved_ids());
         let mut renamed = BTreeMap::new();
-        new_ids(&mut top, &used, &mut renamed, rng)?;
-        follow_ids(&mut top, &renamed);
+        for old in conflicts {
+            renamed.insert(old, reserve_id(&mut used, rng)?);
+        }
+        follow_ids(&mut top, &incoming, &renamed, None);
         reseal(&mut top, &other.sealer, &self.sealer);
 
         let mut wanted = BTreeSet::new();
@@ -933,34 +1007,35 @@ fn remove_group(group: &mut Element, id: Option<Id>) {
     }
 }
 
-/// New ids for everything whose id is in `used`.
-fn new_ids(
-    e: &mut Element,
-    used: &BTreeSet<Id>,
-    renamed: &mut BTreeMap<Id, Id>,
-    rng: &mut dyn Random,
-) -> Result<()> {
-    if let Some(old) = id_of(e, "UUID").filter(|id| used.contains(id)) {
-        renamed.insert(old, new_id(rng)?);
-    }
-    for child in e.elements_mut() {
-        if is(child, "Entry") || is(child, "Group") {
-            new_ids(child, used, renamed, rng)?;
-        }
-    }
-    Ok(())
-}
-
 /// Applies the new ids, in the history and in references as well.
-fn follow_ids(e: &mut Element, renamed: &BTreeMap<Id, Id>) {
-    for name in ["UUID", "PreviousParentGroup", "LastTopVisibleEntry"] {
-        if let Some(new) = id_of(e, name).and_then(|old| renamed.get(&old)) {
-            e.set_text(name, &id_text(new));
+fn follow_ids(
+    e: &mut Element,
+    incoming: &BTreeSet<Id>,
+    renamed: &BTreeMap<Id, Id>,
+    owner: Option<Id>,
+) {
+    if let Some(id) = owner.or_else(|| id_of(e, "UUID").and_then(|old| renamed.get(&old).copied()))
+    {
+        e.set_text("UUID", &id_text(&id));
+    }
+    for name in ["PreviousParentGroup", "LastTopVisibleEntry"] {
+        if let Some(old) = id_of(e, name) {
+            if let Some(new) = renamed.get(&old) {
+                e.set_text(name, &id_text(new));
+            } else if !incoming.contains(&old) {
+                // In particular, the recycle bin did not come along.
+                e.set_text(name, &id_text(&NIL));
+            }
         }
     }
+    let owner = id_of(e, "UUID");
     for child in e.elements_mut() {
-        if ["Entry", "Group", "History"].contains(&child.name.as_str()) {
-            follow_ids(child, renamed);
+        if is(child, "History") {
+            for version in child.elements_mut().filter(|c| is(c, "Entry")) {
+                follow_ids(version, incoming, renamed, owner);
+            }
+        } else if is(child, "Entry") || is(child, "Group") {
+            follow_ids(child, incoming, renamed, None);
         }
     }
 }

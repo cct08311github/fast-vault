@@ -136,6 +136,9 @@ fn file(e: &FileError) -> &'static str {
     match e {
         FileError::Disk(DiskError::NotFound) => "找不到檔案或資料夾。",
         FileError::Disk(DiskError::Busy) => "檔案正被其他程式使用，請稍後再試。",
+        FileError::TooLarge | FileError::Disk(DiskError::TooLarge) => {
+            "檔案超過 64 MB，無法讀取或寫入。"
+        }
         FileError::Disk(_) => "磁碟讀寫失敗，請確認空間足夠、權限正常。",
         FileError::Verify => "寫入後讀回的內容不一樣，這顆磁碟可能有問題。",
         FileError::Random => "系統的亂數產生器沒有回應，請重新開機後再試。",

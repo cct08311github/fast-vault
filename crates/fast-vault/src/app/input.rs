@@ -141,6 +141,11 @@ impl App {
         self.busy.is_some()
             || match &self.page {
                 Page::Edit(editor) => self.changed(editor),
+                Page::Group(id) => self.vault().is_some_and(|v| {
+                    v.groups()
+                        .iter()
+                        .any(|g| g.id == *id && g.name.as_str() != self.typed(Slot::GroupName))
+                }),
                 Page::Password { forced } => *forced,
                 Page::Code(code) => code.is_some(),
                 _ => false,
@@ -301,7 +306,8 @@ impl App {
                 self.search();
                 return true;
             }
-            ('S', false) if matches!(self.page, Page::Edit(_) | Page::Group(_)) => Act::Save,
+            ('S', false) if matches!(self.page, Page::Edit(_)) => Act::Save,
+            ('S', false) if matches!(self.page, Page::Group(_)) => Act::RenameGroup,
             ('N', false) => Act::NewEntry,
             ('E', false) => Act::Edit,
             ('B', false) => Act::CopyField(Field::User),
@@ -349,6 +355,9 @@ impl App {
     /// Letters for a secret box. Backspace and Ctrl+Backspace come as such.
     pub fn letter(&mut self, c: char) {
         self.used();
+        if c.is_control() && !matches!(c, '\u{8}' | '\u{7f}') {
+            return;
+        }
         self.retyped();
         let Some(input) = self.secret_slot().and_then(|s| self.inputs.get_mut(&s)) else {
             return;
@@ -357,7 +366,6 @@ impl App {
         match c {
             '\u{8}' => input.text.pop(),
             '\u{7f}' => input.text.clear(),
-            c if c.is_control() => return,
             c => {
                 input.text.push(c.encode_utf8(&mut [0; 4]));
             }
@@ -367,9 +375,7 @@ impl App {
 
     pub fn paste(&mut self, text: &str) {
         self.used();
-        self.retyped();
         if let Some(input) = self.secret_slot().and_then(|s| self.inputs.get_mut(&s)) {
-            input.error = None;
             // One line, as copied from a page or a table. What cannot be typed
             // would not be seen here, and nobody could type it again.
             let text = text.trim_matches(['\r', '\n', '\t']);
@@ -381,6 +387,10 @@ impl App {
             }
             for part in parts() {
                 input.text.push(part);
+            }
+            if long > 0 {
+                input.error = None;
+                self.retyped();
             }
             let cut = parts().count() > 1;
             // It may belong to a password that is in use somewhere.

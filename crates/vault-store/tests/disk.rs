@@ -19,6 +19,16 @@ fn contract(d: &dyn Disk, root: &Path) {
     assert_eq!(d.read(&a, 2), Err(DiskError::TooLarge));
     d.create_new(&b, b"two").unwrap();
     assert_eq!(d.rename(&a, &b), Err(DiskError::AlreadyExists));
+    let one = vault_store::hash(b"one");
+    let two = vault_store::hash(b"two");
+    for (expected, new) in [(None, one), (Some(one), one), (Some(two), two)] {
+        assert_eq!(
+            d.replace_checked(&a, &b, expected, new),
+            Err(DiskError::AlreadyExists)
+        );
+        assert_eq!(d.read(&a, 3).unwrap(), b"one");
+        assert_eq!(d.read(&b, 3).unwrap(), b"two");
+    }
     d.replace(&a, &b).unwrap();
     assert_eq!(d.read(&b, 100).unwrap(), b"one");
     d.rename(&b, &a).unwrap();

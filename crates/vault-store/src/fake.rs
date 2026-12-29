@@ -279,6 +279,11 @@ impl FakeDisk {
         d.meddle = Some((d.ops + n, path.into(), bytes.to_vec()));
     }
 
+    /// Whether a scheduled external write has yet to occur.
+    pub fn put_pending(&self) -> bool {
+        self.lock().meddle.is_some()
+    }
+
     pub fn delete(&self, path: &Path) {
         let mut d = self.lock();
         d.names.remove(path);
@@ -344,6 +349,44 @@ impl FakeDisk {
             dirs: d.dirs.clone(),
             ..Inner::default()
         })))
+    }
+}
+
+impl FakeDisk {
+    fn move_over(
+        &self,
+        from: &Path,
+        to: &Path,
+        check: Option<(Option<crate::Hash>, crate::Hash)>,
+    ) -> Result<(), DiskError> {
+        let mut d = self.lock();
+        d.writable(from)?;
+        d.writable(to)?;
+        d.unoccupied(from)?;
+        d.unoccupied(to)?;
+        let cut = d.step()?;
+        let id = d.lookup(from)?;
+        if let Some((expected, new)) = check {
+            if d.closed.contains(from) || d.closed.contains(to) {
+                return Err(DiskError::Busy);
+            }
+            let digest = |id: usize| crate::hash(&d.nodes[id].current);
+            if digest(id) != new || d.lookup(to).is_ok_and(|i| Some(digest(i)) != expected) {
+                return Err(DiskError::AlreadyExists);
+            }
+        }
+        if cut == Some(CrashMode::Partial) {
+            // The old target is gone, the source is not moved yet.
+            d.names.remove(to);
+            d.durable.remove(to);
+            return Err(dead());
+        }
+        d.names.remove(from);
+        d.names.insert(to.into(), id);
+        d.pending.retain(|c| c.id() != id);
+        d.durable.retain(|p, v| *v != id && p != to);
+        d.durable.insert(to.into(), id);
+        finish(cut)
     }
 }
 
@@ -415,39 +458,28 @@ impl Disk for FakeDisk {
         let mut d = self.lock();
         d.writable(from)?;
         d.writable(to)?;
+        d.unoccupied(from)?;
+        let cut = d.step()?;
         let id = d.lookup(from)?;
         if d.names.contains_key(to) {
             return Err(DiskError::AlreadyExists);
         }
-        d.unoccupied(from)?;
-        let cut = d.step()?;
         d.change(Change::Rename(id, from.into(), to.into()));
         finish(cut)
     }
 
     fn replace(&self, from: &Path, to: &Path) -> Result<(), DiskError> {
-        let mut d = self.lock();
-        d.writable(from)?;
-        d.writable(to)?;
-        let id = d.lookup(from)?;
-        d.unoccupied(from)?;
-        d.unoccupied(to)?;
-        match d.step()? {
-            // Not atomic: the old target is gone, the source is not moved yet.
-            Some(CrashMode::Partial) => {
-                d.names.remove(to);
-                d.durable.remove(to);
-                Err(dead())
-            }
-            cut => {
-                d.names.remove(from);
-                d.names.insert(to.into(), id);
-                d.pending.retain(|c| c.id() != id);
-                d.durable.retain(|p, v| *v != id && p != to);
-                d.durable.insert(to.into(), id);
-                finish(cut)
-            }
-        }
+        self.move_over(from, to, None)
+    }
+
+    fn replace_checked(
+        &self,
+        from: &Path,
+        to: &Path,
+        expected: Option<crate::Hash>,
+        new: crate::Hash,
+    ) -> Result<(), DiskError> {
+        self.move_over(from, to, Some((expected, new)))
     }
 
     fn remove(&self, path: &Path) -> Result<(), DiskError> {

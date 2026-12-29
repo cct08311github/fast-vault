@@ -67,7 +67,10 @@ pub enum FileJob {
         copies: Arc<Vec<Copy>>,
     },
     Create(Lent<Zeroizing<String>>),
-    Save(Box<Cipher>),
+    Save {
+        cipher: Box<Cipher>,
+        restoring: bool,
+    },
     Retry,
     Lock,
     NewPassword(Lent<PasswordWork>),
@@ -143,6 +146,7 @@ pub enum Done {
     Created(Result<Box<Session>>),
     Saved(Report, State),
     Retried(State),
+    SecondRecorded(State),
     NewPassword(Result<(Box<Vault>, Zeroizing<String>)>),
     NewCode(Result<Stored>),
     Code(bool),
@@ -223,8 +227,12 @@ impl<'a> FileLane<'a> {
                 let kdf = KdfParams::calibrated(None, self.memory, world.rng)?;
                 Ok(Box::new(Session::create(password, kdf, world)?))
             })?),
-            FileJob::Save(cipher) => {
-                let report = self.desk.save(&cipher, now);
+            FileJob::Save { cipher, restoring } => {
+                let report = if restoring {
+                    self.desk.save_for_restore(&cipher, now)
+                } else {
+                    self.desk.save(&cipher, now)
+                };
                 self.state.backup_missing = report.warnings.backup_not_updated;
                 Done::Saved(report, self.state())
             }
@@ -288,7 +296,7 @@ impl<'a> FileLane<'a> {
             FileJob::SecondDone => {
                 // If this is not recorded, the older time stays on show.
                 let _ = self.desk.second_done(now);
-                Done::Retried(self.state())
+                Done::SecondRecorded(self.state())
             }
         })
     }
@@ -393,7 +401,7 @@ impl<'a> DraftLane<'a> {
 }
 
 pub fn second(disk: &dyn Disk, layout: Layout, now: i64) -> Done {
-    Done::Second(Files::new(disk, layout).sync_second(now).is_ok())
+    Done::Second(matches!(Files::new(disk, layout).sync_second(now), Ok(0)))
 }
 
 pub fn outside(job: OutsideJob) -> Done {

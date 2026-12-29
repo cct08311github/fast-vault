@@ -217,6 +217,10 @@ impl App {
             // The settings are a text file.
             return self.say("這個資料夾的名稱含有無法記錄的字元，請換一個");
         }
+        if self.layout.second != second {
+            self.state.second_ok = None;
+            self.second.1 |= self.second.0;
+        }
         self.settings.second.clone_from(&second);
         self.layout.second.clone_from(&second);
         self.keep_settings();

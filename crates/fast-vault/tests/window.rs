@@ -241,6 +241,61 @@ fn import_change_and_go_back() {
     s.lock();
     s.unlock(ONE);
     assert_eq!(s.app.lines.0.len(), 2);
+    let v = s.app.vault().unwrap();
+    for (title, name, pass, url) in [
+        ("甲", "u1", "p-Import-1", "https://a.example"),
+        ("乙", "u2", "p-Import-2", ""),
+    ] {
+        let e = v
+            .entries()
+            .into_iter()
+            .find(|e| e.title.as_str() == title)
+            .unwrap();
+        for (field, expected) in [("UserName", name), ("Password", pass), ("URL", url)] {
+            assert_eq!(v.field(&e.id, field).unwrap().as_str(), expected);
+        }
+    }
+}
+
+#[test]
+fn second_copy_mismatch_and_switch_to_an_offline_folder() {
+    use fast_vault::lanes::{Done, second};
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("demo", "test-user", "test-only-a");
+    let other = PathBuf::from("/second");
+    disk.put(&other.join("marker"), b"test marker");
+    let mut active = layout();
+    active.second = Some(other.clone());
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, other.clone());
+    s.settle();
+    assert_eq!(s.app.settings.second, Some(other.clone()));
+    let copy = disk
+        .files()
+        .into_iter()
+        .find(|p| p.starts_with(&other) && p.extension().is_some_and(|e| e == "kdbx"))
+        .unwrap();
+    disk.put(&copy, b"different synthetic copy");
+    let files = vault_store::Files::new(&disk, active.clone());
+    let count = files.sync_second(s.now.secs).unwrap();
+    assert_eq!(count, 1);
+    let lane = matches!(second(&disk, active, s.now.secs), Done::Second(true));
+    let before = s.app.state.second_ok;
+    s.now.secs += 8;
+    s.add("sample", "test-user", "test-only-b");
+    let after = s.app.state.second_ok;
+    assert_eq!(disk.get(&copy).unwrap(), b"different synthetic copy");
+    assert!(!lane && s.app.second_failed);
+    assert_eq!(after, before);
+    s.act(Act::PickSecond);
+    let offline = PathBuf::from("/offline");
+    disk.set_offline(&offline, true);
+    s.app.picked(Browse::Second, offline);
+    s.settle();
+    assert!(s.app.second_failed);
+    assert!(s.app.state.second_ok.is_none());
 }
 
 #[test]
@@ -609,6 +664,12 @@ fn an_attachment_goes_to_the_entry_it_was_picked_for() {
 
     // Nor is one written that was asked for before a lock.
     s.unlock(ONE);
+    let vault = s.app.vault().unwrap();
+    assert_eq!(
+        vault.attachment(&asked, "att.bin").unwrap().as_slice(),
+        b"x"
+    );
+    assert!(vault.attachment(&other, "att.bin").is_none());
     s.app.search();
     while s.app.selected() != Some(asked) {
         s.app.key(Key::Down, false);
@@ -1484,6 +1545,10 @@ fn a_value_with_line_breaks_gets_a_box_of_many_lines() {
     // What the control hands over is taken whole.
     s.fill(Slot::Custom(0), "one\r\ntwo");
     s.click(Act::Save);
+    assert_eq!(saved(&s), "one\r\ntwo");
+    s.lock();
+    s.unlock(ONE);
+    in_list(&mut s, Key::Home);
     assert_eq!(saved(&s), "one\r\ntwo");
 }
 

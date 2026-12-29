@@ -156,6 +156,18 @@ pub fn parts(app: &App) -> Vec<Part> {
             ]),
         ],
     };
+    if app.settings.temporary() {
+        parts.insert(
+            1.min(parts.len()),
+            card(
+                CardKind::Warning,
+                "原本的設定讀不出來",
+                "本次使用預設值，變更不會寫回設定檔。請確認檔案可讀後重新開啟 FastVault。",
+                "",
+                Vec::new(),
+            ),
+        );
+    }
     if !app.drafts_written && !matches!(app.screen, Screen::Main) {
         parts.insert(
             1.min(parts.len()),
@@ -643,7 +655,11 @@ fn drafts(app: &App) -> Vec<Part> {
         let gone: Vec<&str> = now
             .iter()
             .filter(|(name, _)| {
-                !kept(name) && !vault.field(&draft.entry, name).is_none_or(|v| v.is_empty())
+                !kept(name)
+                    && (!["Title", "UserName", "Password", "URL", "Notes"].contains(&name.as_str())
+                        || vault
+                            .field(&draft.entry, name)
+                            .is_some_and(|v| !v.is_empty()))
             })
             .map(|(name, _)| label(name))
             .collect();
@@ -656,8 +672,19 @@ fn drafts(app: &App) -> Vec<Part> {
         }
         let detail = match there {
             None => "還沒有這個項目，套用後會新增。".into(),
-            Some(_) if about.is_empty() => "欄位和現在相同，只有群組不同。".into(),
-            Some(_) => about.join("。"),
+            Some(entry) => {
+                if entry.in_bin {
+                    about.push("目前在回收桶內".into());
+                }
+                if entry.group != draft.group {
+                    about.push("群組和現在不同".into());
+                }
+                if about.is_empty() {
+                    "欄位和現在相同。".into()
+                } else {
+                    about.join("。")
+                }
+            }
         };
         parts.push(card(
             CardKind::Info,
@@ -849,7 +876,7 @@ fn other(
         }
     }
     parts.push(dim(
-        "主密碼與復原碼維持現在的。現在的內容已經在備份裡，還原之後可以反悔。",
+        "主密碼與復原碼維持現在的。還原前會先確認目前的內容已有備份，無法備份時會停止還原。",
     ));
     parts.push(P::Buttons(vec![
         act(Act::Restore, "還原", B::Primary).disabled(changes.is_empty()),
@@ -1074,7 +1101,7 @@ pub fn alerts(app: &App) -> Vec<(Alert, String)> {
     add(
         second && app.second_failed,
         Alert::SecondOld,
-        "第二個備份位置連不上",
+        "第二個備份位置未完整同步，請確認連線和檔案",
     );
     add(!second, Alert::NoSecond, "備份都在同一顆硬碟");
     add(
@@ -1085,7 +1112,7 @@ pub fn alerts(app: &App) -> Vec<(Alert, String)> {
     add(
         app.now.exposed,
         Alert::Exposed,
-        "Windows 沒有完全保護記憶體或畫面",
+        "Windows 的記憶體、畫面保護或鎖定通知不完整",
     );
     all
 }

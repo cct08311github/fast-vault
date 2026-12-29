@@ -29,7 +29,9 @@ impl App {
             }
             Done::DraftsWritten(all) => {
                 self.retrying_drafts = false;
-                self.drafts_written = all;
+                if !self.quitting || !self.drafts_written {
+                    self.drafts_written = all;
+                }
             }
             Done::Settings(ok) => {
                 if !ok {
@@ -37,14 +39,20 @@ impl App {
                 }
             }
             Done::Second(ok) => {
-                self.second_failed = !ok;
+                // A newer save or another destination supersedes this work.
                 if std::mem::take(&mut self.second).1 {
                     self.update_second();
+                } else if self.layout.second.is_some() {
+                    self.second_failed = !ok;
+                    if ok {
+                        self.file(FileJob::SecondDone);
+                        self.check_code();
+                    }
                 }
-                if ok {
-                    self.file(FileJob::SecondDone);
-                    self.check_code();
-                }
+            }
+            Done::SecondRecorded(state) => {
+                // A timestamp update must not start another sync.
+                self.state = state;
             }
             Done::Written(ok) => self.say(match ok {
                 true => "附件已存成檔案，它沒有加密",
@@ -170,8 +178,9 @@ impl App {
             Outcome::Failed(e) => words::error(&Error::Files(e)),
             _ => "保險箱在別處被改過。".into(),
         };
+        let previous = self.problem.take().unwrap_or_default();
         self.problem = Some(format!(
-            "鎖定前最後一次變更沒有存入。{why}編輯中的內容會留成草稿，其他變更請再做一次。"
+            "鎖定前最後一次變更沒有存入。{why}{previous}解鎖後請確認草稿和變更內容。"
         ));
         // Not before the user has seen it.
         self.quitting = false;
@@ -360,8 +369,15 @@ impl App {
         };
         match session.begin_save(&vault, world!(self)) {
             Ok((cipher, next)) => {
+                let restoring = matches!(then, Then::Restore);
                 self.saving = Some(Saving { next, then });
-                self.wait("正在儲存…", FileJob::Save(Box::new(cipher)));
+                self.wait(
+                    "正在儲存…",
+                    FileJob::Save {
+                        cipher: Box::new(cipher),
+                        restoring,
+                    },
+                );
             }
             Err(e) => self.problem = Some(words::error(&e)),
         }
@@ -387,6 +403,7 @@ impl App {
                     _ => match saving.then {
                         Then::Said(words) | Then::Leave(words) => words,
                         Then::Group { .. } => "群組已建立",
+                        Then::Restore => "已還原成那份備份的內容",
                         _ => "已儲存",
                     },
                 };
@@ -396,6 +413,9 @@ impl App {
             Ok(After::NotSaved(e)) => {
                 let why = words::error(&Error::Files(e));
                 self.problem = Some(match self.page {
+                    _ if matches!(saving.then, Then::Restore) => {
+                        format!("還原未完成，請確認備份位置與磁碟狀態。{why}")
+                    }
                     Page::Edit(_) => format!("沒有儲存，內容還在畫面上。{why}"),
                     _ => format!("剛才的變更沒有存入，請再做一次。{why}"),
                 });
@@ -404,10 +424,10 @@ impl App {
                 // An edit goes the way of a lock: into a draft that is
                 // offered again once the changed file is open.
                 self.lock();
-                self.problem = Some(
-                    "保險箱在別處被改過，這次沒有儲存。請重新輸入主密碼；編輯中的內容已存成草稿，解鎖後可以套用。"
-                        .into(),
-                );
+                let detail = self.problem.take().unwrap_or_default();
+                self.problem = Some(format!(
+                    "保險箱在別處被改過，這次沒有儲存。{detail}請重新輸入主密碼，確認草稿和變更內容。"
+                ));
             }
             Err(e) => self.problem = Some(words::error(&e)),
         }
@@ -416,7 +436,7 @@ impl App {
     pub(super) fn then(&mut self, then: Then, in_place: bool) {
         match then {
             Then::Nothing | Then::Said(_) => {}
-            Then::Leave(_) => {
+            Then::Leave(_) | Then::Restore => {
                 let gone = |id: &Id| {
                     let groups = self.vault().map(Vault::groups).unwrap_or_default();
                     groups.iter().any(|g| g.id == *id && g.in_bin)

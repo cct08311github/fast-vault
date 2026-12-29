@@ -66,6 +66,8 @@ jobs:
         run: python tools/licenses.py --check
       - if: env.RELEASE == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - if: env.RELEASE == 'true'
+        run: cargo test --locked -p fast-vault --example machine-check
       - if: env.ONLY_WINDOW == 'false'
         run: cargo test --locked --workspace --no-fail-fast
         env:
@@ -132,9 +134,12 @@ jobs:
           Copy-Item target/release/fast-vault.exe target/trial/FastVault.exe
           Copy-Item (Get-Item target/release/deps/fuzz-*.exe | Select-Object -First 1) target/trial/fuzz.exe
           Copy-Item target/release/examples/machine-check.exe target/trial/machine-check.exe
-          Get-FileHash target/trial/*.exe | ForEach-Object {
+          $hashes = Get-FileHash target/trial/*.exe | ForEach-Object {
             "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)"
-          } | Tee-Object target/trial/sha256.txt
+          }
+          if ($hashes.Count -ne 3) { throw 'Expected three trial executables' }
+          [IO.File]::WriteAllText("$PWD/target/trial/sha256.txt", ($hashes -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+          $hashes
       # Code of a fork must not be offered for download in the name of this repository.
       - if: env.RELEASE == 'true' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -276,8 +281,20 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo test --locked -p vault-core --test programs -- --ignored --test-threads 1
+          $expected = @(
+            'keepassxc_and_we_take_turns'
+            'keepassxc_merges_our_vaults'
+            'we_import_what_keepassxc_exports'
+            'a_file_made_elsewhere_becomes_a_vault'
+            'keepassxc_opens_the_recovery_file_with_the_printed_text'
+            'pykeepass_and_we_take_turns'
+            'a_field_changed_to_plain_or_hidden_stays_so_elsewhere'
+          )
+          cargo test --locked -p vault-core --test programs -- --ignored --test-threads 1 --format pretty --color never | Tee-Object -Variable results
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($name in $expected) {
+            if ($results -cnotcontains "test $name ... ok") { throw "Missing interop result for $name" }
+          }
 
   fuzz-day:
     if: github.event_name == 'workflow_dispatch' && inputs.run == 'fuzz-day'

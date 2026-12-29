@@ -246,23 +246,38 @@ impl<'a> Desk<'a> {
     /// if neither can be read.
     pub fn backups(&self) -> Result<Vec<Copy>> {
         let layout = &self.store.layout;
-        let mut all = self.store.backups(&layout.backups());
-        if let Some(second) = &layout.second
-            && let Ok(more) = self.store.backups(second)
-        {
-            let mut both = all.unwrap_or_default();
-            both.extend(more);
-            all = Ok(both);
-        }
         let mut found: Vec<Copy> = Vec::new();
-        for backup in all? {
-            if let BackupKind::Saved(name) = backup.kind
-                && let (revision, time) = (Some(name.revision), Some(name.time))
-                && let Ok(copy) = self.copy(backup.path, Place::Backup, revision, time)
-                && !found.iter().any(|c| c.hash == copy.hash)
-            {
-                found.push(copy);
+        let mut unreadable = None;
+        for dir in std::iter::once(layout.backups()).chain(layout.second.clone()) {
+            let backups = match self.store.backups(&dir) {
+                Ok(backups) => backups,
+                Err(e) => {
+                    unreadable = Some(Error::Files(e));
+                    continue;
+                }
+            };
+            for backup in backups {
+                let BackupKind::Saved(name) = backup.kind else {
+                    continue;
+                };
+                match self.copy(
+                    backup.path,
+                    Place::Backup,
+                    Some(name.revision),
+                    Some(name.time),
+                ) {
+                    Ok(copy) if !found.iter().any(|c| c.hash == copy.hash) => found.push(copy),
+                    Ok(_) => {}
+                    Err(e) => unreadable = Some(e),
+                }
             }
+        }
+        // An empty result allows the first-run screen. Only offer that
+        // when the locations were actually readable.
+        if found.is_empty()
+            && let Some(e) = unreadable
+        {
+            return Err(e);
         }
         found.sort_by_key(|c| std::cmp::Reverse((c.saved_at, c.revision)));
         Ok(found)
@@ -314,14 +329,15 @@ impl<'a> Desk<'a> {
         password: &str,
         world: &mut World,
     ) -> Result<(usize, Opened)> {
+        let mut unreadable = None;
         for (n, copy) in copies.into_iter().enumerate() {
             match self.open(copy, password, world) {
                 Ok(opened) => return Ok((n, opened)),
                 Err(Error::Vault(VaultError::WrongKeyOrDamaged)) => {}
-                Err(e) => return Err(e),
+                Err(e) => unreadable = Some(e),
             }
         }
-        Err(Error::WrongPassword)
+        Err(unreadable.unwrap_or(Error::WrongPassword))
     }
 
     /// Makes an opened copy the current vault. The other copies in `seen`,
@@ -356,15 +372,19 @@ impl<'a> Desk<'a> {
             && newest.is_some_and(|v| v.hash == version.hash)
             && period == Some(key_id)
             && state.as_ref().is_some_and(|s| s.grants == grants);
-        if recorded {
+        let swap = if recorded {
             self.store.confirm_password(version.hash);
-            self.retry()?;
+            self.retry()?.0
         } else {
             let chosen = files::Copy { version, key_id };
             let done = self
                 .store
                 .resolve(Some(chosen), &others, vault_id, grants, now)?;
             self.refused = done.1.refused;
+            done.0
+        };
+        if swap == Swap::NeedsChoice {
+            return Err(Error::Files(vault_store::Error::NotCovered));
         }
         let main_period = self.store.state().and_then(|s| s.current_key_id);
         Ok(Entered {
@@ -375,7 +395,16 @@ impl<'a> Desk<'a> {
 
     /// Writes what a session prepared. May take long; no key is involved.
     pub fn save(&mut self, cipher: &Cipher, now: i64) -> Report {
-        let report = self.store.save(&Save {
+        self.write(cipher, now, false)
+    }
+
+    /// A restore is only reversible if the previous contents are safe.
+    pub fn save_for_restore(&mut self, cipher: &Cipher, now: i64) -> Report {
+        self.write(cipher, now, true)
+    }
+
+    fn write(&mut self, cipher: &Cipher, now: i64, restoring: bool) -> Report {
+        let save = Save {
             bytes: &cipher.bytes,
             revision: cipher.revision,
             key_id: cipher.key_id,
@@ -384,7 +413,12 @@ impl<'a> Desk<'a> {
             vault_id: cipher.vault_id,
             grants: Some(cipher.grants),
             now,
-        });
+        };
+        let report = if restoring {
+            self.store.save_for_restore(&save)
+        } else {
+            self.store.save(&save)
+        };
         if matches!(report.outcome, Outcome::Saved | Outcome::SavedPendingSwap) {
             self.refused = report.warnings.refused;
         }

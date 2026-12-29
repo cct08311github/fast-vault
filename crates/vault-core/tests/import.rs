@@ -298,6 +298,21 @@ fn characters_xml_cannot_store() {
 }
 
 #[test]
+fn only_an_exact_repeat_is_marked_as_repeated() {
+    let file = b"Group,Title,Username,Password,URL,Notes,TOTP\ng,a,u,p,v,n,s\ng,a,u,q,v,n,s\ng,a,u,p,v,n,t\ng,a,u,p,v,m,s\nh,a,u,p,v,n,s\ng,a,u,p,v,n,s\n";
+    let rows = read(file).rows;
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|r| r.flags.duplicate_in_file));
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.flags.repeated)
+            .map(|r| r.row)
+            .collect::<Vec<_>>(),
+        [7]
+    );
+}
+
+#[test]
 fn duplicates_of_existing_entries() {
     let existing = [("site", "user01", URL)];
     let file = format!("name,url,username,password\nsite,{URL},user01,p\nsite,{URL},user02,p\n");

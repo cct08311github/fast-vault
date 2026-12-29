@@ -18,8 +18,10 @@ use vault_store::files::Outcome as Saved;
 use vault_store::names::{Layout, parse_backup, parse_recovery};
 use vault_win::disk::WinDisk;
 
+use crate::checks::{boots, last_saved, positive, records};
 use crate::driver::*;
 use crate::report::{Outcome, Report};
+use windows::Win32::UI::Shell::FOLDERID_ProgramFiles;
 
 /// The vault here holds only a counter, so this opens nothing of anybody's.
 const PASSWORD: &str = "power-check made up 7Qx2";
@@ -40,7 +42,10 @@ fn append(path: &Path, line: &str) -> Result<(), String> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .custom_flags(FILE_FLAG_WRITE_THROUGH)
+        .custom_flags(
+            FILE_FLAG_WRITE_THROUGH
+                | windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0,
+        )
         .open(path)
         .map_err(kind)?;
     file.write_all(format!("{line}\n").as_bytes())
@@ -48,11 +53,12 @@ fn append(path: &Path, line: &str) -> Result<(), String> {
     file.sync_all().map_err(kind)
 }
 
-/// The lines that were written in full.
-fn lines(path: &Path) -> Vec<String> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let whole = text.rsplit_once('\n').map_or("", |t| t.0);
-    whole.lines().map(str::to_owned).collect()
+fn managed() -> Result<PathBuf, String> {
+    Ok(known_folder(&FOLDERID_ProgramFiles, None)?.join("FastVaultCheck"))
+}
+
+fn read_log(path: &Path) -> Result<String, String> {
+    String::from_utf8(read_plain(path, 64 << 20)?).map_err(|_| "無法讀取完整紀錄".into())
 }
 
 struct Places {
@@ -67,17 +73,29 @@ impl Places {
             Some(dir) => PathBuf::from(dir),
             // Only administrators may write here, and the task runs a program
             // from this folder as SYSTEM.
-            None => PathBuf::from(std::env::var_os("ProgramFiles").ok_or("沒有 ProgramFiles")?)
-                .join("FastVaultCheck"),
+            None => managed()?,
         };
         std::path::absolute(dir).map_err(kind)
     }
 
     fn of(args: &Args) -> Result<Self, String> {
         let dir = Self::dir(args)?;
-        let marker = std::fs::read_to_string(dir.join(MARKER))
-            .map_err(|_| "這裡沒有本程式建立的斷電測試（先執行 power install 或 init）")?;
-        let acks = PathBuf::from(marker.trim());
+        let id = directory_id(&hold_dir(&dir)?)?;
+        let marker = read_log(&dir.join(MARKER))?;
+        let parts = records(&marker)?;
+        let [volume, index, ack, ack_volume, ack_index] = parts.as_slice() else {
+            return Err("無法確認測試標記".into());
+        };
+        let acks = PathBuf::from(ack);
+        let aid = directory_id(&hold_dir(&acks)?)?;
+        if !acks.is_absolute()
+            || volume.parse().ok() != Some(id.0)
+            || index.parse().ok() != Some(id.1)
+            || ack_volume.parse().ok() != Some(aid.0)
+            || ack_index.parse().ok() != Some(aid.1)
+        {
+            return Err("無法確認測試資料夾".into());
+        }
         Ok(Self { dir, acks })
     }
 
@@ -93,13 +111,17 @@ impl Places {
         self.dir.join("results.log")
     }
 
-    fn last_saved(&self) -> u64 {
-        let lines = lines(&self.acks());
-        lines
-            .iter()
-            .filter_map(|l| l.parse().ok())
-            .max()
-            .unwrap_or(0)
+    fn last_saved(&self) -> Result<u64, String> {
+        last_saved(&read_log(&self.acks())?)
+    }
+
+    fn target(&self) -> Result<u64, String> {
+        let text = read_log(&self.dir.join("target"))?;
+        let rows = records(&text)?;
+        match rows.as_slice() {
+            [target] => positive(target),
+            _ => Err("目標次數無效".into()),
+        }
     }
 }
 
@@ -198,7 +220,7 @@ fn open(desk: &mut Desk) -> Result<(Session, u64), String> {
 fn next(session: &Session, count: u64) -> Result<vault_core::vault::Vault, String> {
     let mut vault = session.vault().clone();
     let id = vault.entries().first().ok_or("內容不對")?.id;
-    let text = (count + 1).to_string();
+    let text = count.checked_add(1).ok_or("計數溢位")?.to_string();
     let edit = FieldEdit {
         name: "Password",
         value: Some(&text),
@@ -228,7 +250,7 @@ fn tidy(root: &Path) -> Result<usize, String> {
     if !root.join("vault.kdbx").is_file() || !root.join("state").is_file() {
         return Err("少了正式檔或 state".into());
     }
-    let main = file_hash(&root.join("vault.kdbx"));
+    let main = checked_hash(&root.join("vault.kdbx"))?;
     let (mut count, mut copy_of_main) = (0, false);
     for period in names(&root.join("backups"))? {
         let folder = root.join("backups").join(period);
@@ -240,7 +262,7 @@ fn tidy(root: &Path) -> Result<usize, String> {
                 return Err(format!("備份資料夾有多出的檔：{name}"));
             }
             stored(&folder.join(&name), PASSWORD).map_err(|e| format!("有一份備份{e}"))?;
-            copy_of_main |= file_hash(&folder.join(&name)) == main;
+            copy_of_main |= checked_hash(&folder.join(&name))? == main;
             count += 1;
         }
     }
@@ -252,11 +274,14 @@ fn tidy(root: &Path) -> Result<usize, String> {
 
 /// Whether Windows noted at this boot that it had not been shut down.
 fn was_cut() -> &'static str {
-    let since = ticks() + 120_000;
+    let since = ticks();
     let query = format!(
         "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41) and TimeCreated[timediff(@SystemTime) <= {since}]]]"
     );
-    let asked = Command::new("wevtutil")
+    let Ok(tool) = system_tool("wevtutil.exe") else {
+        return "unknown";
+    };
+    let asked = Command::new(tool)
         .args(["qe", "System", "/c:1", "/f:text"])
         .arg(format!("/q:{query}"))
         .output();
@@ -270,17 +295,14 @@ fn was_cut() -> &'static str {
 }
 
 fn verify_and_save(args: &Args, places: &Places) -> Result<(), String> {
-    if places.dir.join("stopped").exists() {
+    let boot = now().checked_sub(ticks() / 1000).ok_or("開機時間無效")?;
+    let results = places.results();
+    let last = places.last_saved()?;
+    let history = boots(&read_log(&results)?, last)?;
+    if history.failures > 0 {
         return Err("先前已經失敗，保留現場，不再存檔".into());
     }
-    let boot = now() - ticks() / 1000;
-    let results = places.results();
-    // A second run in the same boot says nothing about a power cut.
-    let seen = lines(&results).iter().any(|l| {
-        let at = l.split_whitespace().find_map(|w| w.strip_prefix("boot="));
-        let at: Option<u64> = at.and_then(|a| a.parse().ok());
-        at.is_some_and(|a| a.abs_diff(boot) < 60)
-    });
+    let seen = history.latest.is_some_and(|at| at.abs_diff(boot) < 60);
     let cut = match seen {
         true => "same-boot",
         // The event log starts a little after us.
@@ -291,14 +313,16 @@ fn verify_and_save(args: &Args, places: &Places) -> Result<(), String> {
             was_cut()
         }
     };
-    let said = places.last_saved() + if args.sabotage { 2 } else { 0 };
+    let said = last
+        .checked_add(if args.sabotage { 2 } else { 0 })
+        .ok_or("計數溢位")?;
     let root = places.vault();
     let disk = WinDisk::new(root.clone());
     let mut desk = Desk::new(Store::new(&disk, layout(&root)));
     let mut step = || -> Result<(), String> {
         let (mut session, count) = open(&mut desk)?;
         // The very last save may have finished without being noted.
-        if count != said && count != said + 1 {
+        if count != said && Some(count) != said.checked_add(1) {
             return Err(format!("內容是第 {count} 次，最後回報存好的是第 {said} 次"));
         }
         let vault = next(&session, count)?;
@@ -316,7 +340,7 @@ fn verify_and_save(args: &Args, places: &Places) -> Result<(), String> {
             &format!("boot={boot} cut={cut} PASS count={count} backups={backups}"),
         )?;
         println!("開機後檢查通過，繼續存檔直到斷電。");
-        let seconds: Option<u64> = args.get("seconds").and_then(|s| s.parse().ok());
+        let seconds = args.get("seconds").map(positive).transpose()?;
         let start = Instant::now();
         while seconds.is_none_or(|s| start.elapsed().as_secs() < s) {
             let vault = next(&session, count)?;
@@ -337,84 +361,92 @@ fn verify_and_save(args: &Args, places: &Places) -> Result<(), String> {
     };
     let done = step();
     if let Err(why) = &done {
-        append(&results, &format!("boot={boot} cut={cut} FAIL {why}"))?;
-        append(&places.dir.join("stopped"), why)?;
+        println!("FAIL {why}");
+        append(&results, &format!("boot={boot} cut={cut} FAIL"))?;
     }
     done
 }
 
 fn schtasks(args: &[&str]) -> bool {
-    let done = Command::new("schtasks").args(args).output();
+    let Ok(tool) = system_tool("schtasks.exe") else {
+        return false;
+    };
+    let done = Command::new(tool).args(args).output();
     done.is_ok_and(|o| o.status.success())
 }
 
 fn create(args: &Args) -> Result<Places, String> {
     let dir = Places::dir(args)?;
-    if dir.exists() {
-        return Err("資料夾已經存在；先執行 power remove，或換一個 --dir".into());
+    let target = positive(args.get("target").unwrap_or("20"))?;
+    if dir.try_exists().map_err(kind)? {
+        return Err("資料夾已經存在，請先確認是否為先前的測試資料".into());
     }
     let acks = match args.get("ack-dir") {
         Some(a) => std::path::absolute(a).map_err(kind)?,
         None => dir.clone(),
     };
-    std::fs::create_dir_all(&dir).map_err(kind)?;
-    std::fs::create_dir_all(&acks).map_err(kind)?;
-    let places = Places { dir, acks };
-    if places.acks().exists() {
-        return Err("--ack-dir 裡已經有 saved.log".into());
-    }
-    let marker = places.acks.to_str().ok_or("資料夾名稱無法記錄")?;
-    append(&places.dir.join(MARKER), marker)?;
-    let target = args.get("target").unwrap_or("20");
-    append(&places.dir.join("target"), target)?;
-    Ok(places)
+    std::fs::create_dir(&dir).map_err(kind)?;
+    let id = directory_id(&hold_dir(&dir)?)?;
+    let acks = if acks == dir {
+        dir.clone()
+    } else {
+        std::fs::create_dir_all(&acks).map_err(kind)?;
+        let _base = hold_dir(&acks)?;
+        let dedicated = acks.join(made_up("FastVaultCheck"));
+        std::fs::create_dir(&dedicated).map_err(kind)?;
+        dedicated
+    };
+    let aid = directory_id(&hold_dir(&acks)?)?;
+    let path = acks
+        .to_str()
+        .filter(|s| !s.contains(['\r', '\n']))
+        .ok_or("資料夾名稱無法記錄")?;
+    append(
+        &dir.join(MARKER),
+        &format!("{}\n{}\n{path}\n{}\n{}", id.0, id.1, aid.0, aid.1),
+    )?;
+    append(&dir.join("target"), &target.to_string())?;
+    std::fs::File::create_new(dir.join("results.log")).map_err(kind)?;
+    Ok(Places { dir, acks })
 }
 
 fn remove(places: &Places) -> Result<(), String> {
-    let _ = schtasks(&["/End", "/TN", TASK]);
-    let task = !schtasks(&["/Query", "/TN", TASK]) || schtasks(&["/Delete", "/TN", TASK, "/F"]);
-    let _ = std::fs::remove_file(places.acks());
-    let gone = wait(20, || {
-        let _ = std::fs::remove_dir_all(&places.dir);
-        !places.dir.exists()
-    });
-    match task && gone {
-        true => Ok(()),
-        false => Err("沒有清乾淨：請以系統管理員執行，並確認排程與資料夾".into()),
+    if places.dir.join("installed").try_exists().map_err(kind)? {
+        if places.dir != managed()?
+            || read_log(&places.dir.join("installed"))? != format!("{TASK}\n")
+        {
+            return Err("無法確認開機工作".into());
+        }
+        let _ = schtasks(&["/End", "/TN", TASK]);
+        if !schtasks(&["/Delete", "/TN", TASK, "/F"]) {
+            return Err("無法移除開機工作，保留測試資料".into());
+        }
+        std::fs::remove_file(places.dir.join("installed")).map_err(kind)?;
     }
+    if places.acks != places.dir {
+        std::fs::remove_file(places.acks()).map_err(kind)?;
+        std::fs::remove_dir(&places.acks).map_err(kind)?;
+    }
+    std::fs::remove_dir_all(&places.dir).map_err(kind)
 }
 
 fn status(args: &Args, places: &Places) -> Result<i32, String> {
-    let results = lines(&places.results());
     let mut report = Report::new("power");
-    let count = |word: &str| {
-        let with = |l: &&String| l.split_whitespace().any(|w| w == word);
-        results.iter().filter(with).count()
-    };
-    let cuts = results
-        .iter()
-        .filter(|l| l.contains(" cut=yes PASS"))
-        .count();
-    let target: usize = lines(&places.dir.join("target"))
-        .first()
-        .and_then(|t| t.parse().ok())
-        .unwrap_or(20);
-    report.fact("開機後檢查次數", results.len());
-    report.fact("其中 Windows 記為非正常關機且通過", cuts);
-    report.fact("非正常關機與否不明", count("cut=unknown"));
-    report.fact("最後回報存好的次數", places.last_saved());
-    report.fact(
-        "成功紀錄的磁碟",
-        if places.acks == places.dir {
-            "同一顆"
-        } else {
-            "另一個資料夾"
-        },
-    );
-    for line in results.iter().filter(|l| l.contains(" FAIL ")) {
-        report.fact("失敗", line);
+    let stopped = places.dir.join("stopped").try_exists().map_err(kind)?;
+    if stopped {
+        report.check(Outcome::Fail, "斷電測試已停止", "保留現場核對");
+        return report.finish(&args.out()?);
     }
-    let fails = count("FAIL");
+    let text = read_log(&places.results())?;
+    let last = places.last_saved()?;
+    let history = boots(&text, last)?;
+    let target = places.target()?;
+    let cuts = history.cuts;
+    let fails = history.failures;
+    report.fact("開機後檢查次數", history.total);
+    report.fact("其中 Windows 記為非正常關機且通過", cuts);
+    report.fact("非正常關機與否不明", history.unknown);
+    report.fact("最後回報存好的次數", last);
     report.check(
         Outcome::of(fails == 0),
         "沒有任何一次檢查失敗",
@@ -436,6 +468,12 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
     if !matches!(what, "init" | "install" | "loop" | "status" | "remove") {
         return Err("power 後面要接 init、install、loop、status 或 remove".into());
     }
+    if args.get("seconds").is_some() && what != "loop"
+        || args.get("target").is_some() && !matches!(what, "install" | "init")
+    {
+        return Err("目標或時間參數不適用".into());
+    }
+    args.get("seconds").map(positive).transpose()?;
     if !keep_keys_with(vault_win::memory::keep) {
         return Err("無法保護金鑰".into());
     }
@@ -445,7 +483,11 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
             Ok(0)
         }
         "install" => {
+            if Places::dir(args)? != managed()? || !elevated() {
+                return Err("開機工作必須由管理員安裝在指定的 Program Files 測試資料夾".into());
+            }
             let places = create(args)?;
+            let _dir = hold_dir(&places.dir)?;
             let exe = places.dir.join("machine-check.exe");
             let installed = init(&places).and_then(|()| {
                 // A copy of our own, which stays where the task expects it.
@@ -457,28 +499,37 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
                     places.dir.display()
                 );
                 let made = schtasks(&[
-                    "/Create", "/TN", TASK, "/TR", &run, "/SC", "ONSTART", "/RU", "SYSTEM", "/F",
+                    "/Create", "/TN", TASK, "/TR", &run, "/SC", "ONSTART", "/RU", "SYSTEM",
                 ]);
                 // The task keeps the default time limit of three days; each boot starts it anew.
                 match made {
-                    true => Ok(()),
+                    true => append(&places.dir.join("installed"), TASK),
                     false => Err("建不了開機排程，請以系統管理員執行".into()),
                 }
             });
-            if installed.is_err() {
-                let _ = remove(&places);
-            }
             installed?;
             println!("已安裝開機工作。重新開機一次即開始；之後反覆斷電，用 power status 看結果。");
             Ok(0)
         }
-        "loop" => match verify_and_save(args, &Places::of(args)?) {
-            Ok(()) => Ok(0),
-            Err(why) => {
-                println!("FAIL {why}");
-                Ok(1)
+        "loop" => {
+            let places = Places::of(args)?;
+            let stopped = places.dir.join("stopped");
+            if stopped.try_exists().map_err(kind)? {
+                println!("FAIL 先前已經失敗，保留現場");
+                return Ok(1);
             }
-        },
+            places.target()?;
+            match verify_and_save(args, &places) {
+                Ok(()) => Ok(0),
+                Err(why) => {
+                    println!("FAIL {why}");
+                    if append(&stopped, "FAIL").is_err() {
+                        println!("無法寫入停止記錄，請保留現場核對");
+                    }
+                    Ok(1)
+                }
+            }
+        }
         "status" => status(args, &Places::of(args)?),
         _ => {
             remove(&Places::of(args)?)?;

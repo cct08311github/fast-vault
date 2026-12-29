@@ -554,9 +554,7 @@ impl App {
             vault: Some(other), ..
         } = &page
         {
-            self.change(Then::Leave("已還原成那份備份的內容"), |v, _| {
-                v.restore(other, now)
-            });
+            self.change(Then::Restore, |v, _| v.restore(other, now));
         }
         // It stays until the save is done.
         self.page = page;
@@ -609,6 +607,7 @@ impl App {
             group: draft.group,
             custom: custom(names.collect()),
             draft: Some(name),
+            protected: Vec::new(),
         };
         self.edit(editor, draft.fields);
     }

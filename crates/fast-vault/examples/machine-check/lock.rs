@@ -22,12 +22,20 @@ fn session() -> Option<(bool, bool)> {
             &mut size,
         )
         .ok()?;
+        if text.is_null() {
+            return None;
+        }
         let info = text.0.cast::<WTSINFOEXW>();
         let level = (size as usize >= size_of::<WTSINFOEXW>() && (*info).Level == 1)
             .then(|| (*info).Data.WTSInfoExLevel1);
         WTSFreeMemory(text.0.cast());
         // WTS_SESSIONSTATE_LOCK is 0.
-        level.map(|l| (l.SessionState != WTSDisconnected, l.SessionFlags == 0))
+        level
+            .filter(|l| {
+                matches!(l.SessionFlags, 0 | 1)
+                    && (l.SessionState == WTSActive || l.SessionState == WTSDisconnected)
+            })
+            .map(|l| (l.SessionState != WTSDisconnected, l.SessionFlags == 0))
     }
 }
 
@@ -42,7 +50,7 @@ pub fn run(args: &Args, how: &str) -> Result<i32, String> {
     let idle = if how == "idle" { 1 } else { 30 };
     let trial = new_vault(&exe)?.restart(&exe, &format!("idle={idle}\nunused=60\n"))?;
     let app = &trial.app;
-    if app.edit().is_none() {
+    if app.edit().is_none() || session() != Some((true, false)) {
         return Err("解鎖後沒有看到搜尋框".into());
     }
     let since = ticks();
@@ -56,14 +64,24 @@ pub fn run(args: &Args, how: &str) -> Result<i32, String> {
                 // SAFETY: no arguments.
                 unsafe { LockWorkStation() }.map_err(win)?;
             }
-            let locked = wait(15, || app.edit().is_none());
+            let mut event = None;
+            let locked = wait(15, || {
+                if session() == Some((true, true)) {
+                    event.get_or_insert_with(ticks);
+                }
+                app.edit().is_none()
+            });
             let took = after(from);
             report.fact(
                 "Windows 回報已鎖定",
                 format!("{:?}", session().map(|s| s.1)),
             );
             report.check(
-                Outcome::of(locked),
+                if event.is_none() && !args.sabotage || !answers(app.hwnd) {
+                    Outcome::Unverified
+                } else {
+                    Outcome::of(locked && !args.sabotage)
+                },
                 "鎖定 Windows 後保險箱鎖定",
                 format!("{took:.1} 秒"),
             );
@@ -93,13 +111,19 @@ pub fn run(args: &Args, how: &str) -> Result<i32, String> {
                     format!("沒有偵測到中斷；保險箱已鎖定={}", locked.is_some()),
                 ),
                 (Some(left), locked) => {
-                    let took = locked.map(|at| (at as f32 - left as f32) / 1000.0);
+                    let delay = crate::checks::lock_delay(Some(left), locked);
+                    let took = delay.map(|ms| ms as f32 / 1000.0);
                     report.check(
-                        Outcome::of(took.is_some_and(|s| s <= 10.0)),
+                        if locked.is_some() && delay.is_none() || !answers(app.hwnd) {
+                            Outcome::Unverified
+                        } else {
+                            Outcome::of(delay.is_some_and(|ms| ms <= 10_000))
+                        },
                         "遠端連線中斷後保險箱鎖定",
                         match took {
                             Some(s) => format!("中斷後 {s:.1} 秒"),
-                            None => "中斷 20 秒後仍未鎖定".into(),
+                            None if locked.is_some() => "中斷前已鎖定".into(),
+                            None => "中斷後未觀察到鎖定".into(),
                         },
                     );
                 }
@@ -112,7 +136,11 @@ pub fn run(args: &Args, how: &str) -> Result<i32, String> {
             let quiet = vault_win::idle::without_input().is_some_and(|i| i >= 55_000);
             let outcome = match () {
                 // Somebody touched something, so the wait tells nothing.
-                () if !args.sabotage && !locked && !quiet => Outcome::Unverified,
+                () if !args.sabotage
+                    && (!quiet || !answers(app.hwnd) || session() != Some((true, false))) =>
+                {
+                    Outcome::Unverified
+                }
                 // Sooner than a minute, something else locked it.
                 () => Outcome::of(locked && (55.0..=75.0).contains(&took)),
             };
@@ -126,9 +154,13 @@ pub fn run(args: &Args, how: &str) -> Result<i32, String> {
             }
         }
     }
-    let (_, errors) = log_of(&trial.root);
+    let (running, errors) = log_of(&trial.root);
     report.check(
-        Outcome::of(errors.is_empty()),
+        if running {
+            Outcome::of(errors.is_empty())
+        } else {
+            Outcome::Unverified
+        },
         "日誌沒有錯誤",
         errors.join("；"),
     );

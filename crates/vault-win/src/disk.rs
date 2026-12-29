@@ -200,20 +200,59 @@ impl WinDisk {
     }
 }
 
-impl Disk for WinDisk {
-    fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
+impl WinDisk {
+    fn read_held(&self, path: &Path, max: u64) -> Result<(File, Vec<u8>), DiskError> {
         let (file, about) = open(path, false, self.is_ours(path)).map_err(|e| told(e))?;
         if about.len() > max {
             return Err(DiskError::TooLarge);
         }
         let mut bytes = Vec::with_capacity(usize::try_from(about.len()).unwrap_or(0));
-        file.take(max.saturating_add(1))
+        (&file)
+            .take(max.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|e| told(e))?;
         if bytes.len() as u64 > max {
             return Err(DiskError::TooLarge);
         }
-        Ok(bytes)
+        Ok((file, bytes))
+    }
+}
+
+impl Disk for WinDisk {
+    fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
+        self.read_held(path, max).map(|(_, bytes)| bytes)
+    }
+
+    fn replace_checked(
+        &self,
+        from: &Path,
+        to: &Path,
+        expected: Option<vault_store::Hash>,
+        new: vault_store::Hash,
+    ) -> Result<(), DiskError> {
+        // Keep the source read-only through the move. MoveFileExW can
+        // refuse to replace an open destination, even with shared delete.
+        // Check that file last and release it immediately before the move.
+        // This is not an atomic comparison against an outside rename.
+        let checked = |path: &Path, wanted: Option<vault_store::Hash>| {
+            let (file, bytes) = self.read_held(path, vault_store::MAX_FILE)?;
+            if Some(vault_store::hash(&bytes)) != wanted {
+                return Err(DiskError::AlreadyExists);
+            }
+            Ok(file)
+        };
+        let _source = checked(from, Some(new)).map_err(|e| match e {
+            DiskError::NotFound => DiskError::AlreadyExists,
+            _ => e,
+        })?;
+        match checked(to, expected) {
+            Ok(target) => {
+                drop(target);
+                self.replace(from, to)
+            }
+            Err(DiskError::NotFound) => self.rename(from, to),
+            Err(e) => Err(e),
+        }
     }
 
     fn create_new(&self, path: &Path, bytes: &[u8]) -> Result<(), DiskError> {

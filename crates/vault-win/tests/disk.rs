@@ -81,6 +81,33 @@ fn nothing_is_replaced_by_accident() {
 }
 
 #[test]
+fn checked_move_matches_both_files_and_never_overwrites_a_new_target() {
+    use vault_store::hash;
+    let (_, root, disk) = place("checked");
+    let (new, main) = (root.join("new"), root.join("main"));
+    disk.create_new(&new, b"new").unwrap();
+    disk.create_new(&main, b"old").unwrap();
+    for (before, after) in [
+        (None, hash(b"new")),
+        (Some(hash(b"other")), hash(b"new")),
+        (Some(hash(b"old")), hash(b"other")),
+    ] {
+        assert_eq!(
+            disk.replace_checked(&new, &main, before, after),
+            Err(DiskError::AlreadyExists)
+        );
+        assert_eq!(disk.read(&main, 4).unwrap(), b"old");
+        assert_eq!(disk.read(&new, 4).unwrap(), b"new");
+    }
+    disk.replace_checked(&new, &main, Some(hash(b"old")), hash(b"new"))
+        .unwrap();
+    assert_eq!(disk.read(&main, 4).unwrap(), b"new");
+    disk.replace_checked(&main, &new, None, hash(b"new"))
+        .unwrap();
+    assert_eq!(disk.read(&new, 4).unwrap(), b"new");
+}
+
+#[test]
 fn a_file_in_use_is_reported_as_such() {
     let (_, root, disk) = place("busy");
     let (new, main) = (root.join("new"), root.join("main"));

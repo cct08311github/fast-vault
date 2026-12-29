@@ -71,10 +71,10 @@ fn partial(path: &Path) -> Result<PathBuf, Error> {
 fn intended(name: &str) -> Option<&str> {
     let name = name.strip_suffix(PARTIAL)?;
     // With or without the random part.
-    Some(
-        name.split_once(".kdbx.")
-            .map_or(name, |(n, _)| &name[..n.len() + 5]),
-    )
+    match name.rsplit_once('.') {
+        Some((base, suffix)) if names::is_random(suffix) => Some(base),
+        _ => Some(name),
+    }
 }
 
 /// What is left of earlier periods.
@@ -154,11 +154,29 @@ impl Files<'_> {
         // name would also keep the second location from ever being cleaned.
         let name = path.file_name().and_then(|n| n.to_str());
         name.is_some_and(|n| {
-            if let Ok(random) = names::random() {
-                let aside = local.join(format!("{n}.damaged-{random}"));
-                let _ = self.disk.rename(&local.join(n), &aside);
+            let original = local.join(n);
+            let aside = match self.read_patiently(&original, MAX_FILE) {
+                Ok(current) if hash(&current) == *wanted => return true,
+                Ok(_) | Err(DiskError::TooLarge) => {
+                    let Ok(random) = names::random() else {
+                        return false;
+                    };
+                    let aside = local.join(format!("{n}.damaged-{random}"));
+                    if self.disk.rename(&original, &aside).is_err() {
+                        return false;
+                    }
+                    Some(aside)
+                }
+                Err(DiskError::NotFound) => None,
+                Err(_) => return false,
+            };
+            if self.put_in_period(key_id, n, &bytes).is_ok() {
+                return true;
             }
-            self.put_in_period(key_id, n, &bytes).is_ok()
+            if let Some(aside) = aside {
+                let _ = self.disk.rename(&aside, &original);
+            }
+            false
         }) || self.write_recovery(key_id, now, &bytes).is_ok()
     }
 
@@ -219,6 +237,18 @@ impl Files<'_> {
                     continue;
                 };
                 for item in items.iter().filter(|i| !i.is_dir) {
+                    // A set-aside recovery still exists. Report it without
+                    // extending deletion to files outside the normal names.
+                    if item
+                        .name
+                        .rsplit_once(".damaged-")
+                        .is_some_and(|(name, suffix)| {
+                            names::is_recovery(name) && names::is_random(suffix)
+                        })
+                    {
+                        *count += 1;
+                        continue;
+                    }
                     // Also what an interrupted write left behind.
                     let ours = kind(intended(&item.name).unwrap_or(&item.name)).is_some();
                     if ours && !(is_past && self.disk.remove(&dir.join(&item.name)).is_ok()) {
@@ -288,6 +318,20 @@ impl Files<'_> {
         }
     }
 
+    fn sync_copy(&self, source: &Path, dir: &Path, copy: &Path) -> Result<bool, Error> {
+        let bytes = self.read_patiently(source, MAX_FILE)?;
+        match self.read_patiently(copy, MAX_FILE) {
+            Ok(there) => Ok(there == bytes),
+            Err(DiskError::TooLarge) => Ok(false),
+            Err(DiskError::NotFound) => {
+                self.disk.create_dir(dir)?;
+                self.write_verified(&partial(copy)?, copy, &bytes)?;
+                Ok(self.read_patiently(copy, MAX_FILE)? == bytes)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Copies what the second location lacks, reading each copy back, then
     /// applies the same retention there. Existing copies are never
     /// overwritten; returns how many differ from the local file.
@@ -299,6 +343,7 @@ impl Files<'_> {
         // into a folder on the local disk.
         self.disk.list(second)?;
         let mut differs = 0;
+        let mut failure = None;
         // Newest verified copy of each folder.
         let mut newest = std::collections::BTreeMap::new();
         // Folders with a bad copy, which is no reason to remove good ones.
@@ -310,25 +355,20 @@ impl Files<'_> {
             ) else {
                 continue;
             };
-            let bytes = match self.read(&backup.path) {
-                // Removed by retention since it was listed.
-                Err(DiskError::NotFound) => continue,
-                other => other?,
-            };
             let dir = second.join(period);
             let copy = dir.join(name);
-            match self.read(&copy) {
-                Ok(there) if there == bytes => {}
-                Ok(_) | Err(DiskError::TooLarge) => {
+            match self.sync_copy(&backup.path, &dir, &copy) {
+                Ok(true) => {}
+                Ok(false) => {
                     differs += 1;
                     bad.insert(dir);
                     continue;
                 }
-                Err(DiskError::NotFound) => {
-                    self.disk.create_dir(&dir)?;
-                    self.write_verified(&partial(&copy)?, &copy, &bytes)?;
+                Err(e) => {
+                    failure.get_or_insert(e);
+                    bad.insert(dir);
+                    continue;
                 }
-                Err(e) => return Err(e.into()),
             }
             if let BackupKind::Saved(b) = backup.kind {
                 let key = (b.time, b.revision);
@@ -342,6 +382,6 @@ impl Files<'_> {
         for (dir, (_, verified)) in newest {
             self.clean(&dir, &verified, now);
         }
-        Ok(differs)
+        failure.map_or(Ok(differs), Err)
     }
 }

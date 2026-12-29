@@ -84,7 +84,11 @@ fn shorter(name: &str) -> String {
 /// Where to write an attachment.
 pub fn save(owner: HWND, name: &str) -> Result<Option<PathBuf>> {
     // Names come from files that anyone may have made.
-    let odd = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
+    let odd = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || r#"\/:*?"<>|"#.contains(c)
+    };
     let name = shorter(&name.replace(odd, "_"));
     let name = HSTRING::from(name.trim_end_matches(['.', ' ']));
     // SAFETY: plain COM calls; the texts outlive them.

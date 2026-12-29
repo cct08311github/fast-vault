@@ -16,7 +16,7 @@ pub(super) fn custom_box(name: &str, protected: bool, value: &str) -> Input {
 }
 
 impl App {
-    pub(super) fn edit(&mut self, editor: Editor, fields: Vec<DraftField>) {
+    pub(super) fn edit(&mut self, mut editor: Editor, fields: Vec<DraftField>) {
         self.drop_inputs();
         let line = |label: &str, hint: &str| Input::new(Kind::Line, label, hint);
         self.put(Slot::Title, line("名稱", "例如：檔案伺服器"));
@@ -34,6 +34,9 @@ impl App {
             let field = fields.iter().find(|f| f.name == name);
             if let (Some(field), Some(input)) = (field, self.inputs.get_mut(&slot)) {
                 input.text.set(&field.value);
+                if field.protected {
+                    editor.protected.push(slot);
+                }
             }
         }
         self.page = Page::Edit(editor);
@@ -62,6 +65,7 @@ impl App {
             is_new: false,
             group: group.group,
             custom: custom(names),
+            protected: Vec::new(),
             draft: None,
         };
         self.edit(editor, fields);
@@ -83,6 +87,7 @@ impl App {
             is_new: true,
             group,
             custom: Vec::new(),
+            protected: Vec::new(),
             draft: None,
         };
         self.edit(editor, Vec::new());
@@ -94,9 +99,13 @@ impl App {
             value: self.secret(slot),
             protected,
         };
-        let standard = STANDARD
-            .iter()
-            .map(|(name, slot)| field(name, *slot, *slot == Slot::Secret));
+        let standard = STANDARD.iter().map(|(name, slot)| {
+            field(
+                name,
+                *slot,
+                *slot == Slot::Secret || editor.protected.contains(slot),
+            )
+        });
         let custom = editor.custom.iter().enumerate();
         let custom = custom.map(|(n, (name, p))| field(name, Slot::Custom(n), *p));
         Draft {

@@ -155,6 +155,7 @@ impl<'a> Stage<'a> {
         }
         let button = self.app.form.button(act);
         let button = button.unwrap_or_else(|| panic!("no button for {act:?}"));
+        assert!(self.app.form.sees(button.rect), "{act:?} is out of view");
         assert!(!button.disabled, "{act:?} is disabled");
         let r = button.rect;
         self.click_at(r.x + r.w / 2.0, r.y + r.h / 2.0);

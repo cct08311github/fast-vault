@@ -33,6 +33,30 @@ pub trait Disk: Sync {
     fn rename(&self, from: &Path, to: &Path) -> Result<(), DiskError>;
     /// Moves `from` over `to`; durable once it returns `Ok`.
     fn replace(&self, from: &Path, to: &Path) -> Result<(), DiskError>;
+    /// Put a verified waiting file in place. `AlreadyExists` means one of
+    /// the copies no longer matches. A missing target may be filled but never
+    /// overwritten if it appears in the meantime. Platforms with file sharing
+    /// controls should keep the checked files open through the move.
+    fn replace_checked(
+        &self,
+        from: &Path,
+        to: &Path,
+        expected: Option<crate::Hash>,
+        new: crate::Hash,
+    ) -> Result<(), DiskError> {
+        if crate::hash(&self.read(from, crate::MAX_FILE)?) != new {
+            return Err(DiskError::AlreadyExists);
+        }
+        match self.read(to, crate::MAX_FILE) {
+            Ok(bytes) if Some(crate::hash(&bytes)) == expected => self.replace(from, to),
+            Ok(_) => Err(DiskError::AlreadyExists),
+            Err(DiskError::NotFound) => {
+                self.rename(from, to)?;
+                self.sync(to)
+            }
+            Err(e) => Err(e),
+        }
+    }
     fn remove(&self, path: &Path) -> Result<(), DiskError>;
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError>;
     /// Creates the folder and its parents; `Ok` if it already exists.
