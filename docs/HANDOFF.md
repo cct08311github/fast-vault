@@ -1,6 +1,6 @@
 # FastVault 交接
 
-**接力棒：** 可接手，上棒 Claude，2026-12-30 01:40（台灣時間），分支 `codex/14-vault-review`，[Issue #14](https://github.com/cct08311github/fast-vault/issues/14)。如果是在 `claude/project-thread-15mdqj` 讀到這一行，代表還沒併回，仍由 Claude 進行中。
+**接力棒：** 進行中：Codex，2026-12-30 01:45（台灣時間），分支 `codex/14-vault-review`，[Issue #14](https://github.com/cct08311github/fast-vault/issues/14)。
 
 **審查規則已更新（使用者 2026-12-29）：** 最多三輪，只剩低風險時列清單一次決定，合併和發佈前先問。見 [AGENTS.md](../AGENTS.md) 的「審查與交付」。
 
