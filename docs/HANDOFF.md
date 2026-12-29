@@ -1,10 +1,10 @@
 # FastVault 交接
 
-**接力棒：** 進行中，Claude，2026-12-28 20:00（台灣時間），分支 claude/project-thread-k8er2o，正在準備發佈 1.0.0。工作分支：claude/project-thread-o4c3qq。
+**接力棒：** 進行中：Codex，2026-12-29 08:02（台灣時間），分支 `codex/13-fast-common-windows`。[Issue #13](https://github.com/cct08311github/fast-vault/issues/13) 等待 fast-common 審查通過並定案。換版後，在同一提交執行 Windows 完整檢查與 KeePassXC 互通測試。
 
 **主線這一版尚未完成全版審查（2026-12-28）：** 使用者決定這一次先合併到 `main`、之後補審，不是審查通過。**不可從這一版發佈**；發佈前要用 `ai-review` 補審全部程式碼（含安全），並修正屬實的意見。本檔其他地方寫的合併順序與收據條件，這一次不適用，之後的合併照舊。繼續開發時從 `main` 開新分支；下面提到的舊分支可能已刪除，內容都在 `main`。
 
-最後更新：2026-12-28，Claude。
+最後更新：2026-12-29，Codex 接手。以下為 2026-12-28 的交接紀錄，檢查與審查結果僅適用於所列版本。
 
 ## 現況
 

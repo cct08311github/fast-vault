@@ -6,9 +6,9 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 
 離線密碼保險箱，採用公開的 KDBX 4 格式。Rust，在 `crates/` 下分五層：`vault-core`（格式與加密，不碰檔案）、`vault-store`（存檔與備份，不碰金鑰）、`vault-flow`（把前兩者接成流程）、`vault-win`（檔案權限、程序與剪貼簿的 Windows 部分）、`fast-vault`（視窗；`src/win` 以外都能在 Linux 測試）。設計的唯一版本是工作分支的 `docs/design.md`（第 5 版），程式進度是 `docs/progress.md`。
 
-**主責：** Claude
+**主責：** Codex
 
-**工作分支：** claude/project-thread-o4c3qq（草稿 PR 1，目標 main）
+**工作分支：** `codex/13-fast-common-windows`（[Issue #13](https://github.com/cct08311github/fast-vault/issues/13)，目標 `main`）
 
 **現況與下一步：** [docs/HANDOFF.md](docs/HANDOFF.md)
 
