@@ -3,7 +3,7 @@
 use vault_core::error::Error;
 use vault_core::grant;
 use vault_core::import::{self, Columns};
-use vault_core::kdbx::{Binary, Database, Locked};
+use vault_core::kdbx::{Binary, Cipher, Database, Locked};
 use vault_core::kdf::{Argon2Variant, Argon2Version, CompositeKey, KdfParams};
 use vault_core::meta::{Id, Recovery};
 use vault_core::random::SystemRandom;
@@ -638,6 +638,88 @@ fn the_recovery_file_opens_with_the_printed_text_only() {
     assert_eq!(db.key_id(), Some(vault.key_id().unwrap()));
     assert!(db.kdf != raw(&prepare(&vault).bytes, "one").kdf);
     assert_eq!(db.entries().len(), 1);
+}
+
+#[test]
+fn new_files_are_aes256() {
+    let mut vault = create();
+    let id = add(&mut vault, "a", "x1");
+    let rng = &mut SystemRandom;
+    assert!(raw(&prepare(&vault).bytes, "one").cipher == Cipher::Aes256);
+
+    let code = recovery_code::generate(rng).unwrap();
+    let recovery = vault.recovery_file("one", &code, RAM, NOW, rng).unwrap();
+    assert!(raw(&recovery, &code).cipher == Cipher::Aes256);
+
+    let mine = draft(&vault, id, &[("Title", "a"), ("Password", "x2")]);
+    let bytes = vault.draft_file(&mine, None, NOW, rng).unwrap();
+    assert!(raw(&bytes, "one").cipher == Cipher::Aes256);
+}
+
+#[test]
+fn an_existing_chacha20_vault_stays_chacha20() {
+    let mut vault = create();
+    let id = add(&mut vault, "a", "x1");
+    let bytes = elsewhere(&prepare(&vault).bytes, "one", "one", |db| {
+        db.cipher = Cipher::ChaCha20
+    });
+
+    let (mut vault, _) = unlock(&bytes, "one", None);
+    let other = add(&mut vault, "b", "x2");
+    let saved = prepare(&vault);
+    assert!(raw(&saved.bytes, "one").cipher == Cipher::ChaCha20);
+    let (again, _) = unlock(&saved.bytes, "one", Some(&known(&saved)));
+    assert_eq!(password(&again, &id), "x1");
+    assert_eq!(password(&again, &other), "x2");
+    assert_eq!(again.entries().len(), 2);
+}
+
+#[test]
+fn both_ciphers_work_side_by_side() {
+    let chacha = |bytes: &[u8]| elsewhere(bytes, "one", "one", |db| db.cipher = Cipher::ChaCha20);
+    let mut vault = create();
+    let id = add(&mut vault, "a", "x1");
+    let old = chacha(&prepare(&vault).bytes);
+    let rng = &mut SystemRandom;
+
+    // A ChaCha20 vault writes AES-256 drafts and reads them back.
+    let (mut old_vault, _) = unlock(&old, "one", None);
+    let mine = draft(&old_vault, id, &[("Title", "a"), ("Password", "x2")]);
+    let bytes = old_vault.draft_file(&mine, None, NOW, rng).unwrap();
+    assert!(raw(&bytes, "one").cipher == Cipher::Aes256);
+    let open = old_vault.open_draft(&bytes, None, RAM, rng).unwrap();
+    old_vault.apply_draft(&open.draft(), NOW).unwrap();
+    assert_eq!(password(&old_vault, &id), "x2");
+
+    // An AES-256 vault reads a ChaCha20 draft.
+    let mine = draft(&vault, id, &[("Title", "a"), ("Password", "x3")]);
+    let bytes = vault.draft_file(&mine, None, NOW, rng).unwrap();
+    let file = Locked::parse(&bytes).unwrap();
+    let key = file.kdf().derive(&pw("one"), RAM).unwrap();
+    let mut db = file.open(&key, rng).unwrap();
+    db.cipher = Cipher::ChaCha20;
+    let bytes = db.write(&key, rng).unwrap();
+    assert!(raw(&bytes, "one").cipher == Cipher::ChaCha20);
+    let open = vault.open_draft(&bytes, None, RAM, rng).unwrap();
+    vault.apply_draft(&open.draft(), NOW).unwrap();
+    assert_eq!(password(&vault, &id), "x3");
+
+    // A new password keeps ChaCha20.
+    old_vault
+        .change_password(&pw("two"), kdf(2), RAM, NOW, rng)
+        .unwrap();
+    let saved = prepare(&old_vault);
+    assert!(raw(&saved.bytes, "two").cipher == Cipher::ChaCha20);
+    let (again, _) = unlock(&saved.bytes, "two", Some(&known(&saved)));
+    assert_eq!(password(&again, &id), "x2");
+
+    // Restoring a ChaCha20 version keeps the present AES-256.
+    let (backup, _) = unlock(&old, "one", None);
+    vault.restore(&backup, NOW).unwrap();
+    let saved = prepare(&vault);
+    assert!(raw(&saved.bytes, "one").cipher == Cipher::Aes256);
+    let (again, _) = unlock(&saved.bytes, "one", Some(&known(&saved)));
+    assert_eq!(password(&again, &id), "x1");
 }
 
 fn draft(vault: &Vault, entry: Id, fields: &[(&str, &str)]) -> Draft {
