@@ -1,16 +1,16 @@
 # FastVault 交接
 
-**接力棒：** 可接手，Codex，2026-12-29 19:14（台灣時間），分支 `codex/13-fast-common-windows`，[Issue #13](https://github.com/cct08311github/fast-vault/issues/13)。
+**接力棒：** 進行中：Codex，2026-12-29 21:13（台灣時間），分支 `codex/14-vault-review`，[Issue #14](https://github.com/cct08311github/fast-vault/issues/14)。
 
 **目前用候選版，等 fast-common 定案**。定案前不可合併到 `main`，也不可發佈。`main`（`1e9e05f`）已先合併 1.0 準備工作，仍待全版審查，不可發佈。
 
-## 本次換版
+## [候選版換版 #13](https://github.com/cct08311github/fast-vault/issues/13) 與全版審查
 
 - `fast-log`、`fast-look`、`fast-ui` 固定在 [fast-common `f4ea945`](https://github.com/cct08311github/fast-common/commit/f4ea94599a9e471a42a49176963c5c0e99c1e6f5)。同步 `Cargo.lock` 及 `licenses/third-party.txt`，其餘依賴未變。
 - 開選單時呼叫 `CommandList::appear`。空清單點過一次，結果出現後第二下放開才選取，重開不沿用。
-- 舊版 `395b251`（無 `appear()`）在同一選單放開第二下後 `s.app.menu.is_none()` 失敗。候選版有無呼叫均通過，因選單每次重建。fast-ui 另有 2 項測試通過，含重用面板時的重設。
-- 全程用虛構資料。`f7966b7` 在 macOS 通過格式、Clippy（含 Windows MSVC 目標）、授權清單、`cargo deny` 及 330 項測試。Linux Wine 視窗與雙擊各 1 項通過，日誌由 Windows 驗證。
-- [Windows 完整檢查 `3690a97`](https://github.com/cct08311github/fast-vault/actions/runs/52505842753) 370 項通過，含雙擊、日誌及存檔時終止程序 500 次。另跑 KeePassXC 2.8.0 與 pykeepass 4.2.0 互通 7 項全過。兩次受測提交只差本檔。
+- `982ce4d` 換版差異審查通過。1.0 全版 15 段已收齊意見，待整批修正、Code Review、複驗及獨立複審。
+- `982ce4d` 全程用虛構資料。macOS 格式、Clippy（含 Windows MSVC 目標）、授權、cargo deny 通過，測試與最佳化版各 330 項通過。Wine 視窗及雙擊各 1 項通過。
+- [Windows 完整檢查 `982ce4d`](https://github.com/cct08311github/fast-vault/actions/runs/52511932038) 370 項通過，含雙擊、日誌及存檔時終止程序 500 次。KeePassXC 2.8.0 和 pykeepass 4.2.0 互通 7 項通過。
 
 ## 下一步
 

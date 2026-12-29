@@ -8,7 +8,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 
 **主責：** Codex
 
-**工作分支：** `codex/13-fast-common-windows`（[Issue #13](https://github.com/cct08311github/fast-vault/issues/13)，目標 `main`）
+**工作分支：** `codex/14-vault-review`（[Issue #14](https://github.com/cct08311github/fast-vault/issues/14)，目標 `main`）
 
 **現況與下一步：** [docs/HANDOFF.md](docs/HANDOFF.md)
 
