@@ -1927,22 +1927,28 @@ fn a_double_click_after_an_empty_result_belongs_only_to_the_same_menu() {
         .unwrap();
     let (x, y) = (row.x + row.w / 2.0, row.y + row.h / 2.0);
 
+    // The first click picked nothing. Changing the filter keeps that click,
+    // but closing and reopening the menu must forget it.
     for reopen in [true, false] {
         s.type_into(Slot::Menu, "不存在的指令");
         s.sees("沒有符合的");
         s.click_at(x, y);
+        assert!(s.app.menu.is_some());
         if reopen {
             s.key(Key::Escape);
+            assert!(s.app.menu.is_none());
             s.act(Act::Menu);
+            assert!(s.app.menu.is_some());
         }
         s.type_into(Slot::Menu, "設定");
         s.sees("設定");
         s.view.mouse(&mut s.app, &Event::DoubleClick(x, y));
         assert!(s.app.menu.is_some());
+        assert!(!matches!(s.app.page, Page::Settings));
         s.view.mouse(&mut s.app, &Event::Up(x, y));
         assert_eq!(s.app.menu.is_some(), reopen);
+        assert_eq!(matches!(s.app.page, Page::Settings), !reopen);
     }
-    assert!(matches!(s.app.page, Page::Settings));
 }
 
 #[test]

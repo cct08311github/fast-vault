@@ -1,56 +1,27 @@
 # FastVault 交接
 
-**接力棒：** 進行中：Codex，2026-12-29 08:02（台灣時間），分支 `codex/13-fast-common-windows`。[Issue #13](https://github.com/cct08311github/fast-vault/issues/13) 等待 fast-common 審查通過並定案。換版後，在同一提交執行 Windows 完整檢查與 KeePassXC 互通測試。
+**接力棒：** 進行中：Codex，2026-12-29 18:34（台灣時間），分支 `codex/13-fast-common-windows`，[Issue #13](https://github.com/cct08311github/fast-vault/issues/13)。
 
-**主線這一版尚未完成全版審查（2026-12-28）：** 使用者決定這一次先合併到 `main`、之後補審，不是審查通過。**不可從這一版發佈**；發佈前要用 `ai-review` 補審全部程式碼（含安全），並修正屬實的意見。本檔其他地方寫的合併順序與收據條件，這一次不適用，之後的合併照舊。繼續開發時從 `main` 開新分支；下面提到的舊分支可能已刪除，內容都在 `main`。
+**目前用候選版，等 fast-common 定案**。定案前不可合併到 `main`，也不可發佈。舊工作分支的 1.0 準備工作已納入 `main`，本分支從 `1e9e05f` 接續。
 
-最後更新：2026-12-29，Codex 接手。以下為 2026-12-28 的交接紀錄，檢查與審查結果僅適用於所列版本。
+## 本次換版
 
-## 現況
-
-- 使用者 2026-12-28 同意發佈 1.0。條件是先換到 fast-common 審完定案的提交，並用 `ai-review` 審過全部程式碼。
-- 1.0 的功能都寫好了，還沒有發佈。逐項的完成情形與設計差異在 [progress.md](progress.md)。
-- 使用者試用後要求的修改（主密碼門檻、顯示與複製、修改歷程、自訂欄位）已由 PR 10 合入工作分支（`db25408`，內容等於 `0393887`）。新測試版 0.1.0-03938879 已交給使用者，等使用者回報。
-- 測試：`72618c8` 在 Windows 的正式版檢查全過（執行 [52259440871](https://github.com/cct08311github/fast-vault/actions/runs/52259440871)，361 項通過，另有和 KeePassXC 2.8.0 的互通 7 項通過）。產品程式和 `0393887` 相同，之後只改了測試、檢查設定與文件；之後若改了程式，要重跑一次 Check。`check-release` 與手動執行（`run=release`）會附試用檔與符號檔；名稱有來源（`main` 或 `branch`）與提交編號，只有 `main` 的可以用來發佈。`cargo deny check` 2026-12-28 通過。Wine 視窗測試不含日誌那一段（Wine 的程序都算提高權限，日誌會拒絕）。
-- 模糊測試：七種各累積 24 小時，沒有當機、失敗，記憶體最多約 4 MB（2026-12-28，Linux，提交 `035fda4`，另外檢查數字溢位，執行 [52250386296](https://github.com/cct08311github/fast-vault/actions/runs/52250386296)；每種 8 個程序各 3 小時，合計 24 小時，不是單一程序連續 24 小時）。
-- 審查：`1a5599c` 到 `0393887` 經四輪 `ai-review`，最後一輪由 Gemini 訂閱版看完整差異，沒有成立的問題（收據 `778f7fe5039d0a5dcdd380817e388c14`、`b134658747674fe57e6984cd3ee28ae6`）。
-- 審查：全部程式碼到 `4b81c10` 為止，Fable 與 Gemini 都看完，沒有未處理的問題（沒送審的檔案見 [reviews/pending.md](reviews/pending.md)）。紀錄在 [reviews/](reviews/)，最新的是 `fable-code-6.md` 與 `gemini-code-1-confirm.md`。
-- 審查：`db25408` 之後的發佈前收尾（測試、檢查設定、文件）用 `ai-review` 送審，結果寫在合併用的 PR。
-- 錯誤日誌（原 PR 7）說明見 `docs/design.md` 6.4，位置是 `%LOCALAPPDATA%\FastVault\Logs\`；只收寫死的字與數字，不可加入任意文字，密碼打錯不記。`frames` 要用同一次 `check-release` 留下的符號檔才看得懂。
-- fast-common 的三個套件先試換到候選提交 `395b251`（還沒審完，不可用來發佈）；它進 `main` 時要用 merge commit，不可 squash。
-- 發佈流程：README「發佈新版」。Check 的 `publish` 只在 `main` 作用，只建立草稿，人工核對後才公開。
-- 日誌的差異：Fable 看完 `348c010` 到 `096dda7`，沒有高或中等的問題，低度意見的處理見 [fable-code-6.md](reviews/fable-code-6.md)。Gemini 看完 `348c010` 到 `94539ae`（訂閱版，請求型號 gemini-4-neon-medium，有收據）。之後的程式修正 Fable 複查到 `3a48492`。`096dda7` 之後的差異用 `ai-review` 送審，每次的提交、結果與處理記在同一份紀錄；沒有寫到的提交一律視為**待審**。
+- `fast-log`、`fast-look`、`fast-ui` 一起固定在 [fast-common 候選提交 `f4ea945`](https://github.com/cct08311github/fast-common/commit/f4ea94599a9e471a42a49176963c5c0e99c1e6f5)。完整編號為 `f4ea94599a9e471a42a49176963c5c0e99c1e6f5`。已同步 `Cargo.lock` 與 `licenses/third-party.txt`，其他依賴未變。
+- 每次開啟選單時呼叫 `CommandList::appear`。第一次點擊時若清單仍空白，同一選單顯示結果後，第二次點擊要等放開才選取。關閉再重開不沿用先前的點擊。回歸測試在舊版 `395b251` 失敗，在候選版通過。
+- 本機格式檢查、Clippy（含 Windows MSVC 目標）、授權清單與 `cargo deny` 通過。工作區測試 330 項通過，7 項互通測試另跑。
+- 待驗證本次提交的 Wine 視窗測試、Windows 完整檢查及 KeePassXC、pykeepass 互通。只用虛構資料。
 
 ## 下一步
 
-1. 使用者測試回報的問題修好後，整批送審一次。1Password 的 CSV 只對照過第三方文件，有真正的匯出檔時再確認（只看標題列，不可放進儲存庫）。
-2. fast-common 定案後：換到新提交，並審 [reviews/pending.md](reviews/pending.md) 的部分。
-3. 真機檢查，用發佈的那一版（`publish` 建立的草稿），只用虛構資料。使用者 2026-12-28 決定檢查通過才公開，並同意在測試機上強制斷電。大部分由 `machine-check` 執行，步驟見 [machine-check.md](machine-check.md)：
-   - 冷開機後與電腦忙碌時各啟動數次：能正常打開，沒有出現保護不完整的提示。
-   - 鎖定後取完整傾印，以 UTF-8 與 UTF-16 都搜不到主密碼與項目密碼；解鎖時的傾印先搜得到，證明搜尋有效。
-   - Win+L、中斷遠端連線與閒置都會鎖定。輸入框複製後馬上鎖定、輸入框複製後馬上按複製按鈕，內容都按時清除，剪貼簿歷程記錄沒有留下。這段串接沒有自動測試。
-   - 第二位置放在 NTFS 隨身碟、exFAT 與不同帳號的網路共用：逐位元組相同，拿走再接上會補齊。
-   - 故意讓記憶體配置失敗，確認沒有留下傾印（這時程式不經過自己的當機處理）。
-   - `fuzz.exe` 跑 24 小時（`FASTVAULT_FUZZ=86400`）。
-   - 存檔中斷電 20 次。
-4. 正式發佈前，全部程式碼要用 `ai-review` 技能審過（含安全；使用者 2026-12-27 決定以它通過為準），而且要使用者同意。還沒審過的部分列在 [reviews/pending.md](reviews/pending.md)。
+1. 核對 fast-common 正式公布且可從其主線取得的定案提交。**若提交不同，三個套件必須再換一次編號、同步鎖定檔與授權清單，重跑本機、Wine、Windows 完整檢查和互通測試。** 公開內容檢查的 hook 另依 fast-common 定案與 Windows 驗證結果更新。
+2. FastVault 1.0 全部程式碼（含安全）**待審**。依 [待審清單](reviews/pending.md) 補齊涵蓋範圍，用 `ai-review` 全版審查，處理屬實意見並複查。差異收據僅適用各自的提交。核實定案版本、全版收據及必要檢查後才可合併。
+3. 合併後依 [README](../README.md#發佈新版) 在 `main` 執行 Check 的 `publish` 建立不公開草稿。核對分支、提交、兩個工作結果、執行紀錄的 SHA-256 及出處證明。長期保留同次建置的程式與符號檔。分支產物只供測試。
+4. 1.0 已獲有條件發佈同意。必須用**同一份草稿**完成[真機檢查](machine-check.md)，通過後才可公開。用虛構資料驗證啟動、鎖定、記憶體、剪貼簿、各種第二備份位置、配置失敗、24 小時模糊測試與存檔中斷電 20 次。未驗證項不得算通過。
 
-   貼標籤的檢查只建置分支本身，所以發佈用的建置要在合併後的 `main` 上以 `workflow_dispatch` 執行。產物名稱只用來防止拿錯，不能證明來源：發佈前要在該次執行的頁面確認 `windows` 與 `interop` 兩個工作都成功（互通失敗時試用檔仍會上傳），並核對分支是 `main`、觸發方式、提交編號，並把下載檔案的 SHA-256 和該次執行紀錄裡印出的值比對（不可只比同一包裡的 `sha256.txt`，整包拿錯時兩者仍會相符）。發佈那一次的符號檔要長期保存（GitHub 只留 90 天），否則日後讀不懂日誌的 `frames`。
-
-第 9 節（供應密碼給其他程式）不可動工，1.0 不含。
-
-## 已定案，不重議
-
-| 決定 | 原因 |
-|---|---|
-| 採用 KDBX 4，自己寫格式層 | 可以改用 KeePassXC 開啟；現成套件寫入仍屬實驗性質 |
-| 忘記主密碼靠紙本復原碼；兩者都沒有就打不開 | 不留後門 |
-| FastRemote 的加密儲存照舊，不自動搬移密碼 | 由使用者決定 |
-| 不和筆記共用主密碼 | 一邊外洩會連累另一邊 |
+   另按[原驗收條件](https://github.com/cct08311github/fast-vault/blob/1e9e05f4caf20f2503934e7bf4bc13208348a7de/docs/HANDOFF.md#下一步)核對解鎖與鎖定後的完整傾印（UTF-8、UTF-16）、連續複製與立即鎖定、剪貼簿歷程，以及第二位置斷開後重新接回的補齊結果。
 
 ## 未解決與待確認
 
-- 第 9 節，憑證：FastRemote 已證實，憑證不符時密碼本身沒有送出，但登入的前半段已送到伺服器，可以拿去離線猜密碼，所以原來的做法不成立。在同一條連線上先核對憑證的做法，也因為 AppContainer 連不到容器外的本機位址而卡住（fast-remote `88c8875`）；剩下的候選寫在設計第 9.0 節條件 3。1.0 不含供應密碼。
-- 第 9 節，連線之間的隔離：每條連線一個 AppContainer 大致可行；掛鉤、按鍵、模擬輸入與剪貼簿還沒有定論，等 FastRemote 補測。
-- 另外要等 FastPdf 改用隔離的 FastPage，才開放供應密碼。
-- 要改 fast-common 的 fast-log：加一個記「致命錯誤」的函式，只收寫死的字與原因，寫成 `kind=crash`，不受 200 行上限，寫完清掉 `running`。`memory.rs` 的 `Decrypt`、`Encrypt`、`NoMemory` 三處改用它。現在這三種錯誤記成 `kind=error`，下次啟動又多一行中斷。
+- 功能與設計差異見 [progress.md](progress.md)，歷次測試與審查範圍見[舊版交接紀錄](https://github.com/cct08311github/fast-vault/blob/1e9e05f4caf20f2503934e7bf4bc13208348a7de/docs/HANDOFF.md)。舊結果不可替代新版本驗證。
+- 保留 KDBX 4、紙本復原碼搭配復原檔的設計。設計第 9 節的密碼供應不在 1.0 範圍，不可動工。前次試用回饋與 1Password CSV 欄名仍待核對。
+- fast-common 需求由共用元件主責方處理。fast-log 待提供只接受固定名稱與原因的致命錯誤紀錄，記為 `kind=crash`、不受一般錯誤行數上限影響，寫完清除 `running`。提供後再由 `memory.rs` 的 `Decrypt`、`Encrypt`、`NoMemory` 三處採用。
