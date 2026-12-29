@@ -140,7 +140,8 @@ impl Database {
     pub fn new(kdf: KdfParams, root: Element, sealer: Sealer) -> Self {
         Self {
             minor_version: 0,
-            cipher: Cipher::ChaCha20,
+            // KeePassXC cannot save some content lengths with ChaCha20.
+            cipher: Cipher::Aes256,
             kdf,
             kdf_dict: VariantDict::default(),
             public_data: None,

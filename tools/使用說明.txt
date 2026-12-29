@@ -140,6 +140,10 @@ CSV，或自己整理的 CSV（Excel 檔請先另存成 CSV）。
   - 在別的程式改過之後，FastVault 會請你重新輸入主密碼。
   - 在 KeePassXC 換過主密碼後，舊的復原碼失效，請重新建立。
   - FastVault 只能開啟 KDBX 4，不支援金鑰檔。
+  - 用測試版建立的保險箱（加密方式是 ChaCha20），KeePassXC 偶爾會存不了
+    檔，顯示「Cannot process 0 length data」。這時不要關閉 KeePassXC，在
+    任一個備註多打一個字再存，否則剛才的修改會遺失。要避免再發生，可以
+    在 KeePassXC 的資料庫設定把加密演算法改成 AES 256 位元。
 
 
 9. 忘記主密碼
