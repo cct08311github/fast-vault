@@ -1,6 +1,6 @@
 # FastVault 交接
 
-**接力棒：** 可接手，上棒 Claude，2026-12-30 01:20（台灣時間），分支 `codex/14-vault-review`，[Issue #14](https://github.com/cct08311github/fast-vault/issues/14)。如果是在 `claude/project-thread-15mdqj` 讀到這一行，代表還沒併回，仍由 Claude 進行中。
+**接力棒：** 可接手，上棒 Claude，2026-12-30 01:40（台灣時間），分支 `codex/14-vault-review`，[Issue #14](https://github.com/cct08311github/fast-vault/issues/14)。如果是在 `claude/project-thread-15mdqj` 讀到這一行，代表還沒併回，仍由 Claude 進行中。
 
 **審查規則已更新（使用者 2026-12-29）：** 最多三輪，只剩低風險時列清單一次決定，合併和發佈前先問。見 [AGENTS.md](../AGENTS.md) 的「審查與交付」。
 
@@ -14,6 +14,7 @@
 - **新檔的外層加密改用 AES-256-CBC**（使用者 2026-12-30 同意；新保險箱、復原檔、草稿檔）。原因是 KeePassXC 的錯誤：外層是 ChaCha20 而且內容長度剛好是 1,024 的倍數時，它存不了檔，回報 `Cannot process 0 length data`。`c30744b` 的完整檢查因此有 1 項 `interop` 失敗。
   - 在 Linux 用 KeePassXC 2.7.6 重現：內容不壓縮，逐一改變長度各存一次，ChaCha20 的 2,048 次裡剛好每隔 1,024 失敗 1 次，磁碟上的原檔沒有變；AES-256 的 1,024 次都成功。2.8.0 是讀原始碼確認有同樣的問題。
   - 既有的 ChaCha20 保險箱照設計第 4.1 節保留原設定，不自動轉換。來源是 1.0 以前的測試版，或使用者在別的程式選了 ChaCha20。這是 KeePassXC 的錯誤，不擋 1.0。相同內容重存仍會失敗，要先改一點內容；做法與改用 AES-256 的步驟寫在使用說明第 8 節。
+  - 提交 `1b8d1d9` 的結果：Linux 352 項、Clippy（含 Windows MSVC）通過；Wine 視窗測試在 `cacf515` 通過，之後沒有改到程式。[Windows 完整檢查](https://github.com/cct08311github/fast-vault/actions/runs/52572647071)通過，測試 397 項與互通 7 項。獨立 Code Review 與安全檢查通過，範圍 `a635178..cacf515`，由沒參與撰寫的審查者做，沒有正式收據；其中的低風險意見已修（補一項測試與文件）。
 - `982ce4d` 換版差異審查、[Windows 370 項及互通 7 項](https://github.com/cct08311github/fast-vault/actions/runs/52511932038)通過。1.0 全版 15 段已有意見，尚未取得通過收據。
 - #14 從 `main` 開分支，`62f9ed6` 整合 #13。`739ce69` 整批提交資料往返、存檔與備份、介面及驗收工具修正。尚未合併到 `main`，未建草稿或發佈。
 - 本機已做整批 Code Review 與安全檢查。只用虛構資料。格式、Clippy（含 Windows MSVC）、授權、cargo deny 通過。macOS 一般與最佳化各 349 項、驗收工具 4 項通過。
