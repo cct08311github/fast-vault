@@ -238,17 +238,17 @@ fancy-regex 0.20.2
 
 fast-log 0.1.0
   授權：MIT
-  來源：https://github.com/cct08311github/fast-common?rev=395b251478f1c1dd05d12ebebe48a4352d49c118#395b251478f1c1dd05d12ebebe48a4352d49c118
+  來源：https://github.com/cct08311github/fast-common?rev=f4ea94599a9e471a42a49176963c5c0e99c1e6f5#f4ea94599a9e471a42a49176963c5c0e99c1e6f5
   LICENSE → 全文 38
 
 fast-look 0.1.0
   授權：MIT
-  來源：https://github.com/cct08311github/fast-common?rev=395b251478f1c1dd05d12ebebe48a4352d49c118#395b251478f1c1dd05d12ebebe48a4352d49c118
+  來源：https://github.com/cct08311github/fast-common?rev=f4ea94599a9e471a42a49176963c5c0e99c1e6f5#f4ea94599a9e471a42a49176963c5c0e99c1e6f5
   LICENSE → 全文 38
 
 fast-ui 0.1.0
   授權：MIT
-  來源：https://github.com/cct08311github/fast-common?rev=395b251478f1c1dd05d12ebebe48a4352d49c118#395b251478f1c1dd05d12ebebe48a4352d49c118
+  來源：https://github.com/cct08311github/fast-common?rev=f4ea94599a9e471a42a49176963c5c0e99c1e6f5#f4ea94599a9e471a42a49176963c5c0e99c1e6f5
   LICENSE → 全文 38
 
 flate2 1.1.11

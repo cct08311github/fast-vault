@@ -182,6 +182,9 @@ impl Menu {
             fitting: Fitting(Vec::new()),
             makes_group,
         };
+        // fast-ui requires this on every opening, even though our panel is fresh.
+        // Changing the filter must keep the first click, so do not put it in filter.
+        menu.panel.appear();
         menu.filter("");
         menu
     }

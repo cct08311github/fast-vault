@@ -1907,6 +1907,63 @@ fn a_button_of_the_side_under_a_message_or_the_menu_lets_go() {
 }
 
 #[test]
+fn a_double_click_after_an_empty_result_belongs_only_to_the_same_menu() {
+    use fast_ui::input::Event;
+    use fast_ui::paint::Shape;
+
+    // This checks click behaviour. A fresh CommandList behaves the same without appear().
+    // The first click picked nothing. Changing the filter keeps that click,
+    // but closing and reopening the menu must forget it.
+    for reopen in [true, false] {
+        let disk = FakeDisk::new();
+        let mut s = Stage::new(&disk);
+        s.make_vault(ONE);
+        s.act(Act::Menu);
+        s.type_into(Slot::Menu, "不存在的指令");
+        let empty = s
+            .shapes(LIGHT)
+            .into_iter()
+            .find_map(|shape| match shape {
+                Shape::Text(t) if t.text() == "沒有符合的" => Some(t.rect()),
+                _ => None,
+            })
+            .expect("empty command list");
+        let (x, y) = (empty.x + empty.w / 2.0, empty.y + empty.h / 2.0);
+        s.click_at(x, y);
+        assert!(s.app.menu.is_some());
+        if reopen {
+            s.key(Key::Escape);
+            assert!(s.app.menu.is_none());
+            s.act(Act::Menu);
+            assert!(s.app.menu.is_some());
+        }
+        s.type_into(Slot::Menu, "設");
+        let shapes = s.shapes(LIGHT);
+        let input = s.app.menu.as_ref().unwrap().edit_rect().unwrap();
+        assert!(!input.contains(x, y));
+        assert!(
+            !shapes
+                .iter()
+                .any(|shape| { matches!(shape, Shape::Text(t) if t.text() == "沒有符合的") })
+        );
+        assert!(shapes.iter().any(|shape| {
+            matches!(shape, Shape::Text(t) if t.text() == "設定" && t.rect().contains(x, y))
+        }));
+        s.view.mouse(&mut s.app, &Event::DoubleClick(x, y));
+        assert!(s.app.menu.is_some());
+        assert!(!matches!(s.app.page, Page::Settings));
+        s.view.mouse(&mut s.app, &Event::Up(x, y));
+        if reopen {
+            assert!(s.app.menu.is_some());
+            assert!(!matches!(s.app.page, Page::Settings));
+            s.click_at(x, y);
+        }
+        assert!(s.app.menu.is_none(), "reopen={reopen}");
+        assert!(matches!(s.app.page, Page::Settings), "reopen={reopen}");
+    }
+}
+
+#[test]
 fn the_second_click_that_closed_the_menu_reaches_nothing() {
     use fast_ui::input::Event;
     let disk = FakeDisk::new();
