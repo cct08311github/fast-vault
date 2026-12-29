@@ -1911,6 +1911,7 @@ fn a_double_click_after_an_empty_result_belongs_only_to_the_same_menu() {
     use fast_ui::input::Event;
     use fast_ui::paint::Shape;
 
+    // This checks click behaviour. A fresh CommandList behaves the same without appear().
     // The first click picked nothing. Changing the filter keeps that click,
     // but closing and reopening the menu must forget it.
     for reopen in [true, false] {

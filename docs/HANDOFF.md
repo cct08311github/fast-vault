@@ -2,7 +2,7 @@
 
 **接力棒：** 進行中：Codex，2026-12-29 18:42（台灣時間），分支 `codex/13-fast-common-windows`，[Issue #13](https://github.com/cct08311github/fast-vault/issues/13)。
 
-**目前用候選版，等 fast-common 定案**。定案前不可合併到 `main`，也不可發佈。1.0 準備工作已在 `main`，從 `1e9e05f` 接續。
+**目前用候選版，等 fast-common 定案**。定案前不可合併到 `main`，也不可發佈。`main`（`1e9e05f`）已先合併 1.0 準備工作，尚未通過全版審查。定案後仍須審查通過才可合併，現有主線不可發佈。
 
 ## 本次換版
 
@@ -10,11 +10,11 @@
 - 每次建立選單時依共用介面呼叫 `CommandList::appear`。空結果上點過一次，同一選單顯示結果後，第二下要等放開才選取。重開時不沿用前次點擊，仍可單擊選取。
 - 以相同測試對照未呼叫 `appear()` 的原程式，舊版 `395b251` 在同一選單放開第二下後仍未關閉，`s.app.menu.is_none()` 失敗。候選版有無呼叫都通過，因為每次都建立新選單。
 - 本機格式檢查、Clippy（含 Windows MSVC 目標）、授權清單與 `cargo deny` 通過。工作區測試 330 項通過，7 項互通測試另跑。
-- 待驗證本次提交的 Wine 視窗測試、Windows 完整檢查及 KeePassXC、pykeepass 互通。只用虛構資料。
+- 待跑 Wine 視窗測試、Windows 完整檢查與 KeePassXC、pykeepass 互通。Wine 不測日誌，須由 Windows 驗證。只用虛構資料。
 
 ## 下一步
 
-1. 核對 fast-common 正式公布且可從其主線取得的定案提交。**若提交不同，三個套件必須再換一次編號、同步鎖定檔與授權清單，重跑本機、Wine、Windows 完整檢查和互通測試。** 公開內容檢查的 hook 另依 fast-common 定案與 Windows 驗證結果更新。
+1. 核對 fast-common 公布且已入主線的定案提交。**若提交不同，三個套件必須再換一次編號、同步鎖定檔與授權清單，重跑本機、Wine、Windows 完整檢查和互通測試。** 公開內容檢查的 hook 另依 fast-common 定案與 Windows 驗證結果更新。
 2. FastVault 1.0 全部程式碼（含安全）**待審**。依 [待審清單](reviews/pending.md) 補齊涵蓋範圍，用 `ai-review` 全版審查，處理屬實意見並複查。差異收據僅適用各自的提交。核實定案版本、全版收據及必要檢查後才可合併。
 3. 合併後依 [README](../README.md#發佈新版) 在 `main` 執行 Check 的 `publish` 建立不公開草稿。核對分支、提交、兩個工作結果、執行紀錄的 SHA-256 及出處證明。長期保留同次建置的程式與符號檔。分支產物只供測試。
 4. 1.0 已獲有條件發佈同意。必須用**同一份草稿**完成[真機檢查](machine-check.md)，通過後才可公開。用虛構資料按[原驗收條件](https://github.com/cct08311github/fast-vault/blob/1e9e05f4caf20f2503934e7bf4bc13208348a7de/docs/HANDOFF.md#下一步)驗證啟動、鎖定、完整傾印（解鎖時先找到測試密碼作對照，鎖定後以 UTF-8、UTF-16 均找不到主密碼和項目密碼）、連續複製與立即鎖定、剪貼簿歷程、各第二備份位置重新接回後補齊、配置失敗、24 小時模糊測試與存檔中斷電 20 次。
@@ -25,6 +25,6 @@
 
 ## 未解決與待確認
 
-- 進度見 [progress.md](progress.md)。原驗收條件所在的交接檔保留歷次測試與審查紀錄，不可代替新版本驗證。
+- [進度](progress.md)及原驗收條件所附的歷次紀錄不可代替本版驗證。
 - 前次試用回饋與 1Password CSV 欄名仍待核對。只看標題列，不提交匯出檔。
-- fast-common 需求由共用元件主責方處理。fast-log 待提供只接受固定名稱與原因的致命錯誤紀錄，記為 `kind=crash`、不受 200 行上限影響，寫完清除 `running`。提供後再由 `memory.rs` 的 `Decrypt`、`Encrypt`、`NoMemory` 三處採用。
+- 請 fast-common 主責方在 fast-log 提供只接受固定名稱與原因的致命錯誤紀錄，記為 `kind=crash`、不受 200 行上限影響，寫完清除 `running`。提供後再由 `memory.rs` 的 `Decrypt`、`Encrypt`、`NoMemory` 三處採用。
