@@ -182,6 +182,7 @@ impl Menu {
             fitting: Fitting(Vec::new()),
             makes_group,
         };
+        menu.panel.appear();
         menu.filter("");
         menu
     }

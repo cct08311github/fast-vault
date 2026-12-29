@@ -1907,6 +1907,45 @@ fn a_button_of_the_side_under_a_message_or_the_menu_lets_go() {
 }
 
 #[test]
+fn a_double_click_after_an_empty_result_belongs_only_to_the_same_menu() {
+    use fast_ui::input::Event;
+    use fast_ui::paint::Shape;
+
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::Menu);
+    s.type_into(Slot::Menu, "設定");
+    let row = s
+        .shapes(LIGHT)
+        .into_iter()
+        .rev()
+        .find_map(|shape| match shape {
+            Shape::Text(t) if t.text() == "設定" => Some(t.rect()),
+            _ => None,
+        })
+        .unwrap();
+    let (x, y) = (row.x + row.w / 2.0, row.y + row.h / 2.0);
+
+    for reopen in [true, false] {
+        s.type_into(Slot::Menu, "不存在的指令");
+        s.sees("沒有符合的");
+        s.click_at(x, y);
+        if reopen {
+            s.key(Key::Escape);
+            s.act(Act::Menu);
+        }
+        s.type_into(Slot::Menu, "設定");
+        s.sees("設定");
+        s.view.mouse(&mut s.app, &Event::DoubleClick(x, y));
+        assert!(s.app.menu.is_some());
+        s.view.mouse(&mut s.app, &Event::Up(x, y));
+        assert_eq!(s.app.menu.is_some(), reopen);
+    }
+    assert!(matches!(s.app.page, Page::Settings));
+}
+
+#[test]
 fn the_second_click_that_closed_the_menu_reaches_nothing() {
     use fast_ui::input::Event;
     let disk = FakeDisk::new();
