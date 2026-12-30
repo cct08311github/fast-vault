@@ -125,9 +125,14 @@ pub fn last_saved(text: &str) -> Result<u64, String> {
     })
 }
 
+/// Keep missed observations in order with successful checks. A separate
+/// total cannot show which boots actually ran the saving loop.
+pub const SKIPPED: &str = "SKIP ack-dir";
+
 #[derive(Default)]
 pub struct Boots {
     pub total: usize,
+    pub missed: usize,
     pub cuts: u64,
     pub unknown: usize,
     pub failures: usize,
@@ -150,8 +155,14 @@ impl Boots {
 pub fn boots(text: &str, last: u64) -> Result<Boots, String> {
     let mut summary = Boots::default();
     let mut count = 0;
+    let mut baseline = false;
     let invalid = "開機檢查紀錄不完整或順序不符";
     for line in records(text)? {
+        if line == SKIPPED {
+            summary.missed += 1;
+            baseline = false;
+            continue;
+        }
         let mut fields = line.split_whitespace();
         let mut field = |prefix: &str| {
             fields
@@ -189,7 +200,7 @@ pub fn boots(text: &str, last: u64) -> Result<Boots, String> {
             return Err(invalid.into());
         }
         match cut {
-            "yes" if summary.latest.is_some() => summary.cuts += 1,
+            "yes" if baseline => summary.cuts += 1,
             "unknown" => summary.unknown += 1,
             "yes" | "no" | "same-boot" => (),
             _ => return Err(invalid.into()),
@@ -197,6 +208,7 @@ pub fn boots(text: &str, last: u64) -> Result<Boots, String> {
         if !repeated {
             summary.latest = Some(boot);
         }
+        baseline = true;
     }
     Ok(summary)
 }
@@ -353,6 +365,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_skipped_check_requires_a_fresh_baseline_before_counting_another_cut() {
+        let first = "boot=100 cut=no PASS count=1 backups=1\n";
+        let again = "boot=300 cut=yes PASS count=2 backups=1\n";
+        let next = "boot=500 cut=yes PASS count=3 backups=1\n";
+        let recovered = format!("{first}{SKIPPED}\n{again}");
+        let history = boots(&recovered, 2).unwrap();
+        assert_eq!(history.total, 2);
+        assert_eq!(history.missed, 1);
+        assert_eq!(history.cuts, 0);
+        assert_eq!(boots(&format!("{recovered}{next}"), 3).unwrap().cuts, 1);
+        let twice = format!("{first}{again}{SKIPPED}\n{SKIPPED}\n{next}");
+        let history = boots(&twice, 3).unwrap();
+        assert_eq!(history.missed, 2);
+        assert_eq!(history.cuts, 1);
+        for invalid in [
+            "SKIP ack",
+            "SKIP ack\n",
+            "SKIP ack-dir",
+            "SKIP ack-dir extra\n",
+        ] {
+            assert!(boots(&format!("{first}{invalid}"), 1).is_err());
+        }
     }
 
     #[test]

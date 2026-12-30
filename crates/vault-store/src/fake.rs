@@ -95,6 +95,7 @@ struct Inner {
     /// Another program's write, made before the given operation.
     meddle: Option<(u64, PathBuf, Vec<u8>)>,
     before_read: Option<ReadEvent>,
+    missing_on_list: Option<PathBuf>,
     busy: BTreeSet<PathBuf>,
     closed: BTreeSet<PathBuf>,
     offline: Vec<PathBuf>,
@@ -249,6 +250,11 @@ impl FakeDisk {
         if read_only {
             d.read_only.push(root.into());
         }
+    }
+
+    /// A directory observed in its parent disappears before its own listing.
+    pub fn miss_next_list(&self, dir: &Path) {
+        self.lock().missing_on_list = Some(dir.into());
     }
 
     pub fn set_fail_sync(&self, fail: bool) {
@@ -526,9 +532,9 @@ impl Disk for FakeDisk {
     }
 
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError> {
-        let d = self.lock();
+        let mut d = self.lock();
         d.reachable(dir)?;
-        if !d.dirs.contains(dir) {
+        if d.missing_on_list.take_if(|p| p == dir).is_some() || !d.dirs.contains(dir) {
             return Err(DiskError::NotFound);
         }
         let inside = |p: &&PathBuf| p.parent() == Some(dir);

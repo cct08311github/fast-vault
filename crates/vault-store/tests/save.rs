@@ -239,6 +239,43 @@ fn only_the_waiting_version_can_be_the_base_of_another_save() {
 }
 
 #[test]
+fn older_copies_survive_until_the_latest_local_backup_can_be_copied() {
+    for state_writable in [true, false] {
+        let d = with_v1();
+        let mut s = store(&d);
+        let dir = Path::new("/second/11111111");
+        s.sync_current_to_second(NOW).unwrap().unwrap();
+        for i in 0..24 {
+            let old = s.backup(&K1, 0, NOW - 900 * 86_400 + i, b"old").unwrap();
+            d.put(&dir.join(old.file_name().unwrap()), b"old");
+            d.delete(&old);
+        }
+        let before = contents(&d, dir);
+        assert_eq!(before.len(), 25);
+        d.set_read_only(&layout().backups(), true);
+        d.set_read_only(&layout().state(), !state_writable);
+        let report = save(&mut s, V2, 2, Some((V1, 1)));
+        assert_eq!(report.outcome, Outcome::Saved);
+        assert!(report.warnings.backup_not_updated);
+        assert_eq!(report.warnings.state_not_written, !state_writable);
+        assert_eq!(
+            s.sync_current_to_second(NOW),
+            Err(vault_store::Error::Verify)
+        );
+        assert_eq!(contents(&d, dir), before);
+        d.set_read_only(&layout().backups(), false);
+        d.set_read_only(&layout().state(), false);
+        assert!(s.flush_state());
+        s.backup(&K1, 2, NOW + 2, V2).unwrap();
+        let checked = s.sync_current_to_second(NOW + 2).unwrap().unwrap();
+        assert!(s.record_second_ok(checked, NOW + 2).unwrap());
+        let after = contents(&d, dir);
+        assert_eq!(after.len(), 20);
+        assert!(after.contains(&V2.to_vec()));
+    }
+}
+
+#[test]
 fn retention_during_transfer_still_checks_the_current_backup_and_cleans_the_second_folder() {
     let d = disk();
     let mut s = store(&d);

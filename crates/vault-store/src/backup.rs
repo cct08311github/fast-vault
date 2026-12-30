@@ -1,6 +1,6 @@
 //! Backups per master password period, their retention and the second location.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -282,7 +282,9 @@ impl Files<'_> {
                 continue;
             }
             let dir = root.join(&period.name);
-            for item in self.list(&dir)? {
+            // The parent already named this folder. If it disappears, the
+            // rest of the listing is no longer evidence of an empty vault.
+            for item in self.disk.list(&dir)? {
                 if let Some(kind) = kind(&item.name).filter(|_| !item.is_dir) {
                     let path = dir.join(&item.name);
                     found.push(Backup { path, kind });
@@ -386,22 +388,20 @@ impl Files<'_> {
         })
     }
 
-    /// Copies what the second location lacks, reading each copy back, then
-    /// applies the same retention there. Existing copies are never
-    /// overwritten; returns how many differ from the local file.
-    pub fn sync_second(&self, now: i64) -> Result<u32, Error> {
-        let Some(second) = &self.layout.second else {
-            return Ok(0);
-        };
+    /// Copy without deleting anything. The newest available source may be
+    /// older than the main file if its local backup failed.
+    fn transfer_second(
+        &self,
+        second: &Path,
+        now: i64,
+    ) -> Result<(u32, BTreeMap<PathBuf, PathBuf>), Error> {
         // Never create the location itself: an unplugged drive must not turn
         // into a folder on the local disk.
         self.disk.list(second)?;
         let mut differs = 0;
         let mut failure = None;
         // Newest verified copy of each folder.
-        let mut newest = std::collections::BTreeMap::new();
-        // Folders with a bad copy, which is no reason to remove good ones.
-        let mut bad = BTreeSet::new();
+        let mut newest = BTreeMap::new();
         for backup in self.backups(&self.layout.backups())? {
             let (Some(name), Some(period)) = (
                 backup.path.file_name(),
@@ -416,7 +416,6 @@ impl Files<'_> {
                 Ok(Transfer::Retired) => continue,
                 Ok(Transfer::Different) => {
                     differs += 1;
-                    bad.insert(dir);
                     continue;
                 }
                 Err(e) => {
@@ -432,7 +431,6 @@ impl Files<'_> {
                     // destination would just repeat the same timeout for each.
                     self.disk.list(second)?;
                     failure.get_or_insert(e);
-                    bad.insert(dir);
                     continue;
                 }
             }
@@ -444,11 +442,32 @@ impl Files<'_> {
                 }
             }
         }
-        newest.retain(|dir, _| !bad.contains(dir));
-        for (dir, (_, verified)) in newest {
-            self.clean(&dir, &verified, now);
+        if let Some(e) = failure {
+            return Err(e);
         }
-        failure.map_or(Ok(differs), Err)
+        let verified = newest
+            .into_iter()
+            .map(|(dir, (_, path))| (dir, path))
+            .collect();
+        Ok((differs, verified))
+    }
+
+    /// Transfer standalone backups, returning how many existing copies differ.
+    /// With a vault, only sync_current_to_second can authorize retention.
+    pub fn sync_second(&self, now: i64) -> Result<u32, Error> {
+        let Some(second) = &self.layout.second else {
+            return Ok(0);
+        };
+        let (differs, newest) = self.transfer_second(second, now)?;
+        if differs == 0
+            && matches!(self.read(&self.layout.state()), Err(DiskError::NotFound))
+            && matches!(self.read(&self.layout.main()), Err(DiskError::NotFound))
+        {
+            for (dir, verified) in newest {
+                self.clean(&dir, &verified, now);
+            }
+        }
+        Ok(differs)
     }
 
     /// A complete transfer of older files is still useful when today's
@@ -458,7 +477,8 @@ impl Files<'_> {
     pub fn sync_current_to_second(&self, now: i64) -> Result<Option<VerifiedSecond>, Error> {
         let second = self.layout.second.as_ref().ok_or(Error::Missing)?;
         let location = self.second_location().ok_or(Error::Missing)?;
-        if self.sync_second(now)? != 0 {
+        let (differs, mut newest) = self.transfer_second(second, now)?;
+        if differs != 0 {
             return Err(Error::Verify);
         }
         let state = self.state_on_disk()?.ok_or(Error::Missing)?;
@@ -470,20 +490,34 @@ impl Files<'_> {
             .layout
             .period(&state.current_key_id.ok_or(Error::Missing)?);
         let dir = second.join(period.file_name().ok_or(Error::Missing)?);
-        self.disk
+        let verified = self
+            .disk
             .list(&dir)?
-            .iter()
-            .any(|item| {
+            .into_iter()
+            .find(|item| {
                 !item.is_dir
                     && parse_backup(&item.name).is_some_and(|b| b.revision == current.revision)
                     && self
                         .read(&dir.join(&item.name))
                         .is_ok_and(|b| hash(&b) == current.hash)
             })
-            .then_some(Some(VerifiedSecond {
-                version: current,
-                location,
-            }))
-            .ok_or(Error::Verify)
+            .ok_or(Error::Verify)?;
+        // The state write can fail along with the backup. An old state
+        // and its matching copy must not authorize retention either.
+        if hash(&self.read_patiently(&self.layout.main(), MAX_FILE)?) != current.hash {
+            return Err(Error::Verify);
+        }
+        let protected = dir.join(verified.name);
+        newest.insert(dir, protected.clone());
+        for (dir, path) in newest {
+            self.clean(&dir, &path, now);
+        }
+        if hash(&self.read(&protected)?) != current.hash {
+            return Err(Error::Verify);
+        }
+        Ok(Some(VerifiedSecond {
+            version: current,
+            location,
+        }))
     }
 }

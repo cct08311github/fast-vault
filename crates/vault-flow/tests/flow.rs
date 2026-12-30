@@ -154,6 +154,16 @@ fn an_offline_second_folder_is_not_first_use_when_no_local_file_remains() {
 }
 
 #[test]
+fn a_period_disappearing_after_listing_the_second_location_is_not_first_use() {
+    let d = disk();
+    let period = Path::new("/second/11111111");
+    d.put(&period.join("readme.txt"), b"test");
+    d.miss_next_list(period);
+    assert!(desk(&d).look(false).is_err());
+    assert!(matches!(desk(&d).look(false), Ok(Look::New)));
+}
+
+#[test]
 fn unreadable_backup_is_not_an_empty_vault() {
     let d = disk();
     let s = Store::new(&d, layout());

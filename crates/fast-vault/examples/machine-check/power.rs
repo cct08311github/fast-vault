@@ -19,7 +19,7 @@ use vault_store::files::Outcome as Saved;
 use vault_store::names::{Layout, parse_backup, parse_recovery};
 use vault_win::disk::WinDisk;
 
-use crate::checks::{boots, last_saved, live_log, positive, records, test_task};
+use crate::checks::{SKIPPED, boots, last_saved, live_log, positive, records, test_task};
 use crate::driver::*;
 use crate::report::{Outcome, Report, UNVERIFIED};
 use windows::Win32::UI::Shell::FOLDERID_ProgramFiles;
@@ -29,7 +29,6 @@ const PASSWORD: &str = "power-check made up 7Qx2";
 const TASK: &str = "FastVaultPowerCheck";
 const MARKER: &str = "power.marker";
 const REMOVING: &str = "removing.marker";
-const MISSED: &str = "missed.log";
 const RELEASE_CUTS: u64 = 100;
 const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 
@@ -141,21 +140,14 @@ impl Places {
         if let Some(dir) = held {
             return Ok(dir);
         }
-        append(&self.dir.join(MISSED), "ack-dir")?;
+        // The remote count is not available yet. Validate the local
+        // sequence before appending and check the count on reconnection.
+        let results = self.results();
+        if boots(&read_log(&results)?, u64::MAX)?.failures > 0 {
+            return Err("已有檢查失敗，請保留現場".into());
+        }
+        append(&results, SKIPPED)?;
         Err("未能確認原紀錄磁碟，本次開機未執行存檔檢查".into())
-    }
-
-    fn missed(&self) -> Result<usize, String> {
-        let file = self.dir.join(MISSED);
-        if !file.try_exists().map_err(kind)? {
-            return Ok(0);
-        }
-        let text = status_log(&file)?;
-        let skipped = records(&text)?;
-        if skipped.is_empty() || skipped.iter().any(|&s| s != "ack-dir") {
-            return Err("開機略過紀錄不完整，請保留現場".into());
-        }
-        Ok(skipped.len())
     }
 
     fn vault(&self) -> PathBuf {
@@ -698,7 +690,6 @@ fn clean_files(places: &Places, local: std::fs::File, resuming: bool) -> Result<
         "installed",
         "target",
         "stopped",
-        MISSED,
         "results.log",
     ];
     if !external {
@@ -785,20 +776,25 @@ fn status(args: &Args) -> Result<i32, String> {
     }
     // A stop reason is local, including when the other disk went away.
     // Only the normal check needs the original acknowledgement folder.
-    let missed = places.missed()?;
-    report.fact("紀錄磁碟未就緒而略過的開機檢查", missed);
+    let text = status_log(&places.results())?;
+    let skipped = "紀錄磁碟未就緒而略過的開機檢查";
     let _acks = match places.check_acks() {
-        Err(_) if missed > 0 => {
+        Err(e) => {
+            let missed = boots(&text, u64::MAX)?.missed;
+            if missed == 0 {
+                return Err(e);
+            }
+            report.fact(skipped, missed);
             report.check(Outcome::Unverified, "原紀錄磁碟未就緒", "接回後再確認");
             return report.finish(&args.out()?);
         }
-        checked => checked?,
+        Ok(dir) => dir,
     };
     // A successful boot is logged after its save. Read in reverse order so
     // a boot that just finished cannot outrun the count being checked.
-    let text = status_log(&places.results())?;
     let last = last_saved(&status_log(&places.acks())?)?;
     let history = boots(&text, last)?;
+    report.fact(skipped, history.missed);
     let target = places.target()?;
     let cuts = history.cuts;
     let fails = history.failures;
@@ -931,7 +927,7 @@ fn setup_preserves_a_bad_log_location_and_can_retry_after_it_is_corrected() {
     std::fs::remove_file(&log).unwrap();
     let places = create(&args).unwrap();
     assert_eq!(places.target().unwrap(), 100);
-    assert_eq!(places.missed().unwrap(), 0);
+    assert_eq!(read_log(&places.results()).unwrap(), "");
     assert!(places.startup_acks(0).is_ok());
     clean_files(&places, hold_dir(&local).unwrap(), false).unwrap();
     assert!(!local.exists());
@@ -980,7 +976,7 @@ fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
     assert_eq!(Places::local(&args, MARKER).unwrap().dir, dir);
     assert!(status(&args).is_err());
     assert!(places.startup_acks(0).is_err());
-    assert_eq!(places.missed().unwrap(), 1);
+    assert_eq!(read_log(&places.results()).unwrap(), "SKIP ack-dir\n");
     assert!(!dir.join("stopped").exists());
     assert_eq!(status(&args).unwrap(), UNVERIFIED);
     for (reason, code) in [(Stop::ACK, UNVERIFIED), (Stop::COUNT, 1)] {
@@ -996,11 +992,19 @@ fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
     }
     std::fs::create_dir(&places.acks).unwrap();
     assert!(Places::local(&args, MARKER).unwrap().check_acks().is_err());
+    let partial = "SKIP ack-dir\nSKIP ack";
+    std::fs::write(places.results(), partial).unwrap();
+    assert!(places.startup_acks(0).is_err());
+    assert_eq!(read_log(&places.results()).unwrap(), partial);
     std::fs::remove_dir(&places.acks).unwrap();
     std::fs::rename(moved, &places.acks).unwrap();
     assert!(check().is_ok());
     assert!(places.startup_acks(0).is_ok());
-    assert_eq!(places.missed().unwrap(), 1);
+    append(&places.acks(), "0").unwrap();
+    assert_eq!(verify_and_save(&args, &places), Err(Stop::RESULTS));
+    assert_eq!(read_log(&places.results()).unwrap(), partial);
+    assert_eq!(read_log(&places.acks()).unwrap(), "0\n");
+    assert!(!places.vault().exists());
     let clean = |resuming| {
         let marker = if resuming { REMOVING } else { MARKER };
         clean_files(&Places::local(&args, marker)?, hold_dir(&dir)?, resuming)
@@ -1008,7 +1012,6 @@ fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
     // Only the dedicated log may go, not other contents or its parent.
     let other_file = places.acks.join("keep");
     std::fs::write(&other_file, b"keep").unwrap();
-    append(&places.acks(), "0").unwrap();
     assert!(clean(false).is_err());
     assert!(!places.acks().exists());
     assert!(check().is_err());
@@ -1068,6 +1071,7 @@ fn incomplete_evidence_stops_before_opening_and_never_reports_a_vault_failure() 
     for (ack, results, reason) in [
         ("0\n1\n2", "", Stop::ACK),
         ("0\n1\n\0\n", "", Stop::ACK),
+        ("0\n", "SKIP ack-dir", Stop::RESULTS),
         (
             "0\n1\n",
             "boot=1 cut=no PASS count=1 backups=1",
