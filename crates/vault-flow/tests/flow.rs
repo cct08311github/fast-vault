@@ -92,12 +92,59 @@ fn a_view_or_stale_revision_cannot_start_a_save() {
     let (mut desk, mut session, _) = start(&d);
     let old = session.vault().clone();
     let mut view = session.view();
-    assert!(view.begin_save(&old, w!()).is_err());
+    assert!(matches!(
+        view.begin_save(&old, w!()),
+        Err(Error::Vault(vault_core::error::Error::ReadOnly))
+    ));
+    let other_disk = disk();
+    let (_, other, _) = start(&other_disk);
+    assert_eq!(other.vault().revision(), old.revision());
+    assert_ne!(other.vault().vault_id().unwrap(), old.vault_id().unwrap());
+    assert!(matches!(
+        session.begin_save(other.vault(), w!()),
+        Err(Error::NotInPlace)
+    ));
     saved(&mut desk, &mut session, &old);
     assert!(matches!(
         session.begin_save(&old, w!()),
         Err(Error::NotInPlace)
     ));
+}
+
+#[test]
+fn entering_an_applied_but_unconfirmed_choice_requires_a_fresh_look() {
+    for cannot_write in [false, true] {
+        let d = disk();
+        let (_, _, id) = start(&d);
+        d.delete(&layout().state());
+        let mut desk = desk(&d);
+        let copies = ready(&mut desk);
+        let (_, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
+        d.set_read_only(&layout().state(), cannot_write);
+        // Startup and the two checks before applying the choice can read it.
+        let reads = std::cell::Cell::new(0);
+        d.before_read(
+            move |p| {
+                if p == main_path() {
+                    reads.set(reads.get() + 1);
+                }
+                reads.get() == 4
+            },
+            |disk, path| disk.set_closed(path, true),
+        );
+        assert_eq!(
+            enter(&mut desk, opened, &copies, false).err(),
+            Some(Error::ChoiceUnconfirmed {
+                reason: vault_store::disk::DiskError::Busy,
+                state_not_written: cannot_write,
+            })
+        );
+        assert_eq!(desk.record_missing(), cannot_write);
+        d.set_read_only(&layout().state(), false);
+        d.set_closed(&main_path(), false);
+        assert_eq!(password(&unlock(&mut desk, ONE), &id), "x1");
+        assert!(!desk.record_missing());
+    }
 }
 
 #[test]

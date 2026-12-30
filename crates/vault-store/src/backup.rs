@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::disk::DiskError;
 use crate::names::{self, BackupName, DAY, parse_backup};
-use crate::state::VerifiedSecond;
+use crate::state::{State, VerifiedSecond, Version};
 use crate::{Error, Files, Hash, KeyId, MAX_FILE, hash};
 
 const LATEST: usize = 20;
@@ -495,7 +495,8 @@ impl Files<'_> {
     /// A complete transfer of older files is still useful when today's
     /// local backup failed. Only certify the version actually present after
     /// retention, and leave all reads of the second location on this lane.
-    /// Ok(None) means the transfer worked but the main file is still waiting.
+    /// Ok(None) means the transfer worked but a pending or newer save
+    /// requires its own check before retention or a success timestamp.
     pub fn sync_current_to_second(&self, now: i64) -> Result<Option<VerifiedSecond>, Error> {
         let mut transferred = Transferred::default();
         let result = self.verify_current_second(now, &mut transferred);
@@ -519,9 +520,13 @@ impl Files<'_> {
     ) -> Result<Option<VerifiedSecond>, Error> {
         let second = self.layout.second.as_ref().ok_or(Error::Missing)?;
         let location = self.second_location().ok_or(Error::Missing)?;
+        // A save runs on a different lane. A list made for an older version
+        // cannot prove anything about the new one, even in the same period.
+        let target = |s: &State| (s.vault_id, s.current, s.current_key_id, s.pending);
+        let before = self.state_on_disk();
         self.transfer_second(second, now, transferred)?;
         let state = self.state_on_disk()?.ok_or(Error::Missing)?;
-        if state.pending.is_some() {
+        if state.pending.is_some() || before?.as_ref().map(target) != Some(target(&state)) {
             return Ok(None);
         }
         let current = state.current.ok_or(Error::Missing)?;
@@ -529,32 +534,48 @@ impl Files<'_> {
             .layout
             .period(&state.current_key_id.ok_or(Error::Missing)?);
         let dir = second.join(period.file_name().ok_or(Error::Missing)?);
-        let verified = self
-            .disk
-            .list(&dir)?
-            .into_iter()
-            .find(|item| {
-                !item.is_dir
-                    && parse_backup(&item.name).is_some_and(|b| b.revision == current.revision)
-                    && self
-                        .read(&dir.join(&item.name))
-                        .is_ok_and(|b| hash(&b) == current.hash)
-            })
-            .ok_or(Error::Verify)?;
+        let protected = self.matching_backup(&dir, current);
         // The state write can fail along with the backup. An old state
         // and its matching copy must not authorize retention either.
-        if hash(&self.read_patiently(&self.layout.main(), MAX_FILE)?) != current.hash {
+        let main = self.read_patiently(&self.layout.main(), MAX_FILE);
+        let latest = self.state_on_disk()?.ok_or(Error::Missing)?;
+        if target(&latest) != target(&state) {
+            return Ok(None);
+        }
+        let protected = protected?;
+        if hash(&main?) != current.hash {
             return Err(Error::Verify);
         }
-        let protected = dir.join(verified.name);
         transferred.newest.insert(dir, protected.clone());
         transferred.retain(self, now);
-        if hash(&self.read(&protected)?) != current.hash {
+        if hash(&self.read_patiently(&protected, MAX_FILE)?) != current.hash {
             return Err(Error::Verify);
         }
         Ok(Some(VerifiedSecond {
             version: current,
             location,
         }))
+    }
+
+    /// A period may have several copies with the same revision. If none
+    /// matches, distinguish an unreadable candidate from different content.
+    fn matching_backup(&self, dir: &Path, current: Version) -> Result<PathBuf, Error> {
+        let mut unread = None;
+        for item in self.disk.list(dir)? {
+            if item.is_dir
+                || !parse_backup(&item.name).is_some_and(|b| b.revision == current.revision)
+            {
+                continue;
+            }
+            let path = dir.join(item.name);
+            match self.read_patiently(&path, MAX_FILE) {
+                Ok(bytes) if hash(&bytes) == current.hash => return Ok(path),
+                Ok(_) => {}
+                Err(e) => {
+                    unread.get_or_insert(e);
+                }
+            }
+        }
+        Err(unread.map_or(Error::Verify, Error::Disk))
     }
 }

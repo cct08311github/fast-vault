@@ -61,11 +61,8 @@ pub fn parts(app: &App) -> Vec<Part> {
                 _ => "保險箱的資料夾讀不到",
             }),
             text(match e {
-                Error::Files(vault_store::Error::Disk(
-                    vault_store::disk::DiskError::Redirected,
-                )) => words::describe(e),
                 Error::Files(_) if app.layout.second.is_some() => format!(
-                    "{}請重新連接第二個備份位置，並確認本機和該位置的讀取權限後再試。",
+                    "{}請重新連接第二個備份位置，並確認兩邊的讀取權限。若位置已更改，請關閉程式，另存保險箱旁的 settings.txt，再將 second= 後的路徑改為原備份的新位置，重新開啟程式。找回副本前不要建立新保險箱。",
                     words::describe(e)
                 ),
                 _ => words::describe(e),

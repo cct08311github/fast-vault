@@ -312,19 +312,17 @@ fn steps(
         return Err("第二位置沒有接回來".into());
     }
     let (mine, theirs) = second.compare(local)?;
-    if !theirs.matches(&before)
-        || !before
-            .iter()
-            .all(|(key, value)| mine.get(key) == Some(value))
-    {
-        report.check(
-            Outcome::Fail,
-            "接回的內容與取走前相同",
-            "內容不同，保留現場",
-        );
-        return Ok(None);
-    }
-    let behind = mine.len() - before.len();
+    let behind = match observations::reconnected(&before, &mine, &theirs) {
+        Ok(behind) => behind,
+        Err(why) => {
+            report.check(
+                Outcome::Fail,
+                "接回後核對離線前的檔案",
+                format!("{why}，保留現場"),
+            );
+            return Ok(None);
+        }
+    };
     if behind == 0 {
         return Err("沒有可核對的離線備份".into());
     }

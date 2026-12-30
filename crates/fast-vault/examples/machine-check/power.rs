@@ -3,7 +3,7 @@
 //! runs at boot with nobody logged on.
 
 use std::io::Write;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -32,6 +32,12 @@ const PASSWORD: &str = "power-check made up 7Qx2";
 const TASK: &str = "FastVaultPowerCheck";
 const MARKER: &str = "power.marker";
 const REMOVING: &str = "removing.marker";
+const CREATING: &str = "power.marker.new";
+const FINISHING: &str = "removing.marker.new";
+const INSTALLED: &str = "installed";
+const INSTALLING: &str = "installed.new";
+const MANUAL: &str = "無法確認本輪標記。保留現場，請人工核對兩端資料夾的身分、內容及同名開機工作，勿逕行刪除或重裝。";
+const RETRY: &str = "請先留存結果，再用原測試目錄執行 power remove，確認清理完成後重試。";
 const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 
 fn now() -> u64 {
@@ -115,6 +121,7 @@ fn resume(log: &Segments) -> Result<&Path, String> {
 
 struct Places {
     dir: PathBuf,
+    id: (u32, u64),
     /// Where what was saved is noted, on another disk if there is one.
     acks: PathBuf,
     ack_id: (u32, u64),
@@ -135,7 +142,8 @@ impl Places {
     fn local(args: &Args, marker: &str) -> Result<Self, String> {
         let dir = Self::dir(args)?;
         let id = directory_id(&hold_dir(&dir)?)?;
-        let marker = read_log(&dir.join(marker))?;
+        let marker =
+            String::from_utf8(read_plain(&dir.join(marker), 1 << 20)?).map_err(|_| MANUAL)?;
         let parts = records(&marker)?;
         let [volume, index, ack, ack_volume, ack_index] = parts.as_slice() else {
             return Err("無法確認測試標記".into());
@@ -154,7 +162,12 @@ impl Places {
         {
             return Err("無法確認測試資料夾".into());
         }
-        Ok(Self { dir, acks, ack_id })
+        Ok(Self {
+            dir,
+            id,
+            acks,
+            ack_id,
+        })
     }
 
     fn check_acks(&self) -> Result<std::fs::File, String> {
@@ -233,19 +246,21 @@ fn save(
     desk: &mut Desk,
     session: &mut Session,
     vault: &vault_core::vault::Vault,
-) -> Result<bool, String> {
+) -> Result<bool, Stop> {
     let (cipher, next) = session
         .begin_save(vault, world!())
-        .map_err(|e| format!("準備存檔失敗：{e:?}"))?;
+        .map_err(|_| Stop::SAVE_PREPARE)?;
     let report = desk.save(&cipher, now() as i64);
     session
         .end_save(next, &report, world!())
-        .map_err(|e| format!("存檔收尾失敗：{e:?}"))?;
+        .map_err(|_| Stop::SAVE_FINISH)?;
     match report.outcome {
         Saved::Saved => Ok(true),
         // Another program holds the file; the program would wait as well.
         Saved::SavedPendingSwap => Ok(false),
-        other => Err(format!("存檔失敗：{other:?}")),
+        Saved::ChangedElsewhere => Err(Stop::SAVE_CHANGED),
+        Saved::RecordsMismatch => Err(Stop::SAVE_MISMATCH),
+        Saved::Failed(_) => Err(Stop::SAVE_WRITE),
     }
 }
 
@@ -261,8 +276,7 @@ fn init(places: &Places) -> Result<(), String> {
     if let KdfParams::Argon2 { memory_bytes, .. } = &mut kdf {
         *memory_bytes = 64 << 10;
     }
-    let mut session =
-        Session::create(PASSWORD, kdf, world!()).map_err(|e| format!("建不了：{e:?}"))?;
+    let mut session = Session::create(PASSWORD, kdf, world!()).map_err(|_| "無法建立測試保險箱")?;
     let mut vault = session.vault().clone();
     let group = vault.groups()[0].id;
     let count = FieldEdit {
@@ -273,44 +287,44 @@ fn init(places: &Places) -> Result<(), String> {
     vault
         .add_entry(&group, &[count], now() as i64, &mut SystemRandom)
         .map_err(|_| "建不了項目")?;
-    if !save(&mut desk, &mut session, &vault)? {
+    if !save(&mut desk, &mut session, &vault).map_err(Stop::record)? {
         return Err("第一次存檔沒有完成".into());
     }
     append(&places.acks(), "0")
 }
 
 /// Opens what the last boot left, as the program would without asking.
-fn open(desk: &mut Desk) -> Result<(Session, u64), String> {
-    let look = desk
-        .look(false)
-        .map_err(|e| format!("讀不了資料夾：{e:?}"))?;
+fn open(desk: &mut Desk) -> Result<(Session, u64), Stop> {
+    let look = desk.look(false).map_err(|_| Stop::OPEN_READ)?;
     let copies = match look {
-        Look::New => return Err("保險箱不見了".into()),
-        Look::Choose(_) => return Err("要使用者選一份才能開".into()),
+        Look::New => return Err(Stop::OPEN_MISSING),
+        Look::Choose(_) => return Err(Stop::OPEN_CHOICE),
         Look::Ready(copies) => copies,
     };
     let (at, opened) = desk
         .open_first(&copies, PASSWORD, world!())
-        .map_err(|e| format!("打不開：{e:?}"))?;
+        .map_err(|_| Stop::OPEN_UNLOCK)?;
     if at != 0 || opened.notices.older_than.is_some() || opened.notices.another_vault {
-        return Err("要使用者確認才能開".into());
+        return Err(Stop::OPEN_CONFIRM);
     }
-    let facts = opened.facts().map_err(|e| format!("打不開：{e:?}"))?;
+    let facts = opened.facts().map_err(|_| Stop::OPEN_FACTS)?;
     let on_disk = desk
         .enter(&facts, &copies, now() as i64)
-        .map_err(|e| format!("換不上：{e:?}"))?;
+        .map_err(|_| Stop::OPEN_SWAP)?;
     let session = opened.into_session(on_disk, false);
     let vault = session.vault();
     let entries = vault.entries();
     let count = entries.first().and_then(|e| vault.field(&e.id, "Password"));
-    let count = count.and_then(|c| c.parse().ok()).ok_or("內容不對")?;
+    let count = count
+        .and_then(|c| c.parse().ok())
+        .ok_or(Stop::OPEN_COUNTER)?;
     Ok((session, count))
 }
 
-fn next(session: &Session, count: u64) -> Result<vault_core::vault::Vault, String> {
+fn next(session: &Session, count: u64) -> Result<vault_core::vault::Vault, Stop> {
     let mut vault = session.vault().clone();
-    let id = vault.entries().first().ok_or("內容不對")?.id;
-    let text = count.checked_add(1).ok_or("計數溢位")?.to_string();
+    let id = vault.entries().first().ok_or(Stop::SAVE_EDIT)?.id;
+    let text = count.checked_add(1).ok_or(Stop::SAVE_OVERFLOW)?.to_string();
     let edit = FieldEdit {
         name: "Password",
         value: Some(&text),
@@ -318,7 +332,7 @@ fn next(session: &Session, count: u64) -> Result<vault_core::vault::Vault, Strin
     };
     vault
         .edit_entry(&id, &[edit], now() as i64)
-        .map_err(|_| "改不了項目")?;
+        .map_err(|_| Stop::SAVE_EDIT)?;
     Ok(vault)
 }
 
@@ -329,35 +343,37 @@ fn names(folder: &Path) -> Result<Vec<String>, String> {
 }
 
 /// After a save that went through nothing is left over, and every backup opens.
-fn tidy(root: &Path) -> Result<usize, String> {
-    let extra = names(root)?
+fn tidy(root: &Path) -> Result<usize, Stop> {
+    let list = |dir: &Path| names(dir).map_err(|_| Stop::BACKUP_LIST);
+    let extra = list(root)?
         .into_iter()
         .any(|n| !["vault.kdbx", "state", "backups"].contains(&n.as_str()));
     if extra {
-        return Err("測試資料夾有多出的檔案".into());
+        return Err(Stop::BACKUP_EXTRA);
     }
     if !root.join("vault.kdbx").is_file() || !root.join("state").is_file() {
-        return Err("少了正式檔或 state".into());
+        return Err(Stop::BACKUP_MISSING);
     }
-    let main = checked_hash(&root.join("vault.kdbx"))?;
+    let main = checked_hash(&root.join("vault.kdbx")).map_err(|_| Stop::BACKUP_READ)?;
     let (mut count, mut copy_of_main) = (0, false);
-    for period in names(&root.join("backups"))? {
+    for period in list(&root.join("backups"))? {
         let folder = root.join("backups").join(period);
-        for name in names(&folder)? {
+        for name in list(&folder)? {
             if parse_recovery(&name).is_some() {
                 continue;
             }
             if parse_backup(&name).is_none() {
-                return Err("備份資料夾有多出的檔案".into());
+                return Err(Stop::BACKUP_NAME);
             }
-            stored(&folder.join(&name), PASSWORD).map_err(|_| "有一份備份打不開")?;
-            copy_of_main |= checked_hash(&folder.join(&name))? == main;
+            stored(&folder.join(&name), PASSWORD).map_err(|_| Stop::BACKUP_OPEN)?;
+            copy_of_main |=
+                checked_hash(&folder.join(&name)).map_err(|_| Stop::BACKUP_READ)? == main;
             count += 1;
         }
     }
     match copy_of_main {
         true => Ok(count),
-        false => Err("最新內容沒有備份".into()),
+        false => Err(Stop::BACKUP_STALE),
     }
 }
 
@@ -396,12 +412,47 @@ enum Stop {
     Unknown(&'static str),
 }
 
+// Keep the writers, reader's allow-list and round-trip tests in sync.
+macro_rules! failures {
+    ($($name:ident => $code:literal),+ $(,)?) => {
+        $(const $name: Self = Self::Fail($code);)+
+        const FAILURES: &[Self] = &[$(Self::$name),+];
+    };
+}
+
 impl Stop {
-    const PRIOR: Self = Self::Fail("FAIL");
-    const OPEN: Self = Self::Fail("FAIL open");
-    const COUNT: Self = Self::Fail("FAIL count-mismatch");
-    const SAVE: Self = Self::Fail("FAIL save");
-    const BACKUP: Self = Self::Fail("FAIL backup");
+    failures! {
+        PRIOR => "FAIL",
+        OPEN => "FAIL open",
+        SAVE => "FAIL save",
+        BACKUP => "FAIL backup",
+        COUNT => "FAIL count-mismatch",
+        OPEN_READ => "FAIL open read",
+        OPEN_MISSING => "FAIL open missing",
+        OPEN_CHOICE => "FAIL open choice",
+        OPEN_UNLOCK => "FAIL open unlock",
+        OPEN_CONFIRM => "FAIL open confirm",
+        OPEN_FACTS => "FAIL open facts",
+        OPEN_SWAP => "FAIL open swap",
+        OPEN_COUNTER => "FAIL open counter",
+        SAVE_EDIT => "FAIL save edit",
+        SAVE_OVERFLOW => "FAIL save overflow",
+        SAVE_PREPARE => "FAIL save prepare",
+        SAVE_CHANGED => "FAIL save changed",
+        SAVE_MISMATCH => "FAIL save mismatch",
+        SAVE_WRITE => "FAIL save write",
+        SAVE_FINISH => "FAIL save finish",
+        SAVE_TIMEOUT => "FAIL save timeout",
+        SAVE_PENDING => "FAIL save pending",
+        SAVE_RETRY => "FAIL save retry",
+        BACKUP_LIST => "FAIL backup list",
+        BACKUP_EXTRA => "FAIL backup extra",
+        BACKUP_MISSING => "FAIL backup missing",
+        BACKUP_READ => "FAIL backup read",
+        BACKUP_NAME => "FAIL backup name",
+        BACKUP_OPEN => "FAIL backup open",
+        BACKUP_STALE => "FAIL backup stale",
+    }
     const ACK: Self = Self::Unknown("UNVERIFIED saved-log");
     const RESULTS: Self = Self::Unknown("UNVERIFIED results-log");
     const CLOCK: Self = Self::Unknown("UNVERIFIED boot-time");
@@ -443,20 +494,12 @@ impl Stop {
                 return error;
             }
         }
-        [
-            Self::PRIOR,
-            Self::OPEN,
-            Self::COUNT,
-            Self::SAVE,
-            Self::BACKUP,
-            Self::ACK,
-            Self::RESULTS,
-            Self::CLOCK,
-            Self::TARGET,
-        ]
-        .into_iter()
-        .find(|s| text == format!("{}\n", s.record()).as_bytes())
-        .unwrap_or(Self::MARK)
+        Self::FAILURES
+            .iter()
+            .copied()
+            .chain([Self::ACK, Self::RESULTS, Self::CLOCK, Self::TARGET])
+            .find(|s| text == format!("{}\n", s.record()).as_bytes())
+            .unwrap_or(Self::MARK)
     }
 
     /// A restart can interrupt the stop marker after the failure was
@@ -524,7 +567,7 @@ fn verify_and_save(args: &Args, places: &Places) -> Result<(), Stop> {
     let disk = WinDisk::new(root.clone());
     let mut desk = Desk::new(Store::new(&disk, layout(&root)));
     let mut step = || -> Result<(), Stop> {
-        let (mut session, count) = open(&mut desk).map_err(|_| Stop::OPEN)?;
+        let (mut session, count) = open(&mut desk)?;
         let catch_up = saved.catch_up(count, args.sabotage).ok_or(Stop::Mismatch {
             actual: count,
             reported: saved.last,
@@ -535,16 +578,19 @@ fn verify_and_save(args: &Args, places: &Places) -> Result<(), Stop> {
         if catch_up {
             note(count)?;
         }
-        let vault = next(&session, count).map_err(|_| Stop::SAVE)?;
+        let vault = next(&session, count)?;
         let done = wait(60, || {
             desk.settled() || desk.retry().is_ok() && desk.settled()
         });
-        if !done || !save(&mut desk, &mut session, &vault).map_err(|_| Stop::SAVE)? {
-            return Err(Stop::SAVE);
+        if !done {
+            return Err(Stop::SAVE_TIMEOUT);
+        }
+        if !save(&mut desk, &mut session, &vault)? {
+            return Err(Stop::SAVE_PENDING);
         }
         let mut count = count + 1;
         note(count)?;
-        let backups = tidy(&root).map_err(|_| Stop::BACKUP)?;
+        let backups = tidy(&root)?;
         append_log(
             results,
             &format!("boot={boot} cut={cut} PASS count={count} backups={backups}"),
@@ -558,13 +604,13 @@ fn verify_and_save(args: &Args, places: &Places) -> Result<(), Stop> {
             .map_err(|_| Stop::TARGET)?;
         let start = Instant::now();
         while seconds.is_none_or(|s| start.elapsed().as_secs() < s) {
-            let vault = next(&session, count).map_err(|_| Stop::SAVE)?;
-            if save(&mut desk, &mut session, &vault).map_err(|_| Stop::SAVE)? {
+            let vault = next(&session, count)?;
+            if save(&mut desk, &mut session, &vault)? {
                 count += 1;
                 note(count)?;
             } else {
                 pause(1000);
-                desk.retry().map_err(|_| Stop::SAVE)?;
+                desk.retry().map_err(|_| Stop::SAVE_RETRY)?;
                 // What is waiting is the newest content.
                 if desk.settled() {
                     count += 1;
@@ -601,10 +647,13 @@ struct NewFolder {
 impl NewFolder {
     fn create(path: PathBuf) -> Result<Self, String> {
         // Refuse a volume without stable IDs before reserving a name.
-        let parent = hold_dir(path.parent().ok_or("缺少上層資料夾")?)?;
+        let parent = hold_dir(path.parent().ok_or("缺少上層資料夾")?)
+            .map_err(|_| "請先建立測試目錄的上層資料夾，並確認它可讀且不是轉接點")?;
         directory_id(&parent)?;
         std::fs::create_dir(&path).map_err(kind)?;
-        let id = directory_id(&hold_dir(&path)?)?;
+        let id = hold_dir(&path)
+            .and_then(|dir| directory_id(&dir))
+            .map_err(|_| MANUAL)?;
         Ok(Self {
             path,
             id,
@@ -623,6 +672,39 @@ impl Drop for NewFolder {
     }
 }
 
+/// Only publish a complete, flushed marker, and never replace an existing
+/// one. A staged file is not evidence that a task was registered.
+fn publish_marker(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let staged = dir.join(format!("{name}.new"));
+    let mut file = std::fs::File::create_new(&staged).map_err(kind)?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(kind)?;
+    drop(file);
+    if read_plain(&staged, 1 << 20)? != bytes {
+        return Err(MANUAL.into());
+    }
+    WinDisk::new(dir.to_owned())
+        .rename(&staged, &dir.join(name))
+        .map_err(|_| MANUAL.into())
+}
+
+/// On explicit removal only, accept a fully written staging marker if
+/// both directory identifiers in it can be checked. Never infer ownership
+/// from an empty folder, a filename alone, or conflicting markers.
+fn removal_marker(args: &Args) -> Result<(Places, &'static str), String> {
+    let dir = Places::dir(args)?;
+    let entries = names(&dir).map_err(|_| MANUAL)?;
+    let mut candidates = [MARKER, CREATING, REMOVING, FINISHING]
+        .into_iter()
+        .filter(|name| entries.iter().any(|entry| entry == name));
+    let marker = candidates.next().ok_or(MANUAL)?;
+    if candidates.next().is_some() {
+        return Err(MANUAL.into());
+    }
+    Ok((Places::local(args, marker).map_err(|_| MANUAL)?, marker))
+}
+
 fn create(args: &Args) -> Result<Places, String> {
     let dir = Places::dir(args)?;
     let target = args
@@ -631,7 +713,11 @@ fn create(args: &Args) -> Result<Places, String> {
         .transpose()?
         .unwrap_or(RELEASE_CUTS);
     if dir.try_exists().map_err(kind)? {
-        return Err("資料夾已經存在，請先確認是否為先前的測試資料".into());
+        return Err(if removal_marker(args).is_ok() {
+            format!("測試目錄已存在。{RETRY}")
+        } else {
+            MANUAL.into()
+        });
     }
     let acks = match args.get("ack-dir") {
         Some(a) => std::path::absolute(a).map_err(kind)?,
@@ -640,13 +726,13 @@ fn create(args: &Args) -> Result<Places, String> {
     if acks != dir && acks.starts_with(&dir) {
         return Err("請將紀錄位置設在測試資料夾以外".into());
     }
+    let mut local = NewFolder::create(dir.clone())?;
     let mut external = if acks == dir {
         None
     } else {
         std::fs::create_dir_all(&acks).map_err(kind)?;
         Some(NewFolder::create(acks.join(made_up("FastVaultCheck")))?)
     };
-    let mut local = NewFolder::create(dir.clone())?;
     let id = local.id;
     let log = external.as_ref().unwrap_or(&local);
     let (acks, aid) = (log.path.clone(), log.id);
@@ -659,23 +745,68 @@ fn create(args: &Args) -> Result<Places, String> {
     if directory_id(&here)? != id || directory_id(&there)? != aid {
         return Err("無法確認新建立的測試資料夾".into());
     }
-    let mut marker = std::fs::File::create_new(dir.join(MARKER)).map_err(kind)?;
     let data = format!("{}\n{}\n{path}\n{}\n{}\n", id.0, id.1, aid.0, aid.1);
-    marker
-        .write_all(data.as_bytes())
-        .and_then(|()| marker.sync_all())
-        .map_err(kind)?;
+    // Keep the external folder as well if staging leaves evidence behind.
     local.recorded = true;
     if let Some(folder) = &mut external {
         folder.recorded = true;
     }
-    append(&dir.join("target"), &target.to_string())?;
-    std::fs::File::create_new(dir.join("results.log")).map_err(kind)?;
+    publish_marker(&dir, MARKER, data.as_bytes()).map_err(|_| {
+        if removal_marker(args).is_ok() {
+            format!("建立測試標記未完成。{RETRY}")
+        } else {
+            MANUAL.into()
+        }
+    })?;
+    append(&dir.join("target"), &target.to_string())
+        .map_err(|_| format!("寫入目標未完成。{RETRY}"))?;
+    std::fs::File::create_new(dir.join("results.log"))
+        .map_err(|_| format!("建立紀錄未完成。{RETRY}"))?;
     Ok(Places {
         dir,
+        id,
         acks,
         ack_id: aid,
     })
+}
+
+fn copy_program(exe: &Path) -> Result<(), String> {
+    let mut source = std::fs::File::open(std::env::current_exe().map_err(kind)?).map_err(kind)?;
+    let mut dest = std::fs::File::create_new(exe).map_err(kind)?;
+    std::io::copy(&mut source, &mut dest).map_err(kind)?;
+    dest.sync_all().map_err(kind)
+}
+
+/// Registration is the only step that can create a task. Even when it
+/// reports failure, removal must query the live action before touching it.
+fn install_at(
+    places: &Places,
+    initialize: impl FnOnce(&Places) -> Result<(), String>,
+    copy: impl FnOnce(&Path) -> Result<(), String>,
+    register: impl FnOnce(&str) -> bool,
+) -> Result<(), String> {
+    let dir = &places.dir;
+    let local = hold_dir(dir).map_err(|_| MANUAL)?;
+    if directory_id(&local)? != places.id {
+        return Err(MANUAL.into());
+    }
+    let _acks = places
+        .check_acks()
+        .map_err(|_| format!("紀錄位置無法核對。{RETRY}"))?;
+    initialize(places).map_err(|_| format!("初始化未完成。{RETRY}"))?;
+    let exe = dir.join("machine-check.exe");
+    copy(&exe).map_err(|_| format!("複製測試程式未完成。{RETRY}"))?;
+    publish_marker(dir, INSTALLED, format!("{TASK}\n").as_bytes())
+        .map_err(|_| format!("寫入安裝標記未完成。{RETRY}"))?;
+    let run = format!(
+        "\"{}\" power loop --dir \"{}\"",
+        exe.display(),
+        dir.display()
+    );
+    if !register(&run) {
+        return Err(format!("無法確認開機工作註冊結果。{RETRY}"));
+    }
+    Ok(())
 }
 
 /// Read only the named task on this computer. Only a confirmed absence is
@@ -778,10 +909,105 @@ fn cleanup_paths(base: PathBuf) -> Result<Vec<PathBuf>, String> {
     Ok(log.paths.into_iter().rev().collect())
 }
 
+const UNEXPECTED: &str = "測試或紀錄資料夾有未辨識的項目，保留兩端資料，請先核對。";
+
+fn plain_file(path: &Path) -> Result<(), String> {
+    let info = std::fs::symlink_metadata(path).map_err(kind)?;
+    let reparse = windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0;
+    if !info.is_file() || info.file_attributes() & reparse != 0 {
+        return Err(UNEXPECTED.into());
+    }
+    Ok(())
+}
+
+fn expected_file(path: &Path, allowed: &[PathBuf]) -> Result<(), String> {
+    if !allowed.iter().any(|p| p == path) {
+        return Err(UNEXPECTED.into());
+    }
+    plain_file(path)
+}
+
+fn hex_name(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// A power loss may leave any of the store's in-flight files in this
+// synthetic vault. Other files, including recovery files, are not ours.
+fn vault_file(name: &str) -> bool {
+    if matches!(name, "state" | "vault.kdbx") {
+        return true;
+    }
+    if let Some(id) = name
+        .strip_prefix("vault.tmp-")
+        .or_else(|| name.strip_prefix("state.tmp-"))
+    {
+        return hex_name(id, 16);
+    }
+    name.strip_prefix("vault.pending-")
+        .or_else(|| name.strip_prefix("vault.previous-"))
+        .and_then(|tail| tail.strip_suffix(".kdbx"))
+        .and_then(|tail| tail.split_once('-'))
+        .is_some_and(|(rev, id)| {
+            hex_name(id, 16) && rev.parse::<u64>().is_ok_and(|n| n.to_string() == rev)
+        })
+}
+
+fn backup_file(name: &str) -> bool {
+    let Some(partial) = name.strip_suffix(".partial") else {
+        return parse_backup(name).is_some();
+    };
+    partial
+        .rsplit_once('.')
+        .is_some_and(|(base, id)| hex_name(id, 16) && parse_backup(base).is_some())
+}
+
+/// Build the entire deletion list before retiring the first file. Keep
+/// every directory open until its children are gone, then remove only
+/// empty directories. An unexpected arrival is never recursively removed.
+#[derive(Default)]
+struct VaultFiles {
+    files: Vec<PathBuf>,
+    dirs: Vec<(PathBuf, std::fs::File)>,
+}
+
+impl VaultFiles {
+    fn inspect(&mut self, dir: &Path, depth: u8) -> Result<(), String> {
+        self.dirs.push((dir.to_owned(), hold_dir(dir)?));
+        for name in names(dir)? {
+            let path = dir.join(&name);
+            match depth {
+                0 if name == "backups" => self.inspect(&path, 1)?,
+                1 if hex_name(&name, 8) => self.inspect(&path, 2)?,
+                _ if (depth == 0 && vault_file(&name)) || (depth == 2 && backup_file(&name)) => {
+                    plain_file(&path)?;
+                    self.files.push(path);
+                }
+                _ => return Err(UNEXPECTED.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(self) -> Result<(), String> {
+        for path in self.files {
+            remove_item(|| std::fs::remove_file(&path))?;
+        }
+        for (path, held) in self.dirs.into_iter().rev() {
+            drop(held);
+            remove_item(|| std::fs::remove_dir(&path))?;
+        }
+        Ok(())
+    }
+}
+
 /// Called only after checking that the task is gone. Keep proof of both
 /// directory identities until the last operation, even on a second run.
-fn clean_files(places: &Places, local: std::fs::File, resuming: bool) -> Result<(), String> {
+fn clean_files(places: &Places, local: std::fs::File, marker: &str) -> Result<(), String> {
     let id = directory_id(&local)?;
+    if id != places.id {
+        return Err(MANUAL.into());
+    }
+    let resuming = matches!(marker, REMOVING | FINISHING);
     let dir = &places.dir;
     let removing = dir.join(REMOVING);
     let external = places.acks != *dir;
@@ -804,9 +1030,21 @@ fn clean_files(places: &Places, local: std::fs::File, resuming: bool) -> Result<
     } else {
         None
     };
-    let mut files = ["machine-check.exe", "installed", "target", "stopped"]
+    let entries = names(dir)?;
+    let staged = matches!(marker, CREATING | FINISHING);
+    if !entries.iter().any(|name| name == marker) || staged && entries.len() != 1 {
+        return Err(MANUAL.into());
+    }
+    let mut files: Vec<_> = entries
+        .iter()
+        .filter(|name| {
+            matches!(
+                name.as_str(),
+                "machine-check.exe" | INSTALLED | INSTALLING | "target" | "stopped"
+            )
+        })
         .map(|name| dir.join(name))
-        .to_vec();
+        .collect();
     files.extend(cleanup_paths(places.results())?);
     let mut acknowledgements = if !external || ack_dir.is_some() {
         cleanup_paths(places.acks())?
@@ -815,26 +1053,31 @@ fn clean_files(places: &Places, local: std::fs::File, resuming: bool) -> Result<
     };
     if !external {
         files.append(&mut acknowledgements);
+    } else if ack_dir.is_some() {
+        for name in names(&places.acks)? {
+            if staged {
+                return Err(MANUAL.into());
+            }
+            expected_file(&places.acks.join(name), &acknowledgements)?;
+        }
     }
-    let marker = if resuming { REMOVING } else { MARKER };
-    if names(dir)?
-        .iter()
-        .any(|n| n != marker && n != "vault" && !files.contains(&dir.join(n)))
-    {
-        return Err("測試資料夾有其他檔案，保留現場".into());
+    let mut vault = VaultFiles::default();
+    for name in entries {
+        if name == "vault" {
+            vault.inspect(&places.vault(), 0)?;
+        } else if name != marker {
+            expected_file(&dir.join(name), &files)?;
+        }
     }
-    if !resuming {
+    if marker != REMOVING {
         WinDisk::new(dir.clone())
-            .rename(&dir.join(MARKER), &removing)
+            .rename(&dir.join(marker), &removing)
             .map_err(|_| "無法保留清理標記")?;
     }
     for file in files {
         remove_item(|| std::fs::remove_file(&file))?;
     }
-    if places.vault().try_exists().map_err(kind)? {
-        hold_dir(&places.vault())?;
-        remove_item(|| std::fs::remove_dir_all(places.vault()))?;
-    }
+    vault.remove()?;
     if let Some(ack_dir) = ack_dir {
         for file in acknowledgements {
             remove_item(|| std::fs::remove_file(&file))?;
@@ -849,39 +1092,56 @@ fn clean_files(places: &Places, local: std::fs::File, resuming: bool) -> Result<
     remove_item(|| std::fs::remove_file(&removing))?;
     drop(local);
     if let Err(e) = std::fs::remove_dir(dir) {
-        let held = hold_dir(dir)?;
-        if directory_id(&held)? == id {
-            let mut file = std::fs::File::create_new(&removing).map_err(kind)?;
-            file.write_all(&proof)
-                .and_then(|()| file.sync_all())
-                .map_err(kind)?;
+        let held = hold_dir(dir).map_err(|_| MANUAL)?;
+        if directory_id(&held).map_err(|_| MANUAL)? == id {
+            publish_marker(dir, REMOVING, &proof).map_err(|_| MANUAL)?;
+        } else {
+            return Err(MANUAL.into());
         }
         return Err(kind(e));
     }
     Ok(())
 }
 
+/// An interrupted legacy append (or a staged write) is only a removable
+/// remnant when no task exists. It never authorizes ending a live task.
+fn check_installation(dir: &Path, managed: bool, registered: bool) -> Result<(), String> {
+    let installed = dir.join(INSTALLED);
+    let staging = dir.join(INSTALLING);
+    let complete = installed.try_exists().map_err(kind)?;
+    let staged = staging.try_exists().map_err(kind)?;
+    if !complete && !staged && !registered {
+        return Ok(());
+    }
+    if !managed || complete == staged || registered && !complete {
+        return Err(MANUAL.into());
+    }
+    let expected = format!("{TASK}\n");
+    let path = if complete { installed } else { staging };
+    let bytes = read_plain(&path, expected.len() as u64).map_err(|_| MANUAL)?;
+    if !expected.as_bytes().starts_with(&bytes) || registered && bytes != expected.as_bytes() {
+        return Err(MANUAL.into());
+    }
+    Ok(())
+}
+
 fn remove(args: &Args) -> Result<(), String> {
     let dir = Places::dir(args)?;
-    let local = hold_dir(&dir)?;
-    let resuming = dir.join(REMOVING).try_exists().map_err(kind)?;
-    let places = Places::local(args, if resuming { REMOVING } else { MARKER })?;
-    let marker = places.dir.join("installed");
-    let marked = marker.try_exists().map_err(kind)?;
+    let local = hold_dir(&dir).map_err(|_| MANUAL)?;
+    let (places, marker) = removal_marker(args)?;
     let managed = places.dir == managed()?;
-    if marked && (!managed || read_log(&marker)? != format!("{TASK}\n")) {
-        return Err("無法確認開機工作標記，保留現場".into());
-    }
-    if managed && registered_here(&places.dir)? {
-        if !marked {
-            return Err("開機工作仍在，但缺少安裝標記。保留現場，請核對工作".into());
+    let registered = managed && registered_here(&places.dir)?;
+    check_installation(&dir, managed, registered)?;
+    if registered {
+        if marker != MARKER {
+            return Err(MANUAL.into());
         }
         let _ = schtasks(&["/End", "/TN", TASK]);
         if !schtasks(&["/Delete", "/TN", TASK, "/F"]) || registered_here(&places.dir)? {
             return Err("無法移除開機工作，保留測試資料".into());
         }
     }
-    clean_files(&places, local, resuming)
+    clean_files(&places, local, marker)
 }
 
 fn status(args: &Args) -> Result<i32, String> {
@@ -969,7 +1229,7 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
     }
     match what {
         "init" => {
-            init(&create(args)?)?;
+            init(&create(args)?).map_err(|_| format!("初始化未完成。{RETRY}"))?;
             Ok(0)
         }
         "install" => {
@@ -977,34 +1237,14 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
                 return Err("開機工作必須由管理員安裝在指定的 Program Files 測試資料夾".into());
             }
             if registered_here(&managed()?)? {
-                return Err("開機工作已經存在，請先確認先前的測試".into());
+                return Err(format!("開機工作已經存在。{RETRY}"));
             }
             let places = create(args)?;
-            let _dir = hold_dir(&places.dir)?;
-            let exe = places.dir.join("machine-check.exe");
-            let installed = init(&places).and_then(|()| {
-                // A copy of our own, which stays where the task expects it.
-                let me = std::env::current_exe().map_err(kind)?;
-                std::fs::copy(me, &exe).map_err(kind)?;
-                let run = format!(
-                    "\"{}\" power loop --dir \"{}\"",
-                    exe.display(),
-                    places.dir.display()
-                );
-                // Record ownership before registration. A failed marker write
-                // must never leave an untracked task. Removal also checks the
-                // live action, so an interrupted registration is safe to retry.
-                append(&places.dir.join("installed"), TASK)?;
-                let made = schtasks(&[
-                    "/Create", "/TN", TASK, "/TR", &run, "/SC", "ONSTART", "/RU", "SYSTEM",
-                ]);
-                // The task keeps the default time limit of three days; each boot starts it anew.
-                match made {
-                    true => Ok(()),
-                    false => Err("建不了開機排程，請以系統管理員執行".into()),
-                }
-            });
-            installed?;
+            install_at(&places, init, copy_program, |run| {
+                schtasks(&[
+                    "/Create", "/TN", TASK, "/TR", run, "/SC", "ONSTART", "/RU", "SYSTEM",
+                ])
+            })?;
             println!("已安裝開機工作。重新開機一次即開始；之後反覆斷電，用 power status 看結果。");
             Ok(0)
         }
@@ -1032,6 +1272,127 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
             Ok(0)
         }
     }
+}
+
+#[test]
+fn interrupted_setup_requires_proof_before_removal_and_can_be_retried() {
+    let root = std::env::current_exe()
+        .unwrap()
+        .with_file_name(made_up("setup-proof"));
+    let dir = root.join("local");
+    let args = Args::parse(
+        ["power", "init", "--dir", dir.to_str().unwrap()]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .unwrap();
+    assert!(create(&args).err().unwrap().contains("上層資料夾"));
+    assert!(!root.exists());
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(removal_marker(&args).is_err());
+    assert_eq!(create(&args).err().as_deref(), Some(MANUAL));
+    assert!(dir.is_dir());
+    std::fs::write(dir.join(CREATING), "1\n").unwrap();
+    assert!(removal_marker(&args).is_err());
+    assert_eq!(read_log(&dir.join(CREATING)).unwrap(), "1\n");
+    std::fs::remove_file(dir.join(CREATING)).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+
+    // Each stage fails in a different way. No executable, task or vault is
+    // used. A later removal must not require an installation to have worked.
+    for stage in ["初始化", "複製", "安裝標記", "註冊"] {
+        let places = create(&args).unwrap();
+        if stage == "安裝標記" {
+            std::fs::write(dir.join(INSTALLING), "FastV").unwrap();
+        }
+        let failed = install_at(
+            &places,
+            |_| {
+                if stage == "初始化" {
+                    Err("private".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |dest| {
+                std::fs::write(dest, "partial").unwrap();
+                if stage == "複製" {
+                    Err("private".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {
+                assert_eq!(stage, "註冊");
+                assert_eq!(read_log(&dir.join(INSTALLED)).unwrap(), format!("{TASK}\n"));
+                false
+            },
+        )
+        .unwrap_err();
+        assert!(failed.contains(stage) && failed.contains("power remove"));
+        assert!(!failed.contains("private"));
+        assert!(create(&args).is_err());
+        let (ours, marker) = removal_marker(&args).unwrap();
+        assert_eq!(marker, MARKER);
+        assert_eq!(
+            check_installation(&dir, true, true).is_ok(),
+            stage == "註冊"
+        );
+        check_installation(&dir, true, false).unwrap();
+        clean_files(&ours, hold_dir(&dir).unwrap(), marker).unwrap();
+        assert!(!dir.exists());
+    }
+    let places = create(&args).unwrap();
+    let marker = dir.join(INSTALLED);
+    std::fs::write(&marker, "FastV").unwrap();
+    assert!(check_installation(&dir, true, false).is_ok());
+    assert!(check_installation(&dir, true, true).is_err());
+    std::fs::write(&marker, "unrelated").unwrap();
+    assert!(check_installation(&dir, true, false).is_err());
+    assert_eq!(read_log(&marker).unwrap(), "unrelated");
+    std::fs::remove_file(marker).unwrap();
+    std::fs::rename(dir.join(MARKER), dir.join(CREATING)).unwrap();
+    assert_eq!(removal_marker(&args).unwrap().1, CREATING);
+    // The staging file can only be the first or last item of the run.
+    assert!(clean_files(&places, hold_dir(&dir).unwrap(), CREATING).is_err());
+    assert_eq!(places.target().unwrap(), 100);
+    assert!(places.results().is_file());
+    std::fs::remove_file(dir.join("target")).unwrap();
+    std::fs::remove_file(places.results()).unwrap();
+    std::fs::copy(dir.join(CREATING), dir.join(MARKER)).unwrap();
+    assert!(removal_marker(&args).is_err());
+    std::fs::remove_file(dir.join(MARKER)).unwrap();
+    clean_files(&places, hold_dir(&dir).unwrap(), CREATING).unwrap();
+    let places = create(&args).unwrap();
+    std::fs::remove_file(dir.join("target")).unwrap();
+    std::fs::remove_file(places.results()).unwrap();
+    std::fs::rename(dir.join(MARKER), dir.join(FINISHING)).unwrap();
+    let (ours, marker) = removal_marker(&args).unwrap();
+    assert_eq!(marker, FINISHING);
+    clean_files(&ours, hold_dir(&dir).unwrap(), marker).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn cleanup_recognizes_only_expected_store_files() {
+    for name in [
+        "vault.tmp-0123456789abcdef",
+        "state.tmp-0123456789abcdef",
+        "vault.pending-12-0123456789abcdef.kdbx",
+        "vault.previous-12-0123456789abcdef.kdbx",
+    ] {
+        assert!(vault_file(name));
+        assert!(!vault_file(&format!("{name}.other")));
+    }
+    assert!(!vault_file("vault.tmp-unknown"));
+    assert!(!vault_file("vault.pending-12x-0123456789abcdef.kdbx"));
+    let backup = "vault-20240229-235959-12-0123456789abcdef.kdbx";
+    assert!(backup_file(backup));
+    assert!(backup_file(&format!("{backup}.0123456789abcdef.partial")));
+    assert!(!backup_file(&format!("{backup}.other.partial")));
+    assert!(!backup_file(
+        "recovery-20240229-235959-0123456789abcdef.kdbx"
+    ));
 }
 
 #[test]
@@ -1089,11 +1450,13 @@ fn setup_preserves_a_bad_log_location_and_can_retry_after_it_is_corrected() {
     );
     let unknown = places.acks.join("saved.log.resume-unknown");
     std::fs::write(&unknown, "not a continuation").unwrap();
-    assert!(clean_files(&places, hold_dir(&local).unwrap(), false).is_err());
+    assert!(clean_files(&places, hold_dir(&local).unwrap(), MARKER).is_err());
     assert_eq!(read_log(&places.acks()).unwrap(), old);
+    assert_eq!(read_log(first).unwrap(), "2\n3");
+    assert_eq!(read_log(second).unwrap(), "3\n");
     assert_eq!(read_log(&unknown).unwrap(), "not a continuation");
     std::fs::remove_file(unknown).unwrap();
-    clean_files(&places, hold_dir(&local).unwrap(), false).unwrap();
+    clean_files(&places, hold_dir(&local).unwrap(), MARKER).unwrap();
     assert!(!local.exists());
     assert!(log.is_dir());
     let scratch = root.join("scratch");
@@ -1143,7 +1506,11 @@ fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
     assert_eq!(read_log(&places.results()).unwrap(), "SKIP ack-dir\n");
     assert!(!dir.join("stopped").exists());
     assert_eq!(status(&args).unwrap(), UNVERIFIED);
-    for (reason, code) in [(Stop::ACK, UNVERIFIED), (Stop::COUNT, 1)] {
+    for (reason, code) in [
+        (Stop::ACK, UNVERIFIED),
+        (Stop::COUNT, 1),
+        (Stop::BACKUP_EXTRA, 1),
+    ] {
         let stopped = dir.join("stopped");
         append(&stopped, &reason.record()).unwrap();
         assert_eq!(status(&args).unwrap(), code);
@@ -1169,23 +1536,45 @@ fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
     assert_eq!(read_log(&places.results()).unwrap(), partial);
     assert_eq!(read_log(&places.acks()).unwrap(), "0\n");
     assert!(!places.vault().exists());
-    let clean = |resuming| {
-        let marker = if resuming { REMOVING } else { MARKER };
-        clean_files(&Places::local(&args, marker)?, hold_dir(&dir)?, resuming)
+    let clean = || {
+        let (ours, marker) = removal_marker(&args)?;
+        clean_files(&ours, hold_dir(&dir)?, marker)
     };
-    // Only the dedicated log may go, not other contents or its parent.
+    // Neither side may lose any evidence before the complete inventory
+    // has been checked, including after an interrupted removal.
+    let vault = places.vault();
+    let period = vault.join("backups").join("01234567");
+    std::fs::create_dir_all(&period).unwrap();
+    let backup = period.join("vault-20240229-235959-12-0123456789abcdef.kdbx");
+    std::fs::write(&backup, "backup").unwrap();
+    std::fs::write(vault.join("vault.kdbx"), "vault").unwrap();
+    std::fs::write(dir.join("stopped"), "FAIL open\n").unwrap();
+    let all_present = || {
+        assert_eq!(read_log(&places.acks()).unwrap(), "0\n");
+        assert_eq!(read_log(&places.results()).unwrap(), partial);
+        assert_eq!(read_log(&dir.join("target")).unwrap(), "100\n");
+        assert_eq!(read_log(&dir.join("stopped")).unwrap(), "FAIL open\n");
+        assert_eq!(read_log(&vault.join("vault.kdbx")).unwrap(), "vault");
+        assert_eq!(read_log(&backup).unwrap(), "backup");
+    };
     let other_file = places.acks.join("keep");
     std::fs::write(&other_file, b"keep").unwrap();
-    assert!(clean(false).is_err());
-    assert!(!places.acks().exists());
-    assert!(check().is_err());
-    assert_eq!(std::fs::read(&other_file).unwrap(), b"keep");
-    assert!(clean(true).is_err());
+    assert!(clean().is_err());
+    all_present();
+    assert!(check().is_ok());
+    std::fs::rename(dir.join(MARKER), dir.join(REMOVING)).unwrap();
+    assert!(clean().is_err());
+    all_present();
     assert_eq!(std::fs::read(&other_file).unwrap(), b"keep");
     std::fs::remove_file(other_file).unwrap();
+    std::fs::write(period.join("unexpected"), "keep").unwrap();
+    assert!(clean().is_err());
+    all_present();
+    std::fs::remove_file(period.join("unexpected")).unwrap();
+    std::fs::remove_file(places.acks()).unwrap();
     std::fs::remove_dir(&places.acks).unwrap();
     // Simulate interruption after the last external operation.
-    clean(true).unwrap();
+    clean().unwrap();
     assert!(!dir.exists());
     assert!(other.is_dir());
     std::fs::remove_dir_all(root).unwrap();
@@ -1252,9 +1641,7 @@ fn incomplete_evidence_stops_before_opening_and_never_reports_a_vault_failure() 
         assert_eq!(Stop::load(&stopped), reason);
         assert_eq!(status(&args).unwrap(), UNVERIFIED);
     }
-    for reason in [
-        Stop::PRIOR,
-        Stop::COUNT,
+    for reason in Stop::FAILURES.iter().copied().chain([
         Stop::Mismatch {
             actual: u64::MAX,
             reported: u64::MAX - 1,
@@ -1265,10 +1652,7 @@ fn incomplete_evidence_stops_before_opening_and_never_reports_a_vault_failure() 
             reported: 10,
             sabotage: false,
         },
-        Stop::SAVE,
-        Stop::OPEN,
-        Stop::BACKUP,
-    ] {
+    ]) {
         std::fs::write(&stopped, format!("{}\n", reason.record())).unwrap();
         assert_eq!(Stop::load(&stopped), reason);
         assert_eq!(status(&args).unwrap(), 1);
@@ -1276,6 +1660,17 @@ fn incomplete_evidence_stops_before_opening_and_never_reports_a_vault_failure() 
     std::fs::write(&stopped, "FAIL unexpected\n").unwrap();
     assert_eq!(Stop::load(&stopped), Stop::MARK);
     assert_eq!(status(&args).unwrap(), UNVERIFIED);
+    std::fs::write(&stopped, "FAIL backup unexpected-content\n").unwrap();
+    assert_eq!(Stop::load(&stopped), Stop::MARK);
+    let vault = places.vault();
+    std::fs::create_dir(&vault).unwrap();
+    assert_eq!(tidy(&vault), Err(Stop::BACKUP_MISSING));
+    std::fs::write(vault.join("private-name"), "private-content").unwrap();
+    let why = tidy(&vault).unwrap_err();
+    assert_eq!(why, Stop::BACKUP_EXTRA);
+    assert_eq!(why.record(), "FAIL backup extra");
+    std::fs::remove_file(vault.join("private-name")).unwrap();
+    std::fs::remove_dir(vault).unwrap();
     let old = "boot=100 cut=no PASS count=1 backups=1\nSKIP ack";
     std::fs::write(places.results(), old).unwrap();
     let log = read_segments(&places.results(), false).unwrap();
@@ -1288,11 +1683,13 @@ fn incomplete_evidence_stops_before_opening_and_never_reports_a_vault_failure() 
     assert!(!places.vault().exists());
     let unrelated = dir.join("keep");
     std::fs::write(&unrelated, b"not ours").unwrap();
-    assert!(clean_files(&places, hold_dir(&dir).unwrap(), false).is_err());
+    assert!(clean_files(&places, hold_dir(&dir).unwrap(), MARKER).is_err());
     assert_eq!(std::fs::read(&unrelated).unwrap(), b"not ours");
+    assert_eq!(read_log(&places.results()).unwrap(), old);
+    assert_eq!(read_log(continuation).unwrap(), "boot=300 cut=yes FAIL\n");
     assert!(Places::local(&args, MARKER).unwrap().check_acks().is_ok());
     std::fs::remove_file(unrelated).unwrap();
-    clean_files(&places, hold_dir(&dir).unwrap(), false).unwrap();
+    clean_files(&places, hold_dir(&dir).unwrap(), MARKER).unwrap();
     assert!(!dir.exists());
     std::fs::remove_dir_all(root).unwrap();
 }

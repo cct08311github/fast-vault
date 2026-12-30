@@ -57,19 +57,21 @@ impl Settings {
                 }
             }
         };
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            return Self::read(text);
-        }
-        // Recover intact numeric lines only. Never guess the encoding of a
-        // backup destination or use a path from a partially readable file.
+        // NUL-filled and some UTF-16 files also pass a UTF-8 check. Recover
+        // intact limits, but never guess a destination or overwrite the file.
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let lines = bytes
-            .split(|b| *b == b'\n')
-            .filter_map(|line| std::str::from_utf8(line.strip_suffix(b"\r").unwrap_or(line)).ok());
-        Self::parse(
-            lines,
-            Some(DiskError::Other(std::io::ErrorKind::InvalidData)),
-        )
+        let mut intact = !bytes.contains(&0);
+        let lines = bytes.split(|b| *b == b'\n').filter_map(|line| {
+            let text = std::str::from_utf8(line.strip_suffix(b"\r").unwrap_or(line));
+            intact &= text.is_ok();
+            text.ok()
+        });
+        let (mut settings, understood) = Self::parse(lines);
+        if !intact || !understood {
+            settings.load_error = Some(DiskError::Other(std::io::ErrorKind::InvalidData));
+            settings.second = None;
+        }
+        settings
     }
 
     pub fn temporary(&self) -> bool {
@@ -104,28 +106,37 @@ impl Settings {
 
     pub fn read(text: &str) -> Self {
         // An editor may have put its mark in front.
-        Self::parse(text.trim_start_matches('\u{feff}').lines(), None)
+        Self::parse(text.trim_start_matches('\u{feff}').lines()).0
     }
 
-    fn parse<'a>(lines: impl Iterator<Item = &'a str>, load_error: Option<DiskError>) -> Self {
-        let mut s = Self {
-            load_error,
-            ..Self::default()
-        };
+    // Older files may have only a subset of the options. Unknown options
+    // alone are not evidence that we can safely update an existing file.
+    fn parse<'a>(lines: impl Iterator<Item = &'a str>) -> (Self, bool) {
+        let mut s = Self::default();
+        let mut recognized = false;
+        let mut valid = true;
         for (name, value) in lines.filter_map(|l| l.split_once('=')) {
-            let known = |all: &[u64]| value.parse().ok().filter(|v| all.contains(v));
-            match name {
-                "idle" => s.idle = known(&IDLE).unwrap_or(s.idle),
-                "unused" => s.unused = known(&UNUSED).unwrap_or(s.unused),
-                "clip" => s.clip = known(&CLIP).unwrap_or(s.clip),
-                "second" if !s.temporary() => {
+            let (field, allowed): (&mut u64, &[u64]) = match name {
+                "idle" => (&mut s.idle, &IDLE),
+                "unused" => (&mut s.unused, &UNUSED),
+                "clip" => (&mut s.clip, &CLIP),
+                "second" => {
                     let path = PathBuf::from(value);
-                    s.second = path.is_absolute().then_some(path);
+                    s.second = (path.is_absolute() && !value.contains('\0')).then_some(path);
+                    recognized |= s.second.is_some();
+                    valid &= value.is_empty() || s.second.is_some();
+                    continue;
                 }
-                _ => {}
+                _ => continue,
+            };
+            if let Some(n) = value.parse().ok().filter(|v| allowed.contains(v)) {
+                *field = n;
+                recognized = true;
+            } else {
+                valid = false;
             }
         }
-        s
+        (s, recognized && valid)
     }
 
     pub fn write(&self) -> String {
@@ -227,6 +238,63 @@ mod tests {
         loaded.step_clip(true);
         assert!(loaded.store(&disk, root).is_err());
         assert_eq!(disk.get(&file).unwrap(), bytes);
+    }
+
+    #[test]
+    fn unrecognizable_or_unsafe_settings_stay_intact_even_when_valid_utf8() {
+        let disk = vault_store::fake::FakeDisk::new();
+        let root = Path::new("/r");
+        let file = root.join(FILE);
+        let utf16: Vec<_> = "idle=1\nclip=5\nsecond=C:\\sample\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for bytes in [
+            b"".as_slice(),
+            b"\0\0\0",
+            b"\xef\xbb\xbf \r\n",
+            &utf16,
+            b"other=1\n",
+            b"idle=0\nclip=7\n",
+            b"unused=5\nsecond=relative\n",
+            b"idle=1\nsecond=some\0thing\n",
+        ] {
+            assert!(std::str::from_utf8(bytes).is_ok());
+            disk.put(&file, bytes);
+            let mut settings = Settings::load(&disk, root);
+            assert!(settings.temporary(), "{bytes:?}");
+            assert_eq!(settings.second, None);
+            assert!(settings.load_advice().contains(FILE));
+            settings.step_idle(true);
+            assert_eq!(
+                settings.store(&disk, root),
+                Err(DiskError::Other(std::io::ErrorKind::InvalidData))
+            );
+            assert_eq!(disk.get(&file).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn a_bad_line_never_enables_a_backup_path_or_erases_intact_limits() {
+        let disk = vault_store::fake::FakeDisk::new();
+        let root = Path::new("/r");
+        let file = root.join(FILE);
+        let path = std::env::temp_dir().join("second");
+        let partial = format!("idle=1\nclip=5\nsecond={}\nunused=\0\n", path.display());
+        disk.put(&file, partial.as_bytes());
+        let settings = Settings::load(&disk, root);
+        assert!(settings.temporary());
+        assert_eq!(settings.second, None);
+        assert_eq!((settings.idle, settings.clip), (1, 5));
+        assert!(settings.store(&disk, root).is_err());
+        assert_eq!(disk.get(&file).unwrap(), partial.as_bytes());
+        // Older files may omit settings and include unrecognized options.
+        disk.put(&file, b"\xef\xbb\xbfidle=2\r\nunused=60\r\nother=1\r\n");
+        let old = Settings::load(&disk, root);
+        assert!(!old.temporary());
+        assert_eq!((old.idle, old.unused), (2, 60));
+        old.store(&disk, root).unwrap();
+        assert_eq!(Settings::load(&disk, root), old);
     }
 
     #[test]

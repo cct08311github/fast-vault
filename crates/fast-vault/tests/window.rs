@@ -571,6 +571,9 @@ fn restore_lists_readable_backups_and_reports_a_missing_location_until_reconnect
     }
     let mut s = Stage::with_settings(&disk, settings);
     s.sees("重新連接第二個備份位置");
+    s.sees("settings.txt");
+    s.sees("不要建立新保險箱");
+    s.click(Act::Look);
     assert!(matches!(s.app.screen, Screen::Stuck(_)));
     disk.set_offline(&other, false);
     s.click(Act::Look);

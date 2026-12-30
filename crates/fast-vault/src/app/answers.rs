@@ -49,7 +49,7 @@ impl App {
                             self.file(FileJob::SecondDone(verified));
                             self.check_code();
                         }
-                        // The pending swap will trigger a fresh verification.
+                        // The newer save or pending swap triggers a fresh check.
                         Ok(None) => {}
                         Err(error) => self.second_error = Some(error),
                     }

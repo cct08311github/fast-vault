@@ -2,6 +2,77 @@
 
 use vault_core::kdbx::Locked;
 
+use crate::checks::{Files, Listing};
+
+pub const CHECK_FOLDER: &str =
+    "若已建立 %LOCALAPPDATA%\\FastVault，工具未自動清理，請保留現場並人工核對資料夾後再重試。";
+
+#[derive(Clone, Default)]
+pub enum TestFolder<T> {
+    #[default]
+    Unused,
+    Starting,
+    Verified(T),
+}
+
+impl<T> TestFolder<T> {
+    pub fn take_verified(&mut self) -> Result<Option<T>, &'static str> {
+        match std::mem::take(self) {
+            Self::Unused => Ok(None),
+            Self::Starting => Err(CHECK_FOLDER),
+            Self::Verified(folder) => Ok(Some(folder)),
+        }
+    }
+}
+
+pub fn active_session(session: Option<(bool, bool)>) -> Result<(), &'static str> {
+    match session {
+        None => Err("無法確認 Windows 工作階段狀態"),
+        Some((false, _)) => Err("Windows 工作階段的連線已中斷"),
+        Some((true, true)) => Err("Windows 工作階段已鎖定"),
+        Some((true, false)) => Ok(()),
+    }
+}
+
+pub fn lock_start(search: bool, session: Option<(bool, bool)>) -> Result<(), &'static str> {
+    active_session(session)?;
+    search.then_some(()).ok_or("解鎖後沒有看到搜尋框")
+}
+
+/// The process can exit while waiting for a reply from the window.
+pub fn lock_result(
+    mut exited: impl FnMut() -> Option<bool>,
+    answers: impl FnOnce() -> bool,
+    observed: Option<bool>,
+    detail: String,
+) -> (Option<bool>, String) {
+    let before = exited();
+    let responsive = before == Some(false) && answers();
+    let unknown = |why: &str| (None, format!("{detail}。{why}"));
+    match (before, exited()) {
+        (Some(true), _) | (_, Some(true)) => {
+            (Some(false), "鎖定驗收期間 FastVault 意外結束".into())
+        }
+        (None, _) | (_, None) => unknown("無法確認 FastVault 是否仍在執行"),
+        _ if !responsive => unknown("FastVault 視窗無回應"),
+        _ => (observed, detail),
+    }
+}
+
+/// The local folder may have new files. The reconnected copy must be
+/// unchanged until the next save.
+pub fn reconnected(before: &Files, local: &Files, second: &Listing) -> Result<usize, &'static str> {
+    let original = before
+        .iter()
+        .all(|(name, hash)| local.get(name) == Some(hash));
+    match (original, second.matches(before)) {
+        (true, true) => Ok(local.len() - before.len()),
+        (false, true) => Err("本機舊檔有缺漏或內容改變"),
+        (true, false) => Err("第二位置的內容與取走前不同"),
+        (false, false) => Err("本機舊檔及第二位置的內容都與取走前不同"),
+    }
+}
+
 /// Some is a verdict. None means that the observation was incomplete.
 pub fn log(read: Result<(bool, Vec<String>), String>) -> (Option<bool>, String) {
     match read {
@@ -105,6 +176,105 @@ pub fn after_close<T>(check: Result<T, String>, close: Result<(), String>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interruption_before_identification_can_only_leave_a_warning() {
+        let mut folder = TestFolder::<u8>::Starting;
+        let warning = folder.take_verified().unwrap_err();
+        assert!(warning.contains("保留") && warning.contains("人工核對"));
+        assert_eq!(folder.take_verified(), Ok(None));
+        folder = TestFolder::Verified(7);
+        assert_eq!(folder.take_verified(), Ok(Some(7)));
+        assert_eq!(folder.take_verified(), Ok(None));
+        assert_eq!(TestFolder::<u8>::Unused.take_verified(), Ok(None));
+    }
+
+    #[test]
+    fn lock_setup_distinguishes_the_session_from_a_missing_search_box() {
+        assert_eq!(lock_start(true, Some((true, false))), Ok(()));
+        assert!(
+            lock_start(false, Some((true, false)))
+                .unwrap_err()
+                .contains("搜尋框")
+        );
+        for (session, reason) in [
+            (None, "無法確認"),
+            (Some((false, false)), "中斷"),
+            (Some((false, true)), "中斷"),
+            (Some((true, true)), "鎖定"),
+        ] {
+            for search in [false, true] {
+                let why = lock_start(search, session).unwrap_err();
+                assert!(why.contains("工作階段") && why.contains(reason));
+                assert!(!why.contains("搜尋框"));
+                let (verdict, detail) = lock_result(|| Some(false), || false, None, why.into());
+                assert_eq!(verdict, None);
+                assert!(detail.contains(why) && detail.contains("無回應"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_exit_during_a_lock_check_overrides_a_missing_event_or_window() {
+        for observed in [Some(true), Some(false), None] {
+            let exited = lock_result(
+                || Some(true),
+                || panic!("window is gone"),
+                observed,
+                String::new(),
+            );
+            assert_eq!(exited.0, Some(false));
+            assert!(exited.1.contains("意外結束"));
+            let mut during = [Some(false), Some(true)].into_iter();
+            assert_eq!(
+                lock_result(|| during.next().unwrap(), || false, observed, String::new()),
+                exited
+            );
+            assert_eq!(
+                lock_result(|| Some(false), || false, observed, String::new()).0,
+                None
+            );
+            assert_eq!(
+                lock_result(|| None, || true, observed, String::new()).0,
+                None
+            );
+            let mut lost = [Some(false), None].into_iter();
+            assert_eq!(
+                lock_result(|| lost.next().unwrap(), || true, observed, "sample".into()).0,
+                None
+            );
+            assert_eq!(
+                lock_result(|| Some(false), || true, observed, "sample".into()),
+                (observed, "sample".into())
+            );
+        }
+    }
+
+    #[test]
+    fn reconnect_distinguishes_changed_local_files_from_changed_copies() {
+        let before = Files::from([("old".into(), [1; 32])]);
+        let mut local = before.clone();
+        let mut second = Listing {
+            files: before.clone(),
+            empty_period: false,
+        };
+        assert_eq!(reconnected(&before, &local, &second), Ok(0));
+        local.insert("new".into(), [2; 32]);
+        assert_eq!(reconnected(&before, &local, &second), Ok(1));
+        local.insert("old".into(), [3; 32]);
+        let why = reconnected(&before, &local, &second).unwrap_err();
+        assert!(why.contains("本機") && !why.contains("第二位置"));
+        local.clear();
+        assert_eq!(reconnected(&before, &local, &second), Err(why));
+        second.files.clear();
+        let both = reconnected(&before, &local, &second).unwrap_err();
+        assert!(both.contains("本機") && both.contains("第二位置"));
+        let why = reconnected(&before, &before, &second).unwrap_err();
+        assert!(why.contains("第二位置") && !why.contains("本機"));
+        second.files = before.clone();
+        second.empty_period = true;
+        assert_eq!(reconnected(&before, &before, &second), Err(why));
+    }
 
     #[test]
     fn known_errors_matter_even_without_the_running_marker() {

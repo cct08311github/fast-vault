@@ -35,6 +35,11 @@ pub enum Error {
     /// Newer content is there but cannot be read just now. Try again, or have
     /// the user decide to go on without it.
     Unread,
+    /// Do not open a session until a fresh look confirms the applied choice.
+    ChoiceUnconfirmed {
+        reason: vault_store::disk::DiskError,
+        state_not_written: bool,
+    },
     /// The typed recovery code is not what was printed.
     RecoveryCode,
 }

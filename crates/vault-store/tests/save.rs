@@ -44,6 +44,25 @@ fn main_of(d: &FakeDisk) -> Option<Vec<u8>> {
     d.get(&main_path())
 }
 
+fn before_read_number(
+    d: &FakeDisk,
+    path: PathBuf,
+    n: usize,
+    run: impl FnOnce(&FakeDisk, &Path) + Send + 'static,
+) {
+    let seen = std::cell::Cell::new(0);
+    d.before_read(
+        move |p| {
+            if p != path {
+                return false;
+            }
+            seen.set(seen.get() + 1);
+            seen.get() == n
+        },
+        run,
+    );
+}
+
 fn pending_of(s: &Store, d: &FakeDisk) -> Vec<Vec<u8>> {
     let startup = s.startup().unwrap();
     startup
@@ -244,6 +263,94 @@ fn the_second_location_does_not_affect_saving() {
     assert!(s.record_second_ok(checked, NOW).unwrap());
     assert_eq!(s.state().unwrap().second_ok, Some(NOW));
     assert_eq!(contents(&d, Path::new("/second/11111111")).len(), 2);
+}
+
+#[test]
+fn a_busy_second_copy_is_retried_and_never_reported_as_different() {
+    for read in [2, 3] {
+        for release in [true, false] {
+            let d = with_v1();
+            let mut s = store(&d);
+            let first = s.sync_current_to_second(NOW).unwrap().unwrap();
+            assert!(s.record_second_ok(first, NOW).unwrap());
+            let location = Path::new("/second/11111111");
+            let copy = d
+                .files()
+                .into_iter()
+                .find(|p| p.starts_with(location))
+                .unwrap();
+            // Existing copy during transfer, candidate verification, final check.
+            before_read_number(&d, copy.clone(), read, move |disk, p| {
+                disk.set_closed(p, true);
+                if release {
+                    disk.release_after(2);
+                }
+            });
+            let result = s.sync_current_to_second(NOW + 1);
+            if release {
+                let proof = result.unwrap().unwrap();
+                assert!(s.record_second_ok(proof, NOW + 1).unwrap());
+                assert_eq!(s.state().unwrap().second_ok, Some(NOW + 1));
+            } else {
+                assert_eq!(result, Err(vault_store::Error::Disk(DiskError::Busy)));
+                assert_eq!(s.state().unwrap().second_ok, Some(NOW));
+            }
+            assert_eq!(d.get(&copy).unwrap(), V1);
+        }
+    }
+}
+
+#[test]
+fn a_missing_record_during_the_last_check_is_not_a_new_save() {
+    let d = with_v1();
+    let s = store(&d);
+    d.before_read(
+        |p| p == main_path(),
+        |disk, _| disk.delete(&layout().state()),
+    );
+    assert_eq!(
+        s.sync_current_to_second(NOW),
+        Err(vault_store::Error::Missing)
+    );
+    assert_eq!(main_of(&d).unwrap(), V1);
+    assert_eq!(contents(&d, Path::new("/second/11111111")), [V1]);
+}
+
+#[test]
+fn a_save_overtaking_a_second_check_defers_retention_until_the_next_transfer() {
+    for during_transfer in [true, false] {
+        let d = with_v1();
+        let mut s = store(&d);
+        let first = s.sync_current_to_second(NOW).unwrap().unwrap();
+        assert!(s.record_second_ok(first, NOW).unwrap());
+        let dir = Path::new("/second/11111111");
+        for i in 0..24 {
+            let old = s.backup(&K1, 0, NOW - 900 * 86_400 + i, b"old").unwrap();
+            d.put(&dir.join(old.file_name().unwrap()), b"old");
+            d.delete(&old);
+        }
+        let before = contents(&d, dir);
+        d.before_read(
+            move |p| {
+                if during_transfer {
+                    p.starts_with(layout().period(&K1))
+                } else {
+                    p == main_path()
+                }
+            },
+            |disk, _| saved(&mut store(disk), V2, 2, Some((V1, 1))),
+        );
+        assert_eq!(s.sync_current_to_second(NOW + 1), Ok(None));
+        assert_eq!(main_of(&d).unwrap(), V2);
+        assert_eq!(contents(&d, dir), before);
+        let mut latest = store(&d);
+        assert_eq!(latest.state().unwrap().second_ok, Some(NOW));
+        let proof = latest.sync_current_to_second(NOW + 2).unwrap().unwrap();
+        assert!(latest.record_second_ok(proof, NOW + 2).unwrap());
+        let after = contents(&d, dir);
+        assert_eq!(after.len(), 20);
+        assert!(after.contains(&V2.to_vec()));
+    }
 }
 
 #[test]
@@ -617,6 +724,145 @@ fn conflict() -> FakeDisk {
     d.set_busy(&main_path(), false);
     d.put(&main_path(), V3);
     d
+}
+
+#[test]
+fn a_busy_check_before_the_choice_does_not_commit_or_retire_anything() {
+    let d = conflict();
+    let mut s = store(&d);
+    let before = s.state();
+    before_read_number(&d, main_path(), 2, |disk, p| disk.set_closed(p, true));
+    assert_eq!(
+        s.resolve(Some(copy(V3, 3, K2)), &[copy(V2, 2, K1)], VAULT, None, NOW),
+        Err(vault_store::Error::Disk(DiskError::Busy))
+    );
+    d.set_closed(&main_path(), false);
+    assert_eq!(s.state(), before);
+    assert_eq!(store(&d).state(), before);
+    assert_eq!(main_of(&d).unwrap(), V3);
+    assert_eq!(pending_of(&s, &d), [V2]);
+}
+
+#[test]
+fn an_applied_choice_reports_a_late_lock_with_its_record_warning() {
+    for cannot_write in [false, true] {
+        let d = conflict();
+        let mut s = store(&d);
+        d.set_read_only(&layout().state(), cannot_write);
+        before_read_number(&d, main_path(), 3, |disk, p| disk.set_closed(p, true));
+        let chosen = copy(V3, 3, K2);
+        let (swap, warnings) = s
+            .resolve(Some(chosen), &[copy(V2, 2, K1)], VAULT, None, NOW)
+            .unwrap();
+        assert_eq!(swap, Swap::Unconfirmed(DiskError::Busy));
+        assert_eq!(warnings.state_not_written, cannot_write);
+        assert_eq!(s.state_unsaved(), cannot_write);
+        assert_eq!(s.state().unwrap().current, Some(chosen.version));
+        assert!(backups(&d).contains(&V2.to_vec()));
+        d.set_read_only(&layout().state(), false);
+        d.set_closed(&main_path(), false);
+        assert!(s.flush_state());
+        assert_eq!(main_of(&d).unwrap(), V3);
+        assert_eq!(store(&d).startup().unwrap().action, Action::Open);
+    }
+}
+
+#[test]
+fn both_choice_checks_outlast_a_short_lock_on_the_main_file() {
+    for n in [2, 3] {
+        let d = conflict();
+        let mut s = store(&d);
+        before_read_number(&d, main_path(), n, |disk, p| {
+            disk.set_closed(p, true);
+            disk.release_after(2);
+        });
+        let decision = s.resolve(Some(copy(V3, 3, K2)), &[copy(V2, 2, K1)], VAULT, None, NOW);
+        assert_eq!(decision, Ok((Swap::Done, Warnings::default())));
+        assert_eq!(s.startup().unwrap().action, Action::Open);
+        assert_eq!(main_of(&d).unwrap(), V3);
+        assert!(backups(&d).contains(&V2.to_vec()));
+    }
+}
+
+#[test]
+fn an_unreadable_retired_main_is_preserved_and_reported_as_busy() {
+    for released_during_rollback in [true, false] {
+        let d = conflict();
+        let mut s = store(&d);
+        let before = s.state();
+        let retired = |p: &Path| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("vault.pending-3-"))
+        };
+        d.before_read(retired, move |disk, path| {
+            disk.set_closed(path, true);
+            if released_during_rollback {
+                disk.release_after(6);
+            }
+        });
+        assert_eq!(
+            s.resolve(None, &[copy(V3, 3, K2), copy(V2, 2, K1)], VAULT, None, NOW),
+            Err(vault_store::Error::Disk(DiskError::Busy))
+        );
+        assert_eq!(store(&d).state(), before);
+        assert!(s.backed_up(&K2, &vault_store::hash(V3)));
+        if released_during_rollback {
+            assert_eq!(main_of(&d).as_deref(), Some(V3));
+            assert_eq!(pending_of(&store(&d), &d), [V2]);
+        } else {
+            let path = d.files().into_iter().find(|p| retired(p)).unwrap();
+            d.set_closed(&path, false);
+            assert_eq!(main_of(&d), None);
+            let pending = pending_of(&store(&d), &d);
+            assert!(pending.contains(&V2.to_vec()));
+            assert!(pending.contains(&V3.to_vec()));
+        }
+    }
+}
+
+#[test]
+fn a_failed_retirement_sync_restores_the_main_name_when_free() {
+    let d = conflict();
+    let mut s = store(&d);
+    let before = s.state();
+    d.before_read(
+        |p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("vault.pending-3-"))
+        },
+        |disk, _| disk.set_fail_sync(true),
+    );
+    let result = s.resolve(None, &[copy(V3, 3, K2), copy(V2, 2, K1)], VAULT, None, NOW);
+    assert!(matches!(result, Err(vault_store::Error::Disk(_))));
+    d.set_fail_sync(false);
+    assert_eq!(main_of(&d).as_deref(), Some(V3));
+    assert_eq!(store(&d).state(), before);
+    assert_eq!(pending_of(&store(&d), &d), [V2]);
+    assert!(s.backed_up(&K2, &vault_store::hash(V3)));
+}
+
+#[test]
+fn a_failed_retirement_sync_keeps_an_arriving_file_and_the_original() {
+    let d = conflict();
+    let mut s = store(&d);
+    d.before_read(
+        |p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("vault.pending-3-"))
+        },
+        |disk, _| {
+            disk.put(&main_path(), b"external");
+            disk.set_fail_sync(true);
+        },
+    );
+    let result = s.resolve(None, &[copy(V3, 3, K2), copy(V2, 2, K1)], VAULT, None, NOW);
+    assert!(matches!(result, Err(vault_store::Error::Disk(_))));
+    d.set_fail_sync(false);
+    assert_eq!(main_of(&d).unwrap(), b"external");
+    let pending = pending_of(&store(&d), &d);
+    assert!(pending.contains(&V2.to_vec()));
+    assert!(pending.contains(&V3.to_vec()));
+    assert!(s.backed_up(&K2, &vault_store::hash(V3)));
 }
 
 #[test]

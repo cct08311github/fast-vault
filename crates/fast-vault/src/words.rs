@@ -49,6 +49,10 @@ pub fn describe(e: &Error) -> String {
         Error::WeakPassword(w) => weak(*w).into(),
         Error::NotInPlace => "最近的內容還沒換上正式檔，請等「已儲存」之後再試。".into(),
         Error::Unread => "有一份副本或存檔紀錄暫時讀不到，可能正被其他程式使用。請稍後再試。若要先開可讀的副本，請先確認版本。其他副本會保留，之後可再選擇。".into(),
+        Error::ChoiceUnconfirmed { reason, state_not_written } => {
+            let record = if *state_not_written { "存檔紀錄尚未寫入磁碟。" } else { "" };
+            format!("已處理副本選擇，但還無法核對正式檔。{record}{}請先確認重新列出的副本再繼續。", file(&FileError::Disk(*reason)))
+        }
         Error::RecoveryCode => "復原碼有誤，請照紙上再輸入一次。".into(),
     }
 }
@@ -93,6 +97,7 @@ fn unexpected(e: &Error) -> Option<(&'static str, Cause)> {
             FileError::NotRecorded => files("NotRecorded"),
         },
         Error::Unread | Error::MixedOpenFailure => files("Unread"),
+        Error::ChoiceUnconfirmed { .. } => files("ChoiceUnconfirmed"),
         Error::SaveInProgress
         | Error::NewPasswordFirst
         | Error::WrongPassword
@@ -150,6 +155,9 @@ pub fn second(error: FileError) -> String {
         }
         FileError::Disk(DiskError::Redirected) => {
             "第二個備份位置不支援連結或掛載資料夾，請選擇實際資料夾".into()
+        }
+        FileError::Disk(DiskError::Busy) => {
+            "第二個備份位置未完整同步，檔案正被其他程式使用，請稍後再試。".into()
         }
         _ => "第二個備份位置未完整同步，請確認連線和檔案".into(),
     }
@@ -333,6 +341,20 @@ mod tests {
             ))),
         ] {
             assert_eq!(unexpected(&e), None, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn an_applied_choice_is_not_described_as_a_conflict() {
+        for state_not_written in [false, true] {
+            let words = describe(&Error::ChoiceUnconfirmed {
+                reason: DiskError::Busy,
+                state_not_written,
+            });
+            assert!(words.contains("已處理副本選擇"));
+            assert!(words.contains("正被其他程式使用"));
+            assert_eq!(words.contains("存檔紀錄尚未寫入"), state_not_written);
+            assert!(!words.contains("改變了"));
         }
     }
 

@@ -323,6 +323,29 @@ impl WinDisk {
         }
     }
 
+    // The move already succeeded. Retry only the read; returning Busy here
+    // would tell the store to try moving a name that no longer exists.
+    fn verify_moved(
+        new: Hash,
+        mut read: impl FnMut() -> Result<Vec<u8>, DiskError>,
+    ) -> Result<(), DiskError> {
+        let mut left = TRIES;
+        loop {
+            match read() {
+                Ok(bytes) if hash(&bytes) == new => return Ok(()),
+                Ok(_) | Err(DiskError::TooLarge) => return Err(DiskError::AlreadyExists),
+                Err(DiskError::Busy) if left > 1 => {
+                    left -= 1;
+                    std::thread::sleep(Duration::from_millis(PAUSE));
+                }
+                // As in move_into_empty, leave the operation pending for
+                // startup or the next check on the saving lane.
+                Err(DiskError::Busy) => return Err(DiskError::Other(io::ErrorKind::ResourceBusy)),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     // Both moves are non-replacing. If somebody takes the main name between
     // them, that file stays and both of our versions remain visible at startup.
     fn install_checked(
@@ -358,12 +381,7 @@ impl WinDisk {
         }
         // A successful rename moved the name. Verify it before retiring the
         // checked original. A change or an inconclusive read leaves both.
-        if !self
-            .read(to, MAX_FILE)
-            .is_ok_and(|bytes| hash(&bytes) == new)
-        {
-            return Err(DiskError::AlreadyExists);
-        }
+        Self::verify_moved(new, || self.read(to, MAX_FILE))?;
         retire_held(&target).map_err(|e| {
             let _ = told(e);
             DiskError::AlreadyExists
@@ -465,23 +483,63 @@ mod tests {
     use vault_store::files::Action;
     use vault_store::names::Layout;
 
-    fn place() -> (WinDisk, Layout, PathBuf) {
+    struct TestFolder(PathBuf);
+
+    impl Drop for TestFolder {
+        fn drop(&mut self) {
+            let result = fs::remove_dir_all(&self.0);
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+
+    fn place() -> (WinDisk, Layout, PathBuf, TestFolder) {
         let root = std::env::current_exe()
             .unwrap()
             .parent()
             .unwrap()
             .join(format!("swap-{:016x}", getrandom::u64().unwrap()));
         let disk = WinDisk::new(root.clone());
-        disk.create_dir(&root).unwrap();
+        // Reserve a new directory exclusively before taking responsibility
+        // for cleanup. Never adopt a pre-existing directory.
+        WinDisk::create_private_dir(&root).unwrap();
+        let folder = TestFolder(root.clone());
         let new = root.join("vault.pending-2-0123456789abcdef.kdbx");
         disk.create_new(&new, b"new").unwrap();
-        (disk, Layout { root, second: None }, new)
+        (disk, Layout { root, second: None }, new, folder)
+    }
+
+    #[test]
+    fn a_busy_read_after_installation_never_repeats_the_move() {
+        let mut reads = 0;
+        let retried = WinDisk::verify_moved(hash(b"new"), || {
+            reads += 1;
+            if reads == 1 {
+                Err(DiskError::Busy)
+            } else {
+                Ok(b"new".to_vec())
+            }
+        });
+        assert_eq!(retried, Ok(()));
+        assert_eq!(reads, 2);
+        let mut reads = 0;
+        let waiting = WinDisk::verify_moved(hash(b"new"), || {
+            reads += 1;
+            Err(DiskError::Busy)
+        });
+        assert_eq!(reads, TRIES);
+        assert_eq!(waiting, Err(DiskError::Other(io::ErrorKind::ResourceBusy)));
+        assert_eq!(
+            WinDisk::verify_moved(hash(b"new"), || Ok(b"different".to_vec())),
+            Err(DiskError::AlreadyExists)
+        );
     }
 
     #[test]
     fn another_file_arriving_during_install_survives_the_move_and_rollback() {
         for present in [true, false] {
-            let (disk, layout, new) = place();
+            let (disk, layout, new, _folder) = place();
             let main = layout.main();
             let old = present.then(|| Version::of(b"old", 1));
             if present {
@@ -505,7 +563,7 @@ mod tests {
 
     #[test]
     fn failed_install_restores_the_checked_file_and_leaves_the_save_waiting() {
-        let (disk, layout, new) = place();
+        let (disk, layout, new, _folder) = place();
         let main = layout.main();
         disk.create_new(&main, b"old").unwrap();
         let old = Version::of(b"old", 1);

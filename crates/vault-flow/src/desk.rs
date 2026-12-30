@@ -396,7 +396,8 @@ impl<'a> Desk<'a> {
         let start = self.store.startup()?;
         self.all_read(&start)?;
         let (version, key_id) = (opened.version, opened.key_id);
-        let (vault_id, grants) = (opened.vault_id, Some(opened.grants));
+        let backup = opened.place == Place::Backup;
+        let (vault_id, grants) = (opened.vault_id, (!backup).then_some(opened.grants));
         let on_disk = seen.iter().filter(|c| c.place != Place::Backup);
         let others = on_disk.filter(|c| c.hash != version.hash);
         // Of the main file only the record may know the revision.
@@ -404,40 +405,37 @@ impl<'a> Desk<'a> {
         let revision = |c: &Copy| recorded.filter(|v| v.hash == c.hash).map(|v| v.revision);
         let named = |c: &Copy| c.named(revision(c).unwrap_or(version.revision));
         let others: Vec<files::Copy> = others.map(named).collect();
-        if opened.place == Place::Backup {
-            self.store.resolve(None, &others, vault_id, None, now)?;
-            return Ok(Entered {
-                base: None,
-                main_key_id: key_id,
-            });
-        }
-
         let state = self.store.state().filter(|s| s.vault_id == vault_id);
         let newest = state.as_ref().and_then(|s| s.pending.or(s.current));
         let period = state
             .as_ref()
             .and_then(|s| s.pending_key_id.or(s.current_key_id));
-        let recorded = !matches!(start.action, Action::Ask | Action::ChooseReplacement)
+        let recorded = !backup
+            && !matches!(start.action, Action::Ask | Action::ChooseReplacement)
             && newest.is_some_and(|v| v.hash == version.hash)
             && period == Some(key_id)
             && state.as_ref().is_some_and(|s| s.grants == grants);
-        let swap = if recorded {
+        let (swap, warnings) = if recorded {
             self.store.confirm_password(version.hash);
-            self.retry()?.0
+            self.retry()?
         } else {
-            let chosen = files::Copy { version, key_id };
-            let done = self
-                .store
-                .resolve(Some(chosen), &others, vault_id, grants, now)?;
-            self.refused = done.1.refused;
-            done.0
+            let chosen = (!backup).then_some(files::Copy { version, key_id });
+            self.store.resolve(chosen, &others, vault_id, grants, now)?
         };
-        if swap == Swap::NeedsChoice {
-            return Err(Error::Files(vault_store::Error::NotCovered));
+        self.refused = warnings.refused;
+        match swap {
+            Swap::NeedsChoice => return Err(Error::Files(vault_store::Error::NotCovered)),
+            Swap::Unconfirmed(reason) => {
+                return Err(Error::ChoiceUnconfirmed {
+                    reason,
+                    state_not_written: warnings.state_not_written,
+                });
+            }
+            _ => {}
         }
         let main_period = self.store.state().and_then(|s| s.current_key_id);
         Ok(Entered {
-            base: Some(version),
+            base: (!backup).then_some(version),
             main_key_id: main_period.unwrap_or(key_id),
         })
     }

@@ -73,6 +73,9 @@ pub enum Swap {
     Done,
     /// The main file is still occupied; try again later.
     Waiting,
+    /// The choice has been applied. Re-read the file before entering the
+    /// vault, without repeating the choice or treating a read error as a change.
+    Unconfirmed(DiskError),
     NeedsChoice,
     /// The waiting file has another master password: see `confirm_password`.
     NeedsPassword,
@@ -629,17 +632,28 @@ impl Store<'_> {
             .root
             .join(names::pending_name(version.revision)?);
         self.patiently(|| self.disk.rename(&main, &path))?;
-        if !self
-            .read_patiently(&path, MAX_FILE)
-            .is_ok_and(|b| hash(&b) == version.hash)
-        {
-            if self.patiently(|| self.disk.rename(&path, &main)).is_ok() {
-                let _ = self.patiently(|| self.disk.sync(&main));
-            }
-            return Err(Error::NotCovered);
+        let result = match self.read_patiently(&path, MAX_FILE) {
+            Ok(bytes) if hash(&bytes) == version.hash => self
+                .patiently(|| self.disk.sync(&path))
+                .map_err(Error::Disk),
+            Ok(_) | Err(DiskError::NotFound | DiskError::TooLarge) => Err(Error::NotCovered),
+            Err(e) => Err(Error::Disk(e)),
+        };
+        if result.is_err() && self.patiently(|| self.disk.rename(&path, &main)).is_ok() {
+            // Non-replacing rename. If a new main file arrived, both stay.
+            let _ = self.patiently(|| self.disk.sync(&main));
         }
-        self.patiently(|| self.disk.sync(&path))?;
-        Ok(())
+        result
+    }
+
+    /// A missing file can be the expected result of a choice. An unavailable
+    /// file cannot tell us whether the choice still covers everything.
+    fn choice_main(&self) -> Result<Option<Hash>, DiskError> {
+        match self.read_patiently(&self.layout.main(), MAX_FILE) {
+            Ok(bytes) => Ok(Some(hash(&bytes))),
+            Err(DiskError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Carries out the user's choice. `unchosen` copies are first put into the
@@ -658,11 +672,7 @@ impl Store<'_> {
     ) -> Result<(Swap, Warnings), Error> {
         self.flush_state();
         let main_path = self.layout.main();
-        let main_hash = match self.read_patiently(&main_path, MAX_FILE) {
-            Ok(bytes) => Some(hash(&bytes)),
-            Err(DiskError::NotFound) => None,
-            Err(e) => return Err(e.into()),
-        };
+        let main_hash = self.choice_main()?;
         let pending = self.pending_files()?;
         // The user was not shown the replaced ones.
         let mut shown = pending.clone();
@@ -693,8 +703,7 @@ impl Store<'_> {
             };
             self.keep_copy(c, path, now)?;
         }
-        let checked = main_hash.map_or(MainFile::Missing, MainFile::Present);
-        if self.main_file() != checked {
+        if self.choice_main()? != main_hash {
             return Err(Error::NotCovered);
         }
 
@@ -750,10 +759,11 @@ impl Store<'_> {
         let written = !self.state_unsaved();
         self.hold(state.clone(), written);
         let Some(new) = waiting else {
-            if self.main_file() != chosen_hash.map_or(MainFile::Missing, MainFile::Present) {
-                return Err(Error::NotCovered);
-            }
-            return Ok((Swap::Done, warnings));
+            return match self.choice_main() {
+                Ok(observed) if observed == chosen_hash => Ok((Swap::Done, warnings)),
+                Ok(_) => Err(Error::NotCovered),
+                Err(e) => Ok((Swap::Unconfirmed(e), warnings)),
+            };
         };
         let file = find(new.hash).ok_or(Error::Missing)?;
         let swap = match self.swap(&file.path, new.hash, state.current) {

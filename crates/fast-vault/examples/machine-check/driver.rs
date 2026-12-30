@@ -32,7 +32,7 @@ use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKno
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PWSTR, w};
 
-use crate::observations::{self, SaveProblem};
+use crate::observations::{self, SaveProblem, TestFolder};
 
 const CF_UNICODETEXT: u32 = 13;
 const MARKER: &str = "machine-check.marker";
@@ -279,15 +279,15 @@ pub fn made_up(prefix: &str) -> String {
 // ----- What is to be taken away at the end -----
 
 struct Made {
-    /// The vault folder, if this program made it and is not to keep it.
-    root: Option<(PathBuf, (u32, u64))>,
+    /// Only a verified folder can be handed to cleanup.
+    root: TestFolder<(PathBuf, (u32, u64))>,
     /// FastVault processes this program started, as numbers.
     running: Vec<usize>,
     clipboard: bool,
 }
 
 static MADE: Mutex<Made> = Mutex::new(Made {
-    root: None,
+    root: TestFolder::Unused,
     running: Vec::new(),
     clipboard: false,
 });
@@ -303,6 +303,12 @@ pub fn clean_up() {
 
 fn finish(close_handles: bool) {
     let mut made = made();
+    let folder = made.root.take_verified();
+    // A normal launch error carries this warning back to the caller. A
+    // console interruption or panic may never return there.
+    if !close_handles && let Err(why) = &folder {
+        let _ = writeln!(std::io::stderr(), "注意：{why}");
+    }
     for process in made.running.drain(..) {
         // SAFETY: a handle of a process started here and still open.
         unsafe {
@@ -316,7 +322,7 @@ fn finish(close_handles: bool) {
             }
         }
     }
-    if let Some((root, id)) = made.root.take() {
+    if let Ok(Some((root, id))) = folder {
         let gone = !any_fastvault()
             && wait(10, || {
                 hold_dir(&root).and_then(|d| directory_id(&d)).ok() == Some(id)
@@ -386,7 +392,9 @@ pub fn claim_folder() -> Result<PathBuf, String> {
 
 /// Leaves the folder for a later run of this program.
 pub fn keep_folder(secret: &str) -> Result<(), String> {
-    let (root, id) = made().root.clone().ok_or("沒有可以保留的資料夾")?;
+    let TestFolder::Verified((root, id)) = made().root.clone() else {
+        return Err("沒有可以保留的資料夾".into());
+    };
     let dir = hold_dir(&root)?;
     if directory_id(&dir)? != id {
         return Err("測試資料夾已變動".into());
@@ -396,7 +404,7 @@ pub fn keep_folder(secret: &str) -> Result<(), String> {
     writeln!(marker, "{} {} {now} {secret}", id.0, id.1)
         .and_then(|()| marker.sync_all())
         .map_err(|e| e.kind().to_string())?;
-    made().root = None;
+    made().root = TestFolder::Unused;
     Ok(())
 }
 
@@ -425,7 +433,7 @@ pub fn kept_folder() -> Result<(PathBuf, String, u64), String> {
 
 pub fn drop_folder(root: PathBuf) -> Result<(), String> {
     let id = directory_id(&hold_dir(&root)?)?;
-    made().root = Some((root, id));
+    made().root = TestFolder::Verified((root, id));
     Ok(())
 }
 
@@ -911,8 +919,16 @@ impl Vaulted {
     }
 
     pub fn exited(&self) -> bool {
+        self.exit_status() == Some(true)
+    }
+
+    pub fn exit_status(&self) -> Option<bool> {
         // SAFETY: our own process handle, still held until close.
-        unsafe { WaitForSingleObject(self.process, 0) == WAIT_OBJECT_0 }
+        match unsafe { WaitForSingleObject(self.process, 0) } {
+            WAIT_OBJECT_0 => Some(true),
+            WAIT_TIMEOUT => Some(false),
+            _ => None,
+        }
     }
 
     pub fn close(self) -> Result<(), String> {
@@ -1086,17 +1102,13 @@ fn saved(root: &Path, before: Option<[u8; 32]>) -> Result<(), SaveProblem> {
 pub fn new_vault(exe: &Path) -> Result<Trial, String> {
     let root = claim_folder()?;
     let master = made_up("master");
+    made().root = TestFolder::Starting;
     let app = launch(exe)
         .and_then(|app| {
             drop_folder(root.clone())?;
             Ok(app)
         })
-        .map_err(|why| {
-            // No confirmed identity to hand to clean_up in this case.
-            format!(
-                "{why}。若已建立 %LOCALAPPDATA%\\FastVault，請先核對資料夾再重試，工具未自動清理。"
-            )
-        })?;
+        .map_err(|why| format!("{why}。{}", observations::CHECK_FOLDER))?;
     pause(1500);
     made().clipboard = true;
     app.text(&master)?;
