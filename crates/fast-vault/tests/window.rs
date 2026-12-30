@@ -103,6 +103,105 @@ fn an_edit_cut_off_by_locking_comes_back() {
 }
 
 #[test]
+fn quitting_waits_for_the_new_edit_even_when_an_older_retry_succeeded() {
+    use fast_vault::lanes::Done;
+
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "earlier edit");
+    disk.set_full(true);
+    s.lock();
+    assert!(!s.app.drafts_written);
+    disk.set_full(false);
+    s.unlock(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "later edit");
+
+    // The retry succeeded but its answer is still on the way.
+    s.now.ms += 10_000;
+    s.app.begin(s.now);
+    s.app.tick();
+    s.work();
+    assert!(matches!(
+        s.answers.front(),
+        Some((_, Done::DraftsWritten(true)))
+    ));
+    disk.set_full(true);
+    s.app.quit();
+    s.settle();
+    assert!(!s.app.drafts_written);
+    assert!(!s.wants.iter().any(|w| matches!(w, Want::Quit)));
+    s.sees("還不能結束");
+
+    disk.set_full(false);
+    s.pass(10);
+    assert!(s.wants.iter().any(|w| matches!(w, Want::Quit)));
+    let mut reopened = Stage::new(&disk);
+    reopened.unlock(ONE);
+    let session = reopened.app.session.as_ref().unwrap();
+    assert_eq!(session.drafts().count(), 2);
+    assert!(session.drafts().any(|(_, draft)| {
+        draft
+            .fields
+            .iter()
+            .any(|field| field.name == "Title" && field.value.as_str() == "later edit")
+    }));
+}
+
+#[test]
+fn a_draft_that_cannot_be_built_stops_the_first_quit_and_shows_why() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "unfinished");
+    // A draft cannot contain an entry and a group with the same id.
+    let Page::Edit(editor) = &mut s.app.page else {
+        panic!("not editing")
+    };
+    editor.entry = editor.group;
+    s.app.quit();
+    s.settle();
+    assert!(s.app.vault().is_none());
+    assert!(!s.app.is_quitting());
+    assert!(!s.wants.iter().any(|w| matches!(w, Want::Quit)));
+    s.sees("編輯中的內容沒能存成草稿");
+    s.app.quit();
+    s.settle();
+    assert!(s.wants.iter().any(|w| matches!(w, Want::Quit)));
+}
+
+#[test]
+fn a_late_failed_retry_respects_an_explicit_decision_to_discard() {
+    use fast_vault::lanes::Done;
+
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "unfinished");
+    disk.set_full(true);
+    s.app.quit();
+    s.settle();
+    s.sees("還不能結束");
+    s.now.ms += 10_000;
+    s.app.begin(s.now);
+    s.app.tick();
+    s.work();
+    assert!(matches!(
+        s.answers.front(),
+        Some((_, Done::DraftsWritten(false)))
+    ));
+    s.app.act(Act::DropDrafts);
+    assert!(!s.app.take_wants().iter().any(|w| matches!(w, Want::Quit)));
+    s.settle();
+    assert!(!s.app.drafts_written);
+    assert!(s.wants.iter().any(|w| matches!(w, Want::Quit)));
+}
+
+#[test]
 fn an_answer_that_comes_after_locking_opens_nothing() {
     let disk = FakeDisk::new();
     let mut s = Stage::new(&disk);
@@ -177,6 +276,40 @@ fn the_recovery_code_leads_to_a_new_password() {
 }
 
 #[test]
+fn a_busy_staged_original_does_not_label_the_installed_copy_as_older() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let main = layout().main();
+    let initial = disk.get(&main).unwrap();
+    disk.set_busy(&main, true);
+    s.add("current entry", "u", SECRET);
+    disk.set_busy(&main, false);
+    drop(s);
+    let start = vault_store::Store::new(&disk, layout()).startup().unwrap();
+    let revision = start.state.unwrap().current.unwrap().revision;
+    let previous = layout()
+        .root
+        .join(vault_store::names::previous_name(revision).unwrap());
+    let waiting = &start.pending[0].path;
+    let newest = disk.get(waiting).unwrap();
+    disk.put(&previous, &initial);
+    disk.put(&main, &newest);
+    disk.delete(waiting);
+    disk.set_closed(&previous, true);
+    let mut s = Stage::new(&disk);
+    s.sees("部分存檔資料讀不到");
+    s.sees("先開可讀的副本");
+    assert!(!s.words().contains("較新的內容"));
+    assert!(!s.words().contains("先開舊的"));
+    disk.set_closed(&previous, false);
+    s.click(Act::Look);
+    s.unlock(ONE);
+    s.sees("current entry");
+    assert_eq!(disk.get(&main).unwrap(), newest);
+}
+
+#[test]
 fn unread_newer_content_and_a_swapped_vault_are_not_passed_over() {
     let disk = FakeDisk::new();
     let mut s = Stage::new(&disk);
@@ -191,9 +324,9 @@ fn unread_newer_content_and_a_swapped_vault_are_not_passed_over() {
     let waiting = waiting.next().unwrap();
     disk.set_closed(&waiting, true);
     let mut s = Stage::new(&disk);
-    s.sees("較新的內容讀不到");
+    s.sees("部分存檔資料讀不到");
     s.click(Act::Look);
-    s.sees("較新的內容讀不到");
+    s.sees("部分存檔資料讀不到");
     disk.set_closed(&waiting, false);
     s.click(Act::Look);
     s.unlock(ONE);
@@ -213,6 +346,85 @@ fn unread_newer_content_and_a_swapped_vault_are_not_passed_over() {
     s.sees("這不是這台電腦上次開啟的保險箱");
     s.click(Act::Enter);
     assert!(s.app.session.is_some());
+}
+
+#[test]
+fn an_older_copy_requires_confirmation_when_a_newer_one_cannot_be_read() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.lock();
+    let Screen::Gate { copies, .. } = &mut s.app.screen else {
+        panic!("locked")
+    };
+    let copies = std::sync::Arc::make_mut(copies);
+    let mut unreadable = copies[0].clone();
+    unreadable.place = vault_flow::Place::Pending;
+    unreadable.head = Err(vault_core::error::Error::HeaderDamaged);
+    copies.insert(0, unreadable);
+    let before = disk.get(&layout().main());
+    s.unlock(TWO);
+    s.sees("部分副本讀不到");
+    s.sees("主密碼可能不對");
+    s.unlock(ONE);
+    s.sees("有較新的副本讀不到");
+    s.sees("用這一份");
+    assert!(s.app.session.is_none());
+    s.click(Act::Back);
+    assert!(s.app.session.is_none());
+    assert_eq!(disk.get(&layout().main()), before);
+}
+
+#[test]
+fn picking_a_waiting_file_by_hand_does_not_imply_it_is_older() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.lock();
+    let Screen::Gate { copies, choose, .. } = &mut s.app.screen else {
+        panic!("locked")
+    };
+    let copies = std::sync::Arc::make_mut(copies);
+    let mut pending = copies[0].clone();
+    pending.place = vault_flow::Place::Pending;
+    pending.revision = Some(2);
+    copies.push(pending);
+    *choose = true;
+    s.app.open();
+    s.place();
+    s.click(Act::Pick(1));
+    s.unlock(ONE);
+    s.sees("請確認選取的檔案");
+    assert!(!s.words().contains("用舊的這份"));
+    assert!(!s.words().contains("有較新的副本"));
+    assert!(s.app.session.is_none());
+}
+
+#[test]
+fn a_readable_pending_file_can_be_chosen_when_the_backups_are_busy() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    disk.set_busy(&layout().main(), true);
+    s.add("waiting", "user", SECRET);
+    drop(s);
+    disk.set_busy(&layout().main(), false);
+    disk.delete(&layout().main());
+    disk.delete(&layout().state());
+    for path in disk.files() {
+        if path.starts_with(layout().backups()) {
+            disk.set_closed(&path, true);
+        }
+    }
+
+    let mut s = Stage::new(&disk);
+    s.sees("部分備份讀不到");
+    s.sees("請選擇要打開哪一份");
+    s.click(Act::Pick(0));
+    s.unlock(ONE);
+    assert!(s.app.session.is_some(), "{}", s.words());
+    assert_eq!(s.app.lines.0.len(), 1);
+    assert!(disk.get(&layout().main()).is_some());
 }
 
 #[test]
@@ -241,6 +453,329 @@ fn import_change_and_go_back() {
     s.lock();
     s.unlock(ONE);
     assert_eq!(s.app.lines.0.len(), 2);
+    let v = s.app.vault().unwrap();
+    for (title, name, pass, url) in [
+        ("甲", "u1", "p-Import-1", "https://a.example"),
+        ("乙", "u2", "p-Import-2", ""),
+    ] {
+        let e = v
+            .entries()
+            .into_iter()
+            .find(|e| e.title.as_str() == title)
+            .unwrap();
+        for (field, expected) in [("UserName", name), ("Password", pass), ("URL", url)] {
+            assert_eq!(v.field(&e.id, field).unwrap().as_str(), expected);
+        }
+    }
+}
+
+#[test]
+fn holding_a_shortcut_never_repeats_an_app_action_or_steals_native_editing() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    assert!(s.app.chord_key('N', false, false));
+    s.settle();
+    s.fill(Slot::Title, "sample");
+    for letter in ['Z', 'V', 'X', 'C'] {
+        assert!(!s.app.chord_key(letter, false, true));
+    }
+    for letter in ['N', 'S', 'L', 'F'] {
+        assert!(s.app.chord_key(letter, false, true));
+        s.settle();
+        assert!(matches!(s.app.page, Page::Edit(_)));
+        assert_eq!(s.app.typed(Slot::Title), "sample");
+        assert!(s.app.lines.0.is_empty());
+        assert!(s.app.question.is_none());
+    }
+    assert!(s.app.chord_key('S', false, false));
+    s.settle();
+    assert_eq!(s.app.lines.0.len(), 1);
+}
+
+#[test]
+fn a_missing_notification_source_keeps_the_idle_lock_and_the_warning() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.now.exposed = true;
+    assert!(!s.app.begin(s.now));
+    assert!(
+        fast_vault::pages::alerts(&s.app)
+            .iter()
+            .any(|(a, _)| *a == Alert::Exposed)
+    );
+    s.now.idle = Some(s.app.settings.idle * 60_000);
+    assert!(s.app.begin(s.now));
+    s.settle();
+    assert!(s.app.vault().is_none());
+}
+
+#[test]
+fn restoring_without_writable_undo_backups_keeps_the_page_and_original_file() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("first", "sample", SECRET);
+    let original = disk.get(&layout().main()).unwrap();
+    s.act(Act::Copies);
+    s.click(Act::Backup(1));
+    assert!(matches!(&s.app.page, Page::Other { .. }));
+    // A read-only folder suffices when it already has a readable undo copy.
+    // Keep that copy busy so restoring also needs to write a replacement.
+    let undo = disk
+        .files()
+        .into_iter()
+        .find(|p| p.starts_with(layout().backups()) && disk.get(p).as_ref() == Some(&original))
+        .unwrap();
+    disk.set_closed(&undo, true);
+    disk.set_read_only(&layout().backups(), true);
+    s.click(Act::Restore);
+    s.sees("還原未完成");
+    assert!(matches!(&s.app.page, Page::Other { .. }));
+    assert_eq!(disk.get(&layout().main()).unwrap(), original);
+    assert_eq!(s.app.lines.0.len(), 1);
+    disk.set_read_only(&layout().backups(), false);
+    disk.set_closed(&undo, false);
+    s.click(Act::Restore);
+    assert!(matches!(&s.app.page, Page::Entry));
+    assert!(s.app.lines.0.is_empty());
+}
+
+#[test]
+fn restore_lists_readable_backups_and_reports_a_missing_location_until_reconnected() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let other = PathBuf::from("/second");
+    disk.put(&other.join("marker"), b"test marker");
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, other.clone());
+    s.settle();
+    disk.set_offline(&other, true);
+    s.act(Act::Copies);
+    s.sees("部分備份讀不到");
+    assert!(matches!(&s.app.page, Page::Backups(Some(copies)) if !copies.is_empty()));
+    s.click(Act::Later);
+    disk.set_offline(&other, false);
+    s.act(Act::Copies);
+    assert!(!s.words().contains("部分備份讀不到"));
+    let settings = s.app.settings.clone();
+    drop(s);
+    disk.set_offline(&other, true);
+    disk.delete(&layout().main());
+    for path in disk.files() {
+        if path.starts_with(layout().backups()) {
+            disk.delete(&path);
+        }
+    }
+    let mut s = Stage::with_settings(&disk, settings);
+    s.sees("重新連接第二個備份位置");
+    s.sees("settings.txt");
+    s.sees("不要建立新保險箱");
+    s.click(Act::Look);
+    assert!(matches!(s.app.screen, Screen::Stuck(_)));
+    disk.set_offline(&other, false);
+    s.click(Act::Look);
+    s.sees("請選擇要打開哪一份");
+}
+
+#[test]
+fn second_copy_mismatch_and_switch_to_an_offline_folder() {
+    use fast_vault::lanes::{Done, second};
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("demo", "test-user", "test-only-a");
+    let other = PathBuf::from("/second");
+    disk.put(&other.join("marker"), b"test marker");
+    let mut active = layout();
+    active.second = Some(other.clone());
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, other.clone());
+    s.settle();
+    assert_eq!(s.app.settings.second, Some(other.clone()));
+    let copy = disk
+        .files()
+        .into_iter()
+        .find(|p| p.starts_with(&other) && p.extension().is_some_and(|e| e == "kdbx"))
+        .unwrap();
+    disk.put(&copy, b"different synthetic copy");
+    let files = vault_store::Files::new(&disk, active.clone());
+    let count = files.sync_second(s.now.secs).unwrap();
+    assert_eq!(count, 1);
+    let lane = matches!(
+        second(&disk, active.clone(), s.now.secs),
+        Done::Second(Ok(Some(_)))
+    );
+    let before = s.app.state.second_ok;
+    s.now.secs += 8;
+    s.add("sample", "test-user", "test-only-b");
+    let after = s.app.state.second_ok;
+    assert_eq!(disk.get(&copy).unwrap(), b"different synthetic copy");
+    assert!(!lane);
+    assert_eq!(
+        s.app.second_error,
+        Some(vault_store::Error::SecondDiffers(1))
+    );
+    s.sees("同名檔案內容不同");
+    assert_eq!(after, before);
+    let main = layout().main();
+    let current = disk.get(&main).unwrap();
+    disk.put(&main, b"stale record");
+    let done = second(&disk, active, s.now.secs);
+    disk.put(&main, &current);
+    s.app.done(0, done);
+    s.place();
+    s.sees("未完整同步");
+    s.sees("至少有 1 個同名檔案內容不同");
+    assert_eq!(s.app.state.second_ok, before);
+    s.act(Act::PickSecond);
+    let offline = PathBuf::from("/offline");
+    disk.set_offline(&offline, true);
+    s.app.picked(Browse::Second, offline);
+    s.settle();
+    assert!(s.app.second_error.is_some());
+    assert!(s.app.state.second_ok.is_none());
+}
+
+#[test]
+fn a_transfer_while_the_main_file_is_waiting_does_not_report_a_bad_destination() {
+    use fast_vault::lanes::{Done, second};
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let other = PathBuf::from("/second");
+    disk.put(&other.join("marker"), b"test marker");
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, other.clone());
+    s.settle();
+    let before = s.app.state.second_ok;
+    assert!(before.is_some());
+    s.now.secs += 40;
+    disk.set_busy(&layout().main(), true);
+    s.add("waiting", "user", SECRET);
+    let mut active = layout();
+    active.second = Some(other);
+    let done = second(&disk, active, s.now.secs);
+    assert!(matches!(done, Done::Second(Ok(None))));
+    s.app.done(0, done);
+    assert!(!s.app.state.settled);
+    assert!(s.app.second_error.is_none());
+    assert_eq!(s.app.state.second_ok, before);
+}
+
+#[test]
+fn copying_only_older_backups_does_not_advance_the_success_time() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("original", "user", SECRET);
+    let dest = PathBuf::from("/second");
+    disk.put(&dest.join("marker"), b"test marker");
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, dest);
+    s.settle();
+    let before = s.app.state.second_ok;
+    assert!(before.is_some());
+
+    s.now.secs += 60;
+    disk.set_read_only(&layout().backups(), true);
+    s.add("latest", "user", SECRET);
+    assert!(s.app.state.backup_missing);
+    assert!(s.app.second_error.is_some());
+    assert_eq!(s.app.state.second_ok, before);
+
+    disk.set_read_only(&layout().backups(), false);
+    s.now.secs += 60;
+    s.add("next", "user", SECRET);
+    assert!(!s.app.state.backup_missing);
+    assert!(s.app.second_error.is_none());
+    assert_eq!(s.app.state.second_ok, Some(s.now.secs));
+}
+
+#[test]
+fn a_redirected_destination_is_explained_without_discarding_the_previous_selection() {
+    use fast_vault::lanes::Done;
+    use vault_store::disk::DiskError;
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let good = PathBuf::from("/working");
+    disk.put(&good.join("marker"), b"test marker");
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, good.clone());
+    s.settle();
+    let confirmed = s.app.state.second_ok;
+    assert!(confirmed.is_some());
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, "/redirect".into());
+    let (epoch, _) = s.app.take_jobs().pop().unwrap();
+    s.app
+        .done(epoch, Done::CheckedSecond(Err(DiskError::Redirected)));
+    s.place();
+    s.sees("請選擇實際資料夾");
+    assert_eq!(s.app.settings.second.as_ref(), Some(&good));
+    assert_eq!(s.app.state.second_ok, confirmed);
+    let mut s = Stage::with_settings(&disk, s.app.settings.clone());
+    s.unlock(ONE);
+    s.app
+        .done(0, Done::Second(Err(DiskError::Redirected.into())));
+    s.place();
+    s.sees("請選擇實際資料夾");
+}
+
+#[test]
+fn a_late_backup_time_is_never_shown_for_a_different_destination() {
+    use fast_vault::lanes::Done;
+
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("sample", "user", SECRET);
+    let first = PathBuf::from("/online");
+    disk.put(&first.join("marker"), b"test marker");
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, first);
+    s.work();
+    let (epoch, selected) = s.answers.pop_front().unwrap();
+    assert!(matches!(selected, Done::CheckedSecond(Ok(_))));
+    s.app.done(epoch, selected);
+    s.work();
+    while let Some((epoch, answer)) = s.answers.pop_front() {
+        s.app.done(epoch, answer);
+    }
+    // The first copy succeeded and the file lane recorded it. Hold the reply.
+    s.work();
+    let (epoch, recorded) = s.answers.pop_front().unwrap();
+    assert!(matches!(&recorded, Done::SecondRecorded(state) if state.second_ok.is_some()));
+    let other = PathBuf::from("/offline");
+    disk.set_offline(&other, true);
+    s.app.act(Act::PickSecond);
+    s.app.picked(Browse::Second, other.clone());
+    s.work();
+    // Deliver this choice ahead of other replies, including the held time.
+    let at = s
+        .answers
+        .iter()
+        .position(|(_, done)| matches!(done, Done::CheckedSecond(_)))
+        .unwrap();
+    let (request, selected) = s.answers.remove(at).unwrap();
+    assert!(matches!(selected, Done::CheckedSecond(Ok(_))));
+    s.app.done(request, selected);
+    assert_eq!(s.app.settings.second.as_ref(), Some(&other));
+    s.app.done(epoch, recorded);
+    assert_eq!(s.app.state.second_ok, None);
+    s.settle();
+    assert!(s.app.second_error.is_some());
+    assert_eq!(s.app.state.second_ok, None);
+
+    disk.set_offline(&other, false);
+    disk.put(&other.join("marker"), b"test marker");
+    s.now.secs += 60;
+    s.add("next", "user", SECRET);
+    assert!(s.app.second_error.is_none());
+    assert_eq!(s.app.state.second_ok, Some(s.now.secs));
 }
 
 #[test]
@@ -609,6 +1144,12 @@ fn an_attachment_goes_to_the_entry_it_was_picked_for() {
 
     // Nor is one written that was asked for before a lock.
     s.unlock(ONE);
+    let vault = s.app.vault().unwrap();
+    assert_eq!(
+        vault.attachment(&asked, "att.bin").unwrap().as_slice(),
+        b"x"
+    );
+    assert!(vault.attachment(&other, "att.bin").is_none());
     s.app.search();
     while s.app.selected() != Some(asked) {
         s.app.key(Key::Down, false);
@@ -826,6 +1367,15 @@ fn nothing_picked_before_a_lock_counts_after_it() {
     assert!(s.app.layout.second.is_none());
     s.act(Act::PickSecond);
     s.app.picked(Browse::Second, "/usb".into());
+    s.work();
+    assert!(s.app.layout.second.is_none());
+    s.app.lock();
+    s.settle();
+    assert!(s.app.layout.second.is_none());
+    s.unlock(ONE);
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, "/usb".into());
+    s.settle();
     assert!(s.app.layout.second.is_some());
 }
 
@@ -1287,6 +1837,37 @@ fn times_from_files_may_be_anything() {
 }
 
 #[test]
+fn an_unreadable_main_copy_is_explained_by_its_own_header() {
+    use vault_core::error::Error;
+    use vault_flow::desk::Place;
+
+    let disk = FakeDisk::new();
+    disk.put(&layout().main(), b"damaged");
+    let mut s = Stage::new(&disk);
+    let Screen::Gate {
+        copies,
+        choose: false,
+        pick: None,
+        ..
+    } = &mut s.app.screen
+    else {
+        panic!("expected the automatic gate");
+    };
+    let copies = std::sync::Arc::make_mut(copies);
+    assert_eq!(copies[0].place, Place::Main);
+    copies[0].head = Err(Error::HeaderDamaged);
+    let mut pending = copies[0].clone();
+    pending.place = Place::Pending;
+    pending.head = Err(Error::TooLarge);
+    copies.insert(0, pending);
+    s.app.open();
+    s.place();
+    s.sees("正式檔打不開");
+    s.sees("檔案已損壞");
+    assert!(!s.words().contains("內容太大"));
+}
+
+#[test]
 fn a_draft_not_yet_written_is_told_on_every_page_of_the_gate() {
     let disk = FakeDisk::new();
     let mut s = Stage::new(&disk);
@@ -1303,7 +1884,7 @@ fn a_draft_not_yet_written_is_told_on_every_page_of_the_gate() {
     s.app.screen = Screen::Stuck(vault_flow::Error::Unread);
     s.app.open();
     s.sees("有一筆草稿還沒寫入磁碟");
-    s.sees("較新的內容讀不到");
+    s.sees("部分存檔資料讀不到");
 }
 
 /// The box of this kind, and whether the field is marked to be hidden.
@@ -1484,6 +2065,10 @@ fn a_value_with_line_breaks_gets_a_box_of_many_lines() {
     // What the control hands over is taken whole.
     s.fill(Slot::Custom(0), "one\r\ntwo");
     s.click(Act::Save);
+    assert_eq!(saved(&s), "one\r\ntwo");
+    s.lock();
+    s.unlock(ONE);
+    in_list(&mut s, Key::Home);
     assert_eq!(saved(&s), "one\r\ntwo");
 }
 
@@ -1904,6 +2489,63 @@ fn a_button_of_the_side_under_a_message_or_the_menu_lets_go() {
     s.key(Key::Escape);
     s.view.mouse(&mut s.app, &Event::Up(x, y));
     assert!(s.app.session.is_some());
+}
+
+#[test]
+fn a_double_click_after_an_empty_result_belongs_only_to_the_same_menu() {
+    use fast_ui::input::Event;
+    use fast_ui::paint::Shape;
+
+    // This checks click behaviour. A fresh CommandList behaves the same without appear().
+    // The first click picked nothing. Changing the filter keeps that click,
+    // but closing and reopening the menu must forget it.
+    for reopen in [true, false] {
+        let disk = FakeDisk::new();
+        let mut s = Stage::new(&disk);
+        s.make_vault(ONE);
+        s.act(Act::Menu);
+        s.type_into(Slot::Menu, "不存在的指令");
+        let empty = s
+            .shapes(LIGHT)
+            .into_iter()
+            .find_map(|shape| match shape {
+                Shape::Text(t) if t.text() == "沒有符合的" => Some(t.rect()),
+                _ => None,
+            })
+            .expect("empty command list");
+        let (x, y) = (empty.x + empty.w / 2.0, empty.y + empty.h / 2.0);
+        s.click_at(x, y);
+        assert!(s.app.menu.is_some());
+        if reopen {
+            s.key(Key::Escape);
+            assert!(s.app.menu.is_none());
+            s.act(Act::Menu);
+            assert!(s.app.menu.is_some());
+        }
+        s.type_into(Slot::Menu, "設");
+        let shapes = s.shapes(LIGHT);
+        let input = s.app.menu.as_ref().unwrap().edit_rect().unwrap();
+        assert!(!input.contains(x, y));
+        assert!(
+            !shapes
+                .iter()
+                .any(|shape| { matches!(shape, Shape::Text(t) if t.text() == "沒有符合的") })
+        );
+        assert!(shapes.iter().any(|shape| {
+            matches!(shape, Shape::Text(t) if t.text() == "設定" && t.rect().contains(x, y))
+        }));
+        s.view.mouse(&mut s.app, &Event::DoubleClick(x, y));
+        assert!(s.app.menu.is_some());
+        assert!(!matches!(s.app.page, Page::Settings));
+        s.view.mouse(&mut s.app, &Event::Up(x, y));
+        if reopen {
+            assert!(s.app.menu.is_some());
+            assert!(!matches!(s.app.page, Page::Settings));
+            s.click_at(x, y);
+        }
+        assert!(s.app.menu.is_none(), "reopen={reopen}");
+        assert!(matches!(s.app.page, Page::Settings), "reopen={reopen}");
+    }
 }
 
 #[test]

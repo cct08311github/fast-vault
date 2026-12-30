@@ -73,6 +73,9 @@ pub enum Swap {
     Done,
     /// The main file is still occupied; try again later.
     Waiting,
+    /// The choice has been applied. Re-read the file before entering the
+    /// vault, without repeating the choice or treating a read error as a change.
+    Unconfirmed(DiskError),
     NeedsChoice,
     /// The waiting file has another master password: see `confirm_password`.
     NeedsPassword,
@@ -92,6 +95,21 @@ pub struct Pending {
     pub path: PathBuf,
     pub revision: u64,
     pub hash: Option<Hash>,
+}
+
+impl Pending {
+    /// The name identifies a staged original, not proof of its contents.
+    pub fn is_previous(&self) -> bool {
+        self.path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with(names::PREVIOUS))
+    }
+
+    fn previous(&self, original: Option<Version>) -> bool {
+        self.is_previous()
+            && original.is_some_and(|v| self.revision == v.revision && self.hash == Some(v.hash))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +149,9 @@ pub struct Copy {
 enum Swapped {
     Done,
     Waiting,
+    /// The selected name may already have changed. Do not open a session
+    /// on the assumption that the waiting file is still there.
+    Unconfirmed(DiskError),
     /// As `Waiting`, and no use trying again as things are.
     Refused,
     Changed,
@@ -158,7 +179,13 @@ fn classify(main: MainFile, state: Option<&State>, pending: &mut Vec<Pending>) -
     let recorded = state.and_then(|s| s.pending).map(|v| v.hash);
     let current = state.and_then(|s| s.current).map(|v| v.hash);
     drop_replaced(main_hash, state, pending);
+    // Between the two moves the original has its own name. Only a complete
+    // record and a matching saved file can authorize finishing that swap.
+    let interrupted = recorded.is_some() && (main == MainFile::Missing || main_hash == recorded);
     let others = pending.iter().any(|p| {
+        if interrupted && p.previous(state.and_then(|s| s.current)) {
+            return false;
+        }
         p.hash
             .is_none_or(|h| Some(h) != main_hash && Some(h) != recorded)
     });
@@ -186,12 +213,26 @@ impl Store<'_> {
     }
 
     fn pending_files(&self) -> Result<Vec<Pending>, Error> {
+        Ok(self.scan_pending()?.0)
+    }
+
+    /// Startup offers the readable copies even when another one is busy.
+    /// Saving also needs to know why a recorded base could not be found.
+    fn scan_pending(&self) -> Result<(Vec<Pending>, Option<DiskError>), Error> {
         let mut found = Vec::new();
+        let mut unreadable = None;
         for item in self.list(&self.layout.root)? {
             if let Some(revision) = names::parse_pending(&item.name).filter(|_| !item.is_dir) {
                 let path = self.layout.root.join(&item.name);
-                let bytes = self.read_patiently(&path, MAX_FILE);
-                let hash = bytes.ok().map(|b| hash(&b));
+                let hash = match self.read_patiently(&path, MAX_FILE) {
+                    Ok(bytes) => Some(hash(&bytes)),
+                    // An absent or oversized copy cannot be the saved base.
+                    Err(DiskError::NotFound | DiskError::TooLarge) => None,
+                    Err(e) => {
+                        unreadable.get_or_insert(e);
+                        None
+                    }
+                };
                 found.push(Pending {
                     path,
                     revision,
@@ -199,7 +240,7 @@ impl Store<'_> {
                 });
             }
         }
-        Ok(found)
+        Ok((found, unreadable))
     }
 
     /// Looks only; changes nothing.
@@ -211,7 +252,14 @@ impl Store<'_> {
         let unproven = state
             .as_ref()
             .is_some_and(|s| s.changes_password() && s.pending.map(|v| v.hash) != self.confirmed);
-        if action == Action::Swap && unproven {
+        // A restart can also interrupt a password change after installing
+        // the new file but before retiring the old one. Keep both choices
+        // until the user has opened one of them.
+        let retires_old = action == Action::FinishRecord
+            && pending
+                .iter()
+                .any(|p| p.previous(state.as_ref().and_then(|s| s.current)));
+        if (action == Action::Swap || retires_old) && unproven {
             action = Action::ConfirmPassword;
         }
         Ok(Startup {
@@ -234,16 +282,32 @@ impl Store<'_> {
     }
 
     pub fn save(&mut self, save: &Save) -> Report {
+        self.save_with_backups(save, false)
+    }
+
+    /// Restoring content can be undone only if the versions it displaces
+    /// are already readable in their own backup folders.
+    pub fn save_for_restore(&mut self, save: &Save) -> Report {
+        self.save_with_backups(save, true)
+    }
+
+    fn save_with_backups(&mut self, save: &Save, restoring: bool) -> Report {
         self.flush_state();
         let mut warnings = Warnings::default();
         let outcome = self
-            .save_steps(save, &mut warnings)
+            .save_steps(save, restoring, &mut warnings)
             .unwrap_or_else(Outcome::Failed);
+        warnings.state_not_written = self.state_unsaved();
         Report { outcome, warnings }
     }
 
     /// The numbered steps are those of design 7.1; step 2 is the caller's.
-    fn save_steps(&mut self, save: &Save, warnings: &mut Warnings) -> Result<Outcome, Error> {
+    fn save_steps(
+        &mut self,
+        save: &Save,
+        restoring: bool,
+        warnings: &mut Warnings,
+    ) -> Result<Outcome, Error> {
         if save.bytes.len() as u64 > MAX_FILE {
             return Err(Error::TooLarge);
         }
@@ -262,7 +326,9 @@ impl Store<'_> {
             Err(DiskError::NotFound) => (None, None),
             // Taken to be the recorded one for now. Step 7 looks again before
             // it touches the file, and does not without having read it.
-            Err(DiskError::Busy) if current.is_some() => (None, current.map(|v| v.hash)),
+            Err(DiskError::Busy) if current.is_some() && !restoring => {
+                (None, current.map(|v| v.hash))
+            }
             Err(e) => return Err(e.into()),
         };
         let waiting = old.as_ref().and_then(|s| s.pending).map(|v| v.hash);
@@ -270,7 +336,9 @@ impl Store<'_> {
         let swapped = main_hash.is_some() && main_hash == waiting;
         let recorded = old.is_none() || main_hash == current.map(|v| v.hash) || swapped;
         let from_waiting = base_hash.is_some() && base_hash == waiting;
-        if !recorded || !(from_waiting || base_hash == main_hash) {
+        // Once a newer copy is waiting, an edit based on the older main
+        // file may no longer replace it.
+        if !recorded || base_hash != waiting.or(main_hash) {
             return Ok(Outcome::ChangedElsewhere);
         }
         let original = match &old {
@@ -294,8 +362,43 @@ impl Store<'_> {
             let revision = original.map_or(0, |v| v.revision);
             let kept = main
                 .as_deref()
-                .is_some_and(|b| self.backup(&original_key, revision, save.now, b).is_ok());
-            warnings.backup_not_updated |= !kept;
+                .ok_or(Error::Missing)
+                .and_then(|b| self.backup(&original_key, revision, save.now, b))
+                .and_then(|path| {
+                    if restoring {
+                        self.verify_undo_copy(&path, *h)?;
+                    }
+                    Ok(())
+                });
+            warnings.backup_not_updated = kept.is_err();
+            if restoring {
+                kept?;
+            }
+        }
+        if from_waiting && !swapped {
+            let (pending, unreadable) = self.scan_pending()?;
+            let Some(file) = pending.iter().find(|p| p.hash == waiting) else {
+                if let Some(e) = unreadable {
+                    return Err(e.into());
+                }
+                return Ok(Outcome::ChangedElsewhere);
+            };
+            if restoring {
+                let key = old
+                    .as_ref()
+                    .and_then(|s| s.pending_key_id)
+                    .ok_or(Error::Missing)?;
+                let version = save.base.ok_or(Error::Missing)?;
+                self.keep_copy(
+                    &Copy {
+                        version,
+                        key_id: key,
+                    },
+                    &file.path,
+                    save.now,
+                )
+                .inspect_err(|_| warnings.backup_not_updated = true)?;
+            }
         }
 
         // 4. The new content, complete, beside the main file.
@@ -318,7 +421,7 @@ impl Store<'_> {
         let noted = self.write_state(&state).is_ok();
         if noted {
             self.confirmed = Some(new.hash);
-            self.drop_superseded(&mut state);
+            self.drop_superseded(&mut state, None);
             // What is on disk names more replaced files, which does no harm.
             self.hold(state.clone(), true);
         }
@@ -328,9 +431,9 @@ impl Store<'_> {
         warnings.backup_not_updated |= verified.is_err();
 
         // 7. Put it in place.
-        let outcome = match self.swap(&path, new.hash, original.map(|v| v.hash)) {
+        let outcome = match self.swap(&path, new.hash, original) {
             Swapped::Done => Outcome::Saved,
-            Swapped::Waiting => Outcome::SavedPendingSwap,
+            Swapped::Waiting | Swapped::Unconfirmed(_) => Outcome::SavedPendingSwap,
             Swapped::Refused => {
                 warnings.refused = true;
                 Outcome::SavedPendingSwap
@@ -343,11 +446,12 @@ impl Store<'_> {
             }
             // Neither recorded nor in place: take it back. A file that is
             // gone was moved after all, so its content must stay recorded.
-            let taken_back = self.patiently(|| self.disk.remove(&path));
+            let taken_back = self.patiently(|| self.disk.remove_checked(&path, new));
             if taken_back != Err(DiskError::NotFound) {
-                // While the file is still there, so is its backup.
+                // Keep the backup if the waiting file changed or is still
+                // in use. The backup itself may have changed as well.
                 if let (Ok(()), Ok(backup)) = (taken_back, &verified) {
-                    let _ = self.disk.remove(backup);
+                    let _ = self.patiently(|| self.disk.remove_checked(backup, new));
                 }
                 // A main file changed meanwhile is the more useful report.
                 return match outcome {
@@ -356,12 +460,14 @@ impl Store<'_> {
                 };
             }
             self.confirmed = Some(new.hash);
-            warnings.state_not_written = !self.commit(state);
+            self.commit(state);
             return Ok(outcome);
         }
-        warnings.state_not_written = !self.finish(state, new);
+        self.finish(state, new);
         self.remove_leftovers();
-        if let Ok(verified) = verified {
+        // An undo copy may be old enough to expire in this very pass.
+        // Leave retention to the next ordinary save in that case.
+        if !restoring && let Ok(verified) = verified {
             let dir = self.layout.period(&save.key_id);
             self.clean(&dir, &verified, save.now);
         }
@@ -370,31 +476,39 @@ impl Store<'_> {
 
     /// Moves `pending` over the main file, provided that is still `original`
     /// or absent.
-    fn swap(&self, pending: &Path, new: Hash, original: Option<Hash>) -> Swapped {
+    fn swap(&self, pending: &Path, new: Hash, original: Option<Version>) -> Swapped {
         let main = self.layout.main();
         for attempt in 0..=RETRIES {
             if attempt > 0 {
                 self.disk.wait(RETRY_MS);
             }
-            match self.main_file() {
-                MainFile::Present(h) if Some(h) != original => return Swapped::Changed,
-                MainFile::Present(_) | MainFile::Missing => {}
-                MainFile::Busy => continue,
-                MainFile::Unreadable => return Swapped::Refused,
-            }
-            match self.disk.replace(pending, &main) {
+            match self.disk.replace_checked(pending, &main, original, new) {
                 Ok(()) => {
-                    return match self.main_file() {
-                        MainFile::Present(h) if h == new => Swapped::Done,
-                        MainFile::Present(_) => Swapped::Changed,
-                        _ => Swapped::Waiting,
+                    return match self.checked_main_hash() {
+                        Ok(Some(h)) if h == new => Swapped::Done,
+                        Ok(_) => Swapped::Changed,
+                        Err(e) => Swapped::Unconfirmed(e),
                     };
                 }
                 Err(DiskError::Busy) => {}
-                Err(DiskError::Other(ErrorKind::PermissionDenied)) => return Swapped::Refused,
-                // Possibly moved but not durably: leave the record as it is,
-                // so that the next start looks again.
-                Err(_) => return Swapped::Waiting,
+                Err(DiskError::AlreadyExists | DiskError::NotFound | DiskError::TooLarge) => {
+                    return Swapped::Changed;
+                }
+                // A flush or a read after the move may have failed. A busy
+                // read at that point must not retry the move itself.
+                Err(DiskError::Other(ErrorKind::ResourceBusy)) => {
+                    return Swapped::Unconfirmed(DiskError::Busy);
+                }
+                Err(e) => {
+                    return match self.read_patiently(pending, MAX_FILE) {
+                        Ok(bytes) if hash(&bytes) == new => match e {
+                            DiskError::Other(ErrorKind::PermissionDenied) => Swapped::Refused,
+                            _ => Swapped::Waiting,
+                        },
+                        Ok(_) | Err(DiskError::TooLarge) => Swapped::Changed,
+                        Err(_) => Swapped::Unconfirmed(e),
+                    };
+                }
             }
         }
         Swapped::Waiting
@@ -403,18 +517,18 @@ impl Store<'_> {
     /// Records that the waiting content `new` is the main file. False if that
     /// is only held in memory.
     fn finish(&mut self, mut state: State, new: Version) -> bool {
-        state.current = Some(new);
+        let previous = state.current.replace(new);
         state.current_key_id = state.pending_key_id.take();
         state.pending = None;
         // A second copy of what is now the main file is of no use either.
         state.superseded.push(new.hash);
-        self.drop_superseded(&mut state);
+        self.drop_superseded(&mut state, previous);
         self.commit(state)
     }
 
     /// Removes the waiting files that were replaced, and remembers those that
     /// are still there.
-    fn drop_superseded(&self, state: &mut State) {
+    fn drop_superseded(&self, state: &mut State, previous: Option<Version>) {
         let Ok(pending) = self.pending_files() else {
             return;
         };
@@ -426,8 +540,17 @@ impl Store<'_> {
             false => Vec::new(),
         };
         for p in &pending {
-            if let Some(h) = p.hash.filter(replaced)
-                && self.disk.remove(&p.path).is_err()
+            if let Some(h) = p.hash.filter(|h| replaced(h) || p.previous(previous))
+                && self
+                    .disk
+                    .remove_checked(
+                        &p.path,
+                        Version {
+                            hash: h,
+                            revision: p.revision,
+                        },
+                    )
+                    .is_err()
                 && !left.contains(&h)
             {
                 left.push(h);
@@ -464,16 +587,24 @@ impl Store<'_> {
         };
         if start.action == Action::FinishRecord {
             // The move may not be durable yet.
-            if self.disk.sync(&self.layout.main()).is_err() {
-                return Ok((Swap::Waiting, warnings));
+            if let Err(e) = self.disk.sync(&self.layout.main()) {
+                return Ok((Swap::Unconfirmed(e), warnings));
+            }
+            // Startup inspected the main file before scanning its siblings.
+            // Do not retire the staged original on a stale observation.
+            match self.checked_main_hash() {
+                Ok(Some(h)) if h == new.hash => {}
+                Err(e) => return Ok((Swap::Unconfirmed(e), warnings)),
+                Ok(_) => return Ok((Swap::NeedsChoice, warnings)),
             }
         } else {
             let Some(file) = start.pending.iter().find(|p| p.hash == Some(new.hash)) else {
                 return Ok((Swap::NeedsChoice, warnings));
             };
-            match self.swap(&file.path, new.hash, state.current.map(|v| v.hash)) {
+            match self.swap(&file.path, new.hash, state.current) {
                 Swapped::Done => {}
                 Swapped::Waiting => return Ok((Swap::Waiting, warnings)),
+                Swapped::Unconfirmed(e) => return Ok((Swap::Unconfirmed(e), warnings)),
                 Swapped::Refused => {
                     warnings.refused = true;
                     return Ok((Swap::Waiting, warnings));
@@ -484,6 +615,60 @@ impl Store<'_> {
         warnings.state_not_written = !self.finish(state, new);
         self.remove_leftovers();
         Ok((Swap::Done, warnings))
+    }
+
+    // A temporary file was read back before the rename. For an undo copy,
+    // check that the final name is also usable before retiring the original.
+    fn verify_undo_copy(&self, path: &Path, wanted: Hash) -> Result<(), Error> {
+        if hash(&self.read_patiently(path, MAX_FILE)?) != wanted {
+            return Err(Error::Verify);
+        }
+        Ok(())
+    }
+
+    fn keep_copy(&self, copy: &Copy, path: &Path, now: i64) -> Result<(), Error> {
+        if !self.backed_up(&copy.key_id, &copy.version.hash) {
+            let bytes = self.read_patiently(path, MAX_FILE)?;
+            if hash(&bytes) != copy.version.hash {
+                return Err(Error::NotCovered);
+            }
+            let backup = self.backup(&copy.key_id, copy.version.revision, now, &bytes)?;
+            self.verify_undo_copy(&backup, copy.version.hash)?;
+        }
+        Ok(())
+    }
+
+    /// Move the main file out of the way without unlinking an unseen edit.
+    /// A crash or failed rollback leaves a recognizable copy for startup.
+    fn retire_main(&self, version: Version) -> Result<(), Error> {
+        let main = self.layout.main();
+        let path = self
+            .layout
+            .root
+            .join(names::pending_name(version.revision)?);
+        self.patiently(|| self.disk.rename(&main, &path))?;
+        let result = match self.read_patiently(&path, MAX_FILE) {
+            Ok(bytes) if hash(&bytes) == version.hash => self
+                .patiently(|| self.disk.sync(&path))
+                .map_err(Error::Disk),
+            Ok(_) | Err(DiskError::NotFound | DiskError::TooLarge) => Err(Error::NotCovered),
+            Err(e) => Err(Error::Disk(e)),
+        };
+        if result.is_err() && self.patiently(|| self.disk.rename(&path, &main)).is_ok() {
+            // Non-replacing rename. If a new main file arrived, both stay.
+            let _ = self.patiently(|| self.disk.sync(&main));
+        }
+        result
+    }
+
+    /// A missing file can be the expected result of a choice. An unavailable
+    /// file cannot tell us whether the choice still covers everything.
+    fn checked_main_hash(&self) -> Result<Option<Hash>, DiskError> {
+        match self.read_patiently(&self.layout.main(), MAX_FILE) {
+            Ok(bytes) => Ok(Some(hash(&bytes))),
+            Err(DiskError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Carries out the user's choice. `unchosen` copies are first put into the
@@ -502,12 +687,7 @@ impl Store<'_> {
     ) -> Result<(Swap, Warnings), Error> {
         self.flush_state();
         let main_path = self.layout.main();
-        let main = match self.read_patiently(&main_path, MAX_FILE) {
-            Ok(bytes) => Some(bytes),
-            Err(DiskError::NotFound) => None,
-            Err(e) => return Err(e.into()),
-        };
-        let main_hash = main.as_deref().map(hash);
+        let main_hash = self.checked_main_hash()?;
         let pending = self.pending_files()?;
         // The user was not shown the replaced ones.
         let mut shown = pending.clone();
@@ -527,15 +707,19 @@ impl Store<'_> {
         // Nothing is removed before every unchosen copy is in a backup.
         for c in unchosen {
             let h = c.version.hash;
-            if Some(h) == chosen_hash || self.backed_up(&c.key_id, &h) {
+            if Some(h) == chosen_hash {
                 continue;
             }
-            let bytes = match (&main, find(h)) {
-                (Some(bytes), _) if Some(h) == main_hash => bytes.clone(),
-                (_, Some(p)) => self.read(&p.path)?,
+            let path = match find(h) {
+                _ if Some(h) == main_hash => &main_path,
+                Some(p) => &p.path,
+                None if self.backed_up(&c.key_id, &h) => continue,
                 _ => return Err(Error::Missing),
             };
-            self.backup(&c.key_id, c.version.revision, now, &bytes)?;
+            self.keep_copy(c, path, now)?;
+        }
+        if self.checked_main_hash()? != main_hash {
+            return Err(Error::NotCovered);
         }
 
         let mut warnings = Warnings::default();
@@ -569,29 +753,41 @@ impl Store<'_> {
         };
         state.current_key_id = period_of(state.current);
         state.pending_key_id = period_of(state.pending);
-        if chosen.is_none() && main.is_some() {
-            self.disk.remove(&main_path)?;
+        if chosen.is_none()
+            && let Some(h) = main_hash
+        {
+            let copy = unchosen
+                .iter()
+                .find(|c| c.version.hash == h)
+                .ok_or(Error::NotCovered)?;
+            self.retire_main(copy.version)?;
         }
         // Everything unchosen is in a backup by now.
-        let unwanted = pending.iter().filter_map(|p| p.hash);
+        let retired = main_hash.filter(|_| chosen.is_none());
+        let unwanted = pending.iter().filter_map(|p| p.hash).chain(retired);
         state.superseded = unwanted
             .filter(|h| Some(*h) != waiting.map(|v| v.hash))
             .collect();
         self.confirmed = chosen_hash;
         warnings.state_not_written = !self.commit(state.clone());
-        self.drop_superseded(&mut state);
+        self.drop_superseded(&mut state, None);
         let written = !self.state_unsaved();
         self.hold(state.clone(), written);
         let Some(new) = waiting else {
-            return Ok((Swap::Done, warnings));
+            return match self.checked_main_hash() {
+                Ok(observed) if observed == chosen_hash => Ok((Swap::Done, warnings)),
+                Ok(_) => Err(Error::NotCovered),
+                Err(e) => Ok((Swap::Unconfirmed(e), warnings)),
+            };
         };
         let file = find(new.hash).ok_or(Error::Missing)?;
-        let swap = match self.swap(&file.path, new.hash, main_hash) {
+        let swap = match self.swap(&file.path, new.hash, state.current) {
             Swapped::Done => {
                 warnings.state_not_written = !self.finish(state, new);
                 Swap::Done
             }
             Swapped::Waiting => Swap::Waiting,
+            Swapped::Unconfirmed(e) => Swap::Unconfirmed(e),
             Swapped::Refused => {
                 warnings.refused = true;
                 Swap::Waiting

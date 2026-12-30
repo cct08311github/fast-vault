@@ -269,6 +269,7 @@ pub struct Editor {
     pub group: Id,
     /// Name, and whether it is protected.
     pub custom: Vec<(String, bool)>,
+    protected: Vec<Slot>,
     /// The draft this comes from.
     draft: Option<String>,
 }
@@ -320,6 +321,7 @@ enum Then {
     Said(&'static str),
     /// Closes the page as well.
     Leave(&'static str),
+    Restore,
     /// Shows the new group, or puts the entry being edited into it.
     Group {
         id: Id,
@@ -361,6 +363,13 @@ pub enum At {
     Form,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Running,
+    Waiting,
+    DiscardDrafts,
+}
+
 pub struct App {
     pub screen: Screen,
     pub page: Page,
@@ -376,7 +385,7 @@ pub struct App {
     pub notices: Notices,
     pub others: Vec<OtherDraft>,
     pub state: State,
-    pub second_failed: bool,
+    pub second_error: Option<vault_store::Error>,
     /// Under way, and whether to go again after that.
     second: (bool, bool),
     pub code_ok: Option<bool>,
@@ -417,7 +426,7 @@ pub struct App {
     clip_before: Option<u64>,
     /// When a window for picking a file was asked for.
     asked: Option<u32>,
-    quitting: bool,
+    exit: Exit,
     /// The search has the keyboard rather than the list.
     pub searching: bool,
     rng: SystemRandom,
@@ -498,7 +507,7 @@ impl App {
             notices: Notices::default(),
             others: Vec::new(),
             state: State::default(),
-            second_failed: false,
+            second_error: None,
             second: (false, false),
             code_ok: None,
             group: None,
@@ -525,7 +534,7 @@ impl App {
             clip_until: None,
             clip_before: None,
             asked: None,
-            quitting: false,
+            exit: Exit::Running,
             searching: false,
             rng: SystemRandom,
             pointer: (0.0, 0.0),
@@ -864,7 +873,7 @@ impl App {
             self.refresh();
             changed = true;
         }
-        let open = !self.state.settled || !self.drafts_written;
+        let open = !self.state.settled || self.waiting_for_drafts();
         if open && self.now.ms.saturating_sub(self.last_retry) >= 10_000 {
             self.last_retry = self.now.ms;
             // One that hangs must not collect more.
@@ -873,7 +882,7 @@ impl App {
                 self.retrying = true;
                 self.file(FileJob::Retry);
             }
-            if !self.drafts_written && !self.retrying_drafts {
+            if self.waiting_for_drafts() && !self.retrying_drafts {
                 self.retrying_drafts = true;
                 self.job(Job::Draft(DraftJob::Retry));
             }
@@ -987,29 +996,35 @@ impl App {
         self.epoch += 1;
         self.tell(Job::File(FileJob::Lock));
         self.look(false);
-        self.open();
         if lost {
+            // As with a failed save, let the user see this before exiting.
+            self.exit = Exit::Running;
             self.problem = Some("編輯中的內容沒能存成草稿，解鎖後請重新輸入。".into());
         }
+        self.open();
     }
 
     /// Lock, finish what is under way, and go.
     pub fn quit(&mut self) {
-        if !self.quitting {
+        if !self.is_quitting() {
+            self.exit = Exit::Waiting;
             self.lock();
-            self.quitting = true;
         }
         self.may_quit();
     }
 
+    pub(crate) fn waiting_for_drafts(&self) -> bool {
+        !self.drafts_written && self.exit != Exit::DiscardDrafts
+    }
+
     fn may_quit(&mut self) {
-        if self.quitting && self.running == 0 && self.drafts_written {
+        if self.is_quitting() && self.running == 0 && !self.waiting_for_drafts() {
             self.wants.push(Want::Quit);
         }
     }
 
     pub fn is_quitting(&self) -> bool {
-        self.quitting
+        self.exit != Exit::Running
     }
 }
 

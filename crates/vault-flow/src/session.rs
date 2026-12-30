@@ -24,6 +24,7 @@ pub struct Session {
     /// Opened with a recovery code.
     by_code: bool,
     saving: Option<Hash>,
+    view_only: bool,
     /// The header of the newest file names the present period.
     pub(crate) period_on_disk: bool,
     pub(crate) drafts: Vec<(String, OpenDraft)>,
@@ -90,6 +91,7 @@ impl Session {
             main_key_id,
             save_now,
             saving: None,
+            view_only: false,
             period_on_disk: false,
             drafts: Vec::new(),
         }
@@ -176,6 +178,14 @@ impl Session {
         if self.saving.is_some() {
             return Err(Error::SaveInProgress);
         }
+        if self.view_only {
+            return Err(Error::Vault(VaultError::ReadOnly));
+        }
+        if changed.revision() != self.vault.revision()
+            || changed.vault_id()? != self.vault.vault_id()?
+        {
+            return Err(Error::NotInPlace);
+        }
         if self.by_code && changed.key_id()? == self.vault.key_id()? {
             return Err(Error::NewPasswordFirst);
         }
@@ -244,6 +254,7 @@ impl Session {
     pub fn view(&self) -> Self {
         Self {
             vault: self.vault.clone(),
+            view_only: true,
             drafts: Vec::new(),
             ..*self
         }

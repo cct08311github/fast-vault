@@ -50,7 +50,7 @@ impl App {
 
     pub fn act(&mut self, act: Act) {
         // One thing at a time; only locking always works.
-        if self.busy.is_some() && act != Act::Lock || self.quitting && act != Act::DropDrafts {
+        if self.busy.is_some() && act != Act::Lock || self.is_quitting() && act != Act::DropDrafts {
             return;
         }
         // Until there is a new password nothing else is allowed.
@@ -154,8 +154,10 @@ impl App {
             Act::Menu => self.menu = Some(Menu::commands(self)),
             Act::Lock => return self.lock(),
             Act::DropDrafts => {
-                self.drafts_written = true;
-                self.may_quit();
+                if self.exit == Exit::Waiting && !self.drafts_written {
+                    self.exit = Exit::DiscardDrafts;
+                    self.may_quit();
+                }
             }
             Act::Edit => {
                 if let Some(id) = self.selected() {
@@ -554,9 +556,7 @@ impl App {
             vault: Some(other), ..
         } = &page
         {
-            self.change(Then::Leave("已還原成那份備份的內容"), |v, _| {
-                v.restore(other, now)
-            });
+            self.change(Then::Restore, |v, _| v.restore(other, now));
         }
         // It stays until the save is done.
         self.page = page;
@@ -609,6 +609,7 @@ impl App {
             group: draft.group,
             custom: custom(names.collect()),
             draft: Some(name),
+            protected: Vec::new(),
         };
         self.edit(editor, draft.fields);
     }

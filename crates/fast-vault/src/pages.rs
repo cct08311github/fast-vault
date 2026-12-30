@@ -57,14 +57,20 @@ pub fn parts(app: &App) -> Vec<Part> {
         (Screen::Looking, _) => vec![title("FastVault"), dim("正在讀取保險箱…")],
         (Screen::Stuck(e), _) => vec![
             title(match e {
-                Error::Unread => "較新的內容讀不到",
+                Error::Unread => "部分存檔資料讀不到",
                 _ => "保險箱的資料夾讀不到",
             }),
-            text(words::describe(e)),
+            text(match e {
+                Error::Files(_) if app.layout.second.is_some() => format!(
+                    "{}請重新連接第二個備份位置，並確認兩邊的讀取權限。若位置已更改，請關閉程式，另存保險箱旁的 settings.txt，再將 second= 後的路徑改為原備份的新位置，重新開啟程式。找回副本前不要建立新保險箱。",
+                    words::describe(e)
+                ),
+                _ => words::describe(e),
+            }),
             P::Buttons(match e {
                 Error::Unread => vec![
                     act(Act::Look, "再試一次", B::Primary),
-                    act(Act::LookPast, "先開舊的那份", B::Normal),
+                    act(Act::LookPast, "先開可讀的副本", B::Normal),
                 ],
                 _ => vec![act(Act::Look, "再試一次", B::Primary)],
             }),
@@ -74,10 +80,11 @@ pub fn parts(app: &App) -> Vec<Part> {
             Screen::Gate {
                 candidate: Some(c),
                 copies,
+                pick,
                 ..
             },
             _,
-        ) => confirm(app, c, copies),
+        ) => confirm(app, c, copies, pick.is_some()),
         (
             Screen::Gate {
                 copies,
@@ -156,6 +163,18 @@ pub fn parts(app: &App) -> Vec<Part> {
             ]),
         ],
     };
+    if app.settings.temporary() {
+        parts.insert(
+            1.min(parts.len()),
+            card(
+                CardKind::Warning,
+                "原本的設定讀不出來",
+                app.settings.load_advice(),
+                "",
+                Vec::new(),
+            ),
+        );
+    }
     if !app.drafts_written && !matches!(app.screen, Screen::Main) {
         parts.insert(
             1.min(parts.len()),
@@ -177,7 +196,7 @@ pub fn parts(app: &App) -> Vec<Part> {
     if let Some(words) = app.busy {
         parts.push(dim(words));
     }
-    if app.is_quitting() && !app.drafts_written {
+    if app.is_quitting() && app.waiting_for_drafts() {
         return vec![
             title("還不能結束"),
             text("有一筆沒完成的編輯寫不進磁碟，正在重試。請確認磁碟還有空間。"),
@@ -222,6 +241,7 @@ fn named(app: &App, copy: &Copy) -> (String, String) {
     let what = match copy.place {
         Place::Main => "正式檔",
         Place::Pending => "還沒換上的新內容",
+        Place::Previous => "換檔前保留的原檔",
         Place::Backup => "備份",
     };
     let when = copy.saved_at.map(|t| words::minute(app.now.local(t)));
@@ -250,9 +270,21 @@ fn costly(kdf: &KdfParams) -> Option<Part> {
     })
 }
 
+fn backup_warning(app: &App) -> Option<Part> {
+    let error = app.state.backup_error?;
+    Some(card(
+        CardKind::Error,
+        "部分備份讀不到",
+        &words::describe(&error),
+        "可以選擇下方列出的檔案，或確認備份位置和讀取權限後再試。",
+        Vec::new(),
+    ))
+}
+
 fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: bool) -> Vec<Part> {
     let mut parts = vec![title("FastVault")];
     if choose && pick.is_none() {
+        parts.extend(backup_warning(app));
         parts.push(text(
             "請選擇要打開哪一份。沒選的不會刪除，會移進備份資料夾，之後還能再打開。",
         ));
@@ -275,24 +307,50 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
         let (what, detail) = named(app, copy);
         parts.push(dim(format!("{what}　{detail}")));
     }
-    if let Some(Err(e)) = copies.first().map(|c| &c.head)
-        && pick.is_none()
+    if pick.is_none()
+        && let Some(first) = copies.first().filter(|c| c.head.is_err())
     {
-        parts.push(card(
-            CardKind::Error,
-            "正式檔打不開",
-            &words::describe(&vault_flow::Error::Vault(*e)),
-            "原檔會改名保留，不會刪除。",
-            vec![act(Act::Copies, "改用備份", B::Primary)],
+        if copies.iter().all(|c| c.head.is_err()) {
+            let copy = copies
+                .iter()
+                .find(|c| c.place == Place::Main)
+                .unwrap_or(first);
+            let main = copy.place == Place::Main;
+            let (_, detail) = named(app, copy);
+            parts.push(card(
+                CardKind::Error,
+                if main {
+                    "正式檔打不開"
+                } else {
+                    "待換上的檔案打不開"
+                },
+                &detail,
+                if main {
+                    "原檔會改名保留，不會刪除。"
+                } else {
+                    "請先確認備份內容。"
+                },
+                vec![act(Act::Copies, "改用備份", B::Primary)],
+            ));
+            return parts;
+        }
+        parts.push(dim(
+            "較新的副本讀不到。可以先解鎖其他副本，確認後才會使用。",
         ));
-        return parts;
     }
     if !app.state.settled {
         parts.push(dim("上次的內容已寫入，正在等待換上正式檔。"));
     }
-    if let Some(Ok(head)) = copies.get(pick.unwrap_or(0)).map(|c| &c.head) {
-        parts.extend(costly(&head.kdf));
-    }
+    let candidates = match pick {
+        Some(n) => copies.get(n..=n).unwrap_or_default(),
+        None => copies,
+    };
+    parts.extend(
+        candidates
+            .iter()
+            .filter_map(|c| c.head.as_ref().ok())
+            .find_map(|h| costly(&h.kdf)),
+    );
     parts.push(P::Input(Slot::Password));
     parts.push(P::Buttons(vec![
         act(Act::Unlock, "解鎖", B::Primary).disabled(app.busy.is_some()),
@@ -318,8 +376,8 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
     parts
 }
 
-/// Opening this copy leaves something newer behind, so the user decides.
-fn confirm(app: &App, c: &Candidate, copies: &[Copy]) -> Vec<Part> {
+/// Only an automatic search tries copies in order of freshness.
+fn confirm(app: &App, c: &Candidate, copies: &[Copy], picked: bool) -> Vec<Part> {
     let mut parts = vec![title("要用這一份嗎？")];
     if let Some(copy) = copies.get(c.at) {
         let (what, detail) = named(app, copy);
@@ -334,12 +392,24 @@ fn confirm(app: &App, c: &Candidate, copies: &[Copy]) -> Vec<Part> {
             .filter(|e| !e.in_bin)
             .count()
     )));
-    if c.at > 0 && c.opened.place != Place::Backup {
+    if let Some(error) = c.opened.skipped_error {
         parts.push(card(
             CardKind::Warning,
-            "有一份較新的內容用的是另一個主密碼",
-            "這個主密碼只打得開舊的這份。",
-            "想得起新的主密碼，請返回再輸入一次。用舊的這份時，較新的內容會移進備份。",
+            "有較新的副本讀不到",
+            &words::describe(&error),
+            "建議先返回，確認較新的檔案。改用這一份會看不到之後的修改。",
+            Vec::new(),
+        ));
+    } else if picked && c.opened.place != Place::Backup {
+        parts.push(dim(
+            "請確認選取的檔案。使用這一份時，其他未選取的內容會移進備份資料夾。",
+        ));
+    } else if c.at > 0 && c.opened.place != Place::Backup {
+        parts.push(card(
+            CardKind::Warning,
+            "有較新的副本尚未開啟",
+            "較新的副本可能使用不同的主密碼，或檔案已損壞。",
+            "可以返回再試。用舊的這份時，較新的內容會移進備份。",
             Vec::new(),
         ));
     }
@@ -643,7 +713,11 @@ fn drafts(app: &App) -> Vec<Part> {
         let gone: Vec<&str> = now
             .iter()
             .filter(|(name, _)| {
-                !kept(name) && !vault.field(&draft.entry, name).is_none_or(|v| v.is_empty())
+                !kept(name)
+                    && (!["Title", "UserName", "Password", "URL", "Notes"].contains(&name.as_str())
+                        || vault
+                            .field(&draft.entry, name)
+                            .is_some_and(|v| !v.is_empty()))
             })
             .map(|(name, _)| label(name))
             .collect();
@@ -656,8 +730,19 @@ fn drafts(app: &App) -> Vec<Part> {
         }
         let detail = match there {
             None => "還沒有這個項目，套用後會新增。".into(),
-            Some(_) if about.is_empty() => "欄位和現在相同，只有群組不同。".into(),
-            Some(_) => about.join("。"),
+            Some(entry) => {
+                if entry.in_bin {
+                    about.push("目前在回收桶內".into());
+                }
+                if entry.group != draft.group {
+                    about.push("群組和現在不同".into());
+                }
+                if about.is_empty() {
+                    "欄位和現在相同。".into()
+                } else {
+                    about.join("。")
+                }
+            }
         };
         parts.push(card(
             CardKind::Info,
@@ -744,6 +829,7 @@ fn backups(app: &App, copies: Option<&[Copy]>) -> Vec<Part> {
     let Some(copies) = copies else {
         return parts;
     };
+    parts.extend(backup_warning(app));
     parts.push(text(
         "選一份備份，先看它和現在有什麼不同，再決定要不要還原。",
     ));
@@ -849,7 +935,7 @@ fn other(
         }
     }
     parts.push(dim(
-        "主密碼與復原碼維持現在的。現在的內容已經在備份裡，還原之後可以反悔。",
+        "主密碼與復原碼維持現在的。還原前會先確認目前的內容已有備份，無法備份時會停止還原。",
     ));
     parts.push(P::Buttons(vec![
         act(Act::Restore, "還原", B::Primary).disabled(changes.is_empty()),
@@ -1012,6 +1098,9 @@ fn settings(app: &App) -> Vec<Part> {
         None => "沒有設定".into(),
     };
     parts.push(value("第二個備份位置", place, buttons));
+    if let Some(error) = app.second_error {
+        parts.push(text(words::second(error)));
+    }
     let last = app.state.second_ok.map(|t| words::minute(app.now.local(t)));
     let last = match (&s.second, last) {
         (None, _) => {
@@ -1071,11 +1160,9 @@ pub fn alerts(app: &App) -> Vec<(Alert, String)> {
         "沒有有效的復原碼",
     );
     let second = app.settings.second.is_some();
-    add(
-        second && app.second_failed,
-        Alert::SecondOld,
-        "第二個備份位置連不上",
-    );
+    if second && let Some(error) = app.second_error {
+        add(true, Alert::SecondOld, &words::second(error));
+    }
     add(!second, Alert::NoSecond, "備份都在同一顆硬碟");
     add(
         app.notices.weak_kdf,
@@ -1085,7 +1172,7 @@ pub fn alerts(app: &App) -> Vec<(Alert, String)> {
     add(
         app.now.exposed,
         Alert::Exposed,
-        "Windows 沒有完全保護記憶體或畫面",
+        "Windows 的記憶體、畫面保護或鎖定通知不完整",
     );
     all
 }

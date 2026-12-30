@@ -1,6 +1,6 @@
 //! The whole way from file to vault and back, on a disk that can fail.
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use vault_core::grant;
 use vault_core::kdbx::{Database, Locked};
@@ -84,6 +84,141 @@ fn saved(desk: &mut Desk, session: &mut Session, changed: &Vault) {
     let (outcome, after) = save(desk, session, changed);
     assert_eq!(outcome, Outcome::Saved);
     assert!(matches!(after, After::Done(again) if again.is_empty()));
+}
+
+#[test]
+fn a_view_or_stale_revision_cannot_start_a_save() {
+    let d = disk();
+    let (mut desk, mut session, _) = start(&d);
+    let old = session.vault().clone();
+    let mut view = session.view();
+    assert!(matches!(
+        view.begin_save(&old, w!()),
+        Err(Error::Vault(vault_core::error::Error::ReadOnly))
+    ));
+    let other_disk = disk();
+    let (_, other, _) = start(&other_disk);
+    assert_eq!(other.vault().revision(), old.revision());
+    assert_ne!(other.vault().vault_id().unwrap(), old.vault_id().unwrap());
+    assert!(matches!(
+        session.begin_save(other.vault(), w!()),
+        Err(Error::NotInPlace)
+    ));
+    saved(&mut desk, &mut session, &old);
+    assert!(matches!(
+        session.begin_save(&old, w!()),
+        Err(Error::NotInPlace)
+    ));
+}
+
+#[test]
+fn entering_an_applied_but_unconfirmed_choice_requires_a_fresh_look() {
+    for cannot_write in [false, true] {
+        let d = disk();
+        let (_, _, id) = start(&d);
+        d.delete(&layout().state());
+        let mut desk = desk(&d);
+        let copies = ready(&mut desk);
+        let (_, opened) = desk.open_first(&copies, ONE, w!()).unwrap();
+        d.set_read_only(&layout().state(), cannot_write);
+        // Startup and the two checks before applying the choice can read it.
+        let reads = std::cell::Cell::new(0);
+        d.before_read(
+            move |p| {
+                if p == main_path() {
+                    reads.set(reads.get() + 1);
+                }
+                reads.get() == 4
+            },
+            |disk, path| disk.set_closed(path, true),
+        );
+        assert_eq!(
+            enter(&mut desk, opened, &copies, false).err(),
+            Some(Error::ChoiceUnconfirmed {
+                reason: vault_store::disk::DiskError::Busy,
+                state_not_written: cannot_write,
+            })
+        );
+        assert_eq!(desk.record_missing(), cannot_write);
+        d.set_read_only(&layout().state(), false);
+        d.set_closed(&main_path(), false);
+        assert_eq!(password(&unlock(&mut desk, ONE), &id), "x1");
+        assert!(!desk.record_missing());
+    }
+}
+
+#[test]
+fn a_late_success_cannot_confirm_a_different_folder_even_for_the_same_version() {
+    let d = disk();
+    let (mut desk, _, _) = start(&d);
+    let copying = desk.files();
+    let other = PathBuf::from("/different");
+    desk.set_second(Some(other.clone()));
+    let late = copying.sync_current_to_second(NOW).unwrap().unwrap();
+    assert_eq!(desk.second_done(late, NOW), Err(Error::NotInPlace));
+    assert_eq!(desk.second_ok(), None);
+    d.put(&other.join("readme.txt"), b"test");
+    let fresh = desk
+        .files()
+        .sync_current_to_second(NOW + 1)
+        .unwrap()
+        .unwrap();
+    desk.second_done(fresh, NOW + 1).unwrap();
+    assert_eq!(desk.second_ok(), Some(NOW + 1));
+    desk.set_second(None);
+    assert_eq!(desk.second_done(fresh, NOW + 2), Err(Error::NotInPlace));
+    assert_eq!(desk.second_ok(), None);
+}
+
+#[test]
+fn second_location_confirmation_must_match_the_current_vault() {
+    let d = disk();
+    let (mut desk, mut session, id) = start(&d);
+    let verified = desk.files().sync_current_to_second(NOW).unwrap().unwrap();
+    desk.second_done(verified, NOW).unwrap();
+    let changed = with_password(&session, &id, "x2");
+    saved(&mut desk, &mut session, &changed);
+    assert_eq!(desk.second_done(verified, NOW + 1), Err(Error::NotInPlace));
+    assert_eq!(desk.second_ok(), Some(NOW));
+    let latest = desk
+        .files()
+        .sync_current_to_second(NOW + 2)
+        .unwrap()
+        .unwrap();
+    desk.second_done(latest, NOW + 2).unwrap();
+    assert_eq!(desk.second_ok(), Some(NOW + 2));
+}
+
+#[test]
+fn an_offline_second_folder_is_not_first_use_when_no_local_file_remains() {
+    let missing = FakeDisk::new();
+    let d = disk();
+    d.set_offline(Path::new("/second"), true);
+    for skip in [false, true] {
+        assert!(desk(&missing).look(skip).is_err());
+        assert!(desk(&d).look(skip).is_err());
+    }
+    d.set_offline(Path::new("/second"), false);
+    assert!(matches!(desk(&d).look(false), Ok(Look::New)));
+}
+
+#[test]
+fn a_period_disappearing_after_listing_the_second_location_is_not_first_use() {
+    let d = disk();
+    let period = Path::new("/second/11111111");
+    d.put(&period.join("readme.txt"), b"test");
+    d.miss_next_list(period);
+    assert!(desk(&d).look(false).is_err());
+    assert!(matches!(desk(&d).look(false), Ok(Look::New)));
+}
+
+#[test]
+fn unreadable_backup_is_not_an_empty_vault() {
+    let d = disk();
+    let s = Store::new(&d, layout());
+    let file = s.backup(&[1; 16], 1, NOW, b"synthetic").unwrap();
+    d.set_closed(&file, true);
+    assert!(desk(&d).look(false).is_err());
 }
 
 /// A saved vault with one entry.
@@ -431,6 +566,53 @@ fn save_waiting(d: &FakeDisk, desk: &mut Desk, session: &mut Session, changed: &
 }
 
 #[test]
+fn a_pending_copy_opens_while_waiting_but_not_after_an_unconfirmed_move() {
+    for recorded in [false, true] {
+        for installed in [false, true] {
+            let d = disk();
+            let (mut writer, mut session, id) = start(&d);
+            let changed = with_password(&session, &id, "x2");
+            save_waiting(&d, &mut writer, &mut session, &changed);
+            drop((writer, session));
+            d.set_busy(&main_path(), true);
+            if !recorded {
+                d.delete(&layout().state());
+            }
+            let mut desk = desk(&d);
+            let copies = if recorded {
+                ready(&mut desk)
+            } else {
+                choose(&mut desk)
+            };
+            let pending = copies.iter().find(|c| c.place == Place::Pending).unwrap();
+            let path = pending.path.clone();
+            let opened = desk.open(pending, ONE, w!()).unwrap();
+            if installed {
+                d.set_busy(&main_path(), false);
+                d.close_after_move(path.clone(), main_path());
+            }
+            let result = enter(&mut desk, opened, &copies, false);
+            if installed {
+                assert!(d.get(&path).is_none());
+                assert_eq!(
+                    result.err(),
+                    Some(Error::ChoiceUnconfirmed {
+                        reason: vault_store::disk::DiskError::Busy,
+                        state_not_written: false,
+                    })
+                );
+            } else {
+                assert!(d.get(&path).is_some());
+                assert_eq!(password(&result.unwrap(), &id), "x2");
+            }
+            d.set_closed(&main_path(), false);
+            assert_eq!(password(&unlock(&mut desk, ONE), &id), "x2");
+            assert!(desk.settled());
+        }
+    }
+}
+
+#[test]
 fn an_occupied_main_file_loses_nothing() {
     let d = disk();
     let (mut desk, mut session, id) = start(&d);
@@ -449,6 +631,32 @@ fn an_occupied_main_file_loses_nothing() {
     d.set_busy(&main_path(), false);
     let session = unlock(&mut desk, ONE);
     assert_eq!(password(&session, &id), "x4");
+}
+
+#[test]
+fn open_first_distinguishes_a_busy_newer_backup_from_a_rejected_key() {
+    let d = disk();
+    let (desk, _, _) = start(&d);
+    let copies = desk.backups().unwrap();
+    let good = &copies[0];
+    let mut busy = good.clone();
+    busy.path = good.path.with_file_name("temporary.kdbx");
+    d.put(&busy.path, &d.get(&good.path).unwrap());
+    d.set_closed(&busy.path, true);
+    let (at, opened) = desk.open_first([&busy, good], ONE, w!()).unwrap();
+    assert_eq!(at, 1);
+    assert_eq!(
+        opened.skipped_error,
+        Some(Error::Files(vault_store::Error::Disk(
+            vault_store::disk::DiskError::Busy
+        )))
+    );
+    for order in [[&busy, good], [good, &busy]] {
+        assert_eq!(
+            desk.open_first(order, TWO, w!()).err(),
+            Some(Error::MixedOpenFailure)
+        );
+    }
 }
 
 #[test]
@@ -485,6 +693,71 @@ fn a_waiting_password_change_opens_with_either_password() {
         let other = if newer { ONE } else { TWO };
         let backups = desk.backups().unwrap();
         assert!(desk.open_first(&backups, other, w!()).is_ok());
+    }
+}
+
+#[test]
+fn an_interrupted_rekey_preserves_both_choices_until_the_password_is_confirmed() {
+    for installed in [false, true] {
+        for newer in [true, false] {
+            let d = disk();
+            let (mut desk, mut session, id) = start(&d);
+            let changed = session
+                .with_new_password(Some(ONE), TWO, kdf(2), w!())
+                .unwrap();
+            save_waiting(&d, &mut desk, &mut session, &changed);
+            drop((desk, session));
+            let start = Store::new(&d, layout()).startup().unwrap();
+            let old = start.state.unwrap().current.unwrap();
+            let waiting = &start.pending[0].path;
+            let previous = layout()
+                .root
+                .join(vault_store::names::previous_name(old.revision).unwrap());
+            let before = d.get(&main_path()).unwrap();
+            let after = d.get(waiting).unwrap();
+            d.put(&previous, &before);
+            d.delete(&main_path());
+            if installed {
+                d.put(&main_path(), &after);
+                d.delete(waiting);
+            }
+            let mut desk = self::desk(&d);
+            assert_eq!(
+                desk.retry().unwrap().0,
+                Swap::NeedsPassword,
+                "installed={installed}"
+            );
+            let choices = ready(&mut desk);
+            assert_eq!(choices.len(), 2);
+            assert_eq!(choices[0].hash, vault_store::hash(&after));
+            assert_eq!(
+                choices[0].place,
+                if installed {
+                    Place::Main
+                } else {
+                    Place::Pending
+                }
+            );
+            assert_eq!(choices[1].place, Place::Previous);
+            assert_eq!(choices[1].path, previous);
+            assert_eq!(d.get(&previous).unwrap(), before);
+            let with = if newer { TWO } else { ONE };
+            let (at, opened) = desk.open_first(&choices, with, w!()).unwrap();
+            assert_eq!(at, usize::from(!newer));
+            let session = enter(&mut desk, opened, &choices, false).unwrap();
+            assert_eq!(password(&session, &id), "x1");
+            assert!(desk.settled());
+            assert_eq!(
+                d.get(&main_path()).unwrap(),
+                if newer { after } else { before }
+            );
+            assert!(d.get(&previous).is_none());
+            let other = if newer { ONE } else { TWO };
+            assert!(
+                desk.open_first(&desk.backups().unwrap(), other, w!())
+                    .is_ok()
+            );
+        }
     }
 }
 

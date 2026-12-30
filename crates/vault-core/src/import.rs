@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use encoding_rs::{BIG5, DecoderResult, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use zeroize::Zeroizing;
 
-use crate::placeholder;
+use crate::{placeholder, xml::is_xml_char};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ROWS: usize = 20_000;
@@ -442,7 +442,7 @@ fn flag_content(row: &mut Row) {
     let (mut placeholder, mut unstorable) = (false, false);
     for text in texts {
         placeholder |= placeholder::contains(text);
-        unstorable |= text.chars().any(|c| !xml_char(c));
+        unstorable |= text.chars().any(|c| !is_xml_char(c));
     }
     row.flags.placeholder = placeholder;
     row.flags.unstorable = unstorable;
@@ -450,11 +450,6 @@ fn flag_content(row: &mut Row) {
     row.flags.missing_username = row.username.is_empty();
     row.flags.missing_password = row.password.is_empty();
     row.flags.unusual_password = !row.password.bytes().all(|b| matches!(b, b' '..=b'~'));
-}
-
-// The Char production of XML 1.0; surrogates cannot occur in a `char`.
-fn xml_char(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{fffd}' | '\u{10000}'..)
 }
 
 fn flag_duplicates(rows: &mut [Row], existing: &[(&str, &str, &str)]) {

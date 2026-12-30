@@ -19,14 +19,63 @@ fn contract(d: &dyn Disk, root: &Path) {
     assert_eq!(d.read(&a, 2), Err(DiskError::TooLarge));
     d.create_new(&b, b"two").unwrap();
     assert_eq!(d.rename(&a, &b), Err(DiskError::AlreadyExists));
+    let one = vault_store::hash(b"one");
+    let two = vault_store::hash(b"two");
+    let first = Version::of(b"one", 1);
+    let second = Version::of(b"two", 2);
+    for (expected, new) in [(None, one), (Some(first), one), (Some(second), two)] {
+        assert_eq!(
+            d.replace_checked(&a, &b, expected, new),
+            Err(DiskError::AlreadyExists)
+        );
+        assert_eq!(d.read(&a, 3).unwrap(), b"one");
+        assert_eq!(d.read(&b, 3).unwrap(), b"two");
+    }
     d.replace(&a, &b).unwrap();
     assert_eq!(d.read(&b, 100).unwrap(), b"one");
+    assert_eq!(
+        d.replace_checked(&a, &b, Some(first), one),
+        Err(DiskError::AlreadyExists)
+    );
+    d.replace_checked(&b, &a, Some(second), one).unwrap();
+    assert_eq!(d.read(&a, 3).unwrap(), b"one");
+    d.rename(&a, &b).unwrap();
     d.rename(&b, &a).unwrap();
     let names: Vec<_> = d.list(root).unwrap().into_iter().map(|i| i.name).collect();
     assert_eq!(names, ["a"]);
     d.remove(&a).unwrap();
     assert_eq!(d.remove(&a), Err(DiskError::NotFound));
     assert_eq!(d.list(&root.join("none")), Err(DiskError::NotFound));
+    assert_eq!(
+        d.create_child(&root.join("none/period")),
+        Err(DiskError::NotFound)
+    );
+    assert_eq!(d.list(&root.join("none")), Err(DiskError::NotFound));
+}
+
+#[test]
+fn a_file_too_large_to_compare_is_a_conflict() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("large-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let (big, small) = (root.join("big"), root.join("small"));
+    std::fs::File::create_new(&big)
+        .unwrap()
+        .set_len(vault_store::MAX_FILE + 1)
+        .unwrap();
+    RealDisk.create_new(&small, b"one").unwrap();
+    let one = vault_store::hash(b"one");
+    for (from, to) in [(&big, &small), (&small, &big)] {
+        assert_eq!(
+            RealDisk.replace_checked(from, to, Some(Version::of(b"one", 1)), one),
+            Err(DiskError::AlreadyExists)
+        );
+    }
+    assert_eq!(
+        std::fs::metadata(&big).unwrap().len(),
+        vault_store::MAX_FILE + 1
+    );
+    assert_eq!(RealDisk.read(&small, 3).unwrap(), b"one");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

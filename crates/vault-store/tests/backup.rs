@@ -53,6 +53,23 @@ fn keeps_one_a_day_for_thirty_days_and_one_a_month_for_twelve() {
 }
 
 #[test]
+fn retention_boundaries_use_complete_calendar_months_and_rolling_days() {
+    // January 2027. The current month and eleven preceding months survive.
+    let mut times: Vec<_> = (0..20).map(|n| NOW - n).collect();
+    times.extend([
+        NOW - 29 * DAY,
+        NOW - 30 * DAY,
+        NOW - 330 * DAY,
+        NOW - 365 * DAY,
+    ]);
+    let got = kept(&times, NOW);
+    assert!(got.contains(&(NOW - 29 * DAY)));
+    assert!(!got.contains(&(NOW - 30 * DAY)));
+    assert!(got.contains(&(NOW - 330 * DAY)));
+    assert!(!got.contains(&(NOW - 365 * DAY)));
+}
+
+#[test]
 fn other_names_are_never_expired() {
     let others: Vec<String> = (0..30)
         .map(|i| format!("recovery-20200101-000000-{i:016x}.kdbx"))
@@ -93,6 +110,125 @@ fn second_location_catches_up_including_recovery_files() {
     assert!(second.iter().any(|b| b.kind == BackupKind::Recovery));
     let local = s.backups(&s.layout.backups()).unwrap();
     assert_eq!(local.len(), 2);
+}
+
+#[test]
+fn a_vanished_recent_backup_or_recovery_is_still_an_error() {
+    for recovery in [true, false] {
+        let d = disk();
+        let s = store(&d);
+        let path = if recovery {
+            s.write_recovery(&K1, NOW, b"recovery").unwrap()
+        } else {
+            s.backup(&K1, 1, NOW, b"latest").unwrap()
+        };
+        d.before_read(move |p| p == path, |disk, p| disk.delete(p));
+        assert_eq!(
+            s.sync_second(NOW),
+            Err(Error::Disk(vault_store::disk::DiskError::NotFound))
+        );
+    }
+}
+
+#[test]
+fn a_full_second_location_preserves_older_copies_until_the_newest_is_verified() {
+    let d = disk();
+    let s = store(&d);
+    let second = Path::new("/second/11111111");
+    for i in 0..24 {
+        let n = name(NOW - 800 * DAY + i, 1);
+        d.put(&second.join(n), b"older");
+    }
+    let recovery = s.write_recovery(&K1, NOW - 1, b"recovery").unwrap();
+    d.put(&second.join(recovery.file_name().unwrap()), b"recovery");
+    s.backup(&K1, 2, NOW, b"latest").unwrap();
+    d.set_full(true);
+    assert_eq!(
+        s.sync_second(NOW),
+        Err(Error::Disk(vault_store::disk::DiskError::Other(
+            std::io::ErrorKind::StorageFull
+        )))
+    );
+    assert_eq!(contents(&d, second).len(), 25);
+    d.set_full(false);
+    assert_eq!(s.sync_second(NOW), Ok(0));
+    let after = contents(&d, second);
+    assert_eq!(after.len(), 21);
+    assert!(after.contains(&b"recovery".to_vec()));
+    assert!(after.contains(&b"latest".to_vec()));
+}
+
+#[test]
+fn an_outage_or_full_drive_stops_the_current_transfer() {
+    for full in [true, false] {
+        let d = disk();
+        let s = store(&d);
+        let first = s.backup(&K1, 1, NOW - 2, b"one").unwrap();
+        let middle = s.backup(&K1, 2, NOW - 1, b"two").unwrap();
+        let last = s.backup(&K1, 3, NOW, b"three").unwrap();
+        let destination = Path::new("/second/11111111");
+        let first_copy = destination.join(first.file_name().unwrap());
+        let second_copy = destination.join(middle.file_name().unwrap());
+        d.before_read(
+            move |p| p == second_copy,
+            move |disk, _| {
+                if full {
+                    disk.set_full(true);
+                } else {
+                    disk.set_offline(Path::new("/second"), true);
+                }
+                disk.before_read(move |p| p == last, |_, _| panic!("continued after outage"));
+            },
+        );
+        assert!(s.sync_second(NOW).is_err());
+        assert_eq!(d.get(&first_copy).unwrap(), b"one");
+    }
+}
+
+#[test]
+fn a_busy_recovery_is_kept_and_only_one_replacement_is_written() {
+    for unreadable in [true, false] {
+        let d = disk();
+        let s = store(&d);
+        let path = s.write_recovery(&K1, NOW, b"recovery").unwrap();
+        assert_eq!(s.sync_second(NOW), Ok(0));
+        d.put(&path, b"damaged");
+        d.set_closed(&path, unreadable);
+        d.set_busy(&path, !unreadable);
+        for i in 1..=3 {
+            assert!(s.has_recovery(&K1, &vault_store::hash(b"recovery"), NOW + i));
+            assert_eq!(d.get(&path).unwrap(), b"damaged");
+            assert_eq!(contents(&d, &s.layout.period(&K1)).len(), 2);
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_backup_does_not_stop_the_other_copies() {
+    let d = disk();
+    let s = store(&d);
+    let old = s.backup(&K1, 1, NOW - DAY, b"old").unwrap();
+    s.backup(&K1, 2, NOW, b"new").unwrap();
+    s.write_recovery(&K2, NOW, b"recovery").unwrap();
+    d.set_closed(&old, true);
+    assert!(s.sync_second(NOW).is_err());
+    assert_eq!(contents(&d, Path::new("/second/11111111")), [b"new"]);
+    assert_eq!(contents(&d, Path::new("/second/22222222")), [b"recovery"]);
+    d.set_closed(&old, false);
+    assert_eq!(s.sync_second(NOW), Ok(0));
+    assert_eq!(contents(&d, Path::new("/second/11111111")).len(), 2);
+}
+
+#[test]
+fn a_missing_or_unmatched_recovery_is_not_confirmed() {
+    let d = disk();
+    let s = store(&d);
+    let wanted = vault_store::hash(b"wanted");
+    assert!(!s.has_recovery(&K1, &wanted, NOW));
+    let path = s.write_recovery(&K1, NOW, b"other").unwrap();
+    assert_eq!(s.sync_second(NOW), Ok(0));
+    assert!(!s.has_recovery(&K1, &wanted, NOW));
+    assert_eq!(d.get(&path).unwrap(), b"other");
 }
 
 #[test]
@@ -190,6 +326,21 @@ fn a_damaged_recovery_file_makes_way_for_the_good_one() {
     // The damaged one is kept, but no longer keeps the places apart.
     assert_eq!(contents(&d, &s.layout.period(&K1)).len(), 2);
     assert_eq!(s.sync_second(NOW), Ok(0));
+    let left = s.remove_periods(&[], &K2).unwrap();
+    assert_eq!(left.unknown, 3);
+}
+
+#[test]
+fn a_failed_recovery_repair_keeps_the_original_name() {
+    let d = disk();
+    let s = store(&d);
+    let path = s.write_recovery(&K1, NOW, b"recovery").unwrap();
+    assert_eq!(s.sync_second(NOW), Ok(0));
+    d.put(&path, b"damaged");
+    d.set_full(true);
+    assert!(!s.has_recovery(&K1, &vault_store::hash(b"recovery"), NOW));
+    assert_eq!(d.get(&path).unwrap(), b"damaged");
+    assert_eq!(contents(&d, Path::new("/second/11111111")), [b"recovery"]);
 }
 
 #[test]
@@ -200,6 +351,11 @@ fn removing_old_periods_leaves_nothing_of_them() {
     s.backup(&K2, 2, NOW, b"new").unwrap();
     let half = |p: &Path| PathBuf::from(format!("{}.partial", p.display()));
     d.put(&half(&old), b"half");
+    let unrelated = old.with_file_name(format!(
+        "{}.custom.partial",
+        old.file_name().unwrap().to_str().unwrap()
+    ));
+    d.put(&unrelated, b"unrelated");
     d.put(&old.with_file_name("notes.txt"), b"not ours");
     // Nothing goes while a place cannot be reached.
     d.set_offline(Path::new("/second"), true);
@@ -208,6 +364,11 @@ fn removing_old_periods_leaves_nothing_of_them() {
     d.set_offline(Path::new("/second"), false);
     let removed = s.remove_periods(&[K1], &K2).unwrap();
     assert_eq!((removed.stuck, removed.unknown), (0, 0));
-    assert_eq!(contents(&d, &s.layout.period(&K1)), [b"not ours"]);
+    assert_eq!(d.get(&unrelated).unwrap(), b"unrelated");
+    assert_eq!(contents(&d, &s.layout.period(&K1)).len(), 2);
+    assert_eq!(
+        d.get(&old.with_file_name("notes.txt")).unwrap(),
+        b"not ours"
+    );
     assert_eq!(contents(&d, &s.layout.period(&K2)), [b"new"]);
 }

@@ -140,7 +140,8 @@ impl Database {
     pub fn new(kdf: KdfParams, root: Element, sealer: Sealer) -> Self {
         Self {
             minor_version: 0,
-            cipher: Cipher::ChaCha20,
+            // KeePassXC cannot save some content lengths with ChaCha20.
+            cipher: Cipher::Aes256,
             kdf,
             kdf_dict: VariantDict::default(),
             public_data: None,
@@ -165,9 +166,11 @@ impl Database {
         self.kdf_dict = other.kdf_dict.clone();
         self.public_data = other.public_data.clone();
         const CHANGED: &str = "MasterKeyChanged";
-        let changed = other.root.child("Meta").and_then(|m| m.text_of(CHANGED));
-        if let Some(changed) = changed {
-            self.meta_mut()?.set_text(CHANGED, &changed);
+        let changed = other.root.child("Meta").and_then(|m| m.child(CHANGED));
+        self.meta_mut()?.remove_elements(|e| e.name == CHANGED);
+        if let Some(mut changed) = changed.cloned() {
+            crate::tree::reseal(&mut changed, &other.sealer, &self.sealer);
+            self.meta_mut()?.push(changed);
         }
         Ok(())
     }

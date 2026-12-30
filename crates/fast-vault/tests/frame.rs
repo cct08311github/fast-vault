@@ -145,7 +145,7 @@ impl Window {
             let bitmap = CreateCompatibleBitmap(screen, w, h);
             let before = SelectObject(dc, bitmap.into());
             // PW_RENDERFULLCONTENT
-            let _ = PrintWindow(self.hwnd, dc, PRINT_WINDOW_FLAGS(2));
+            let printed = PrintWindow(self.hwnd, dc, PRINT_WINDOW_FLAGS(2));
             let mut info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -159,11 +159,13 @@ impl Window {
             };
             let mut pixels = vec![0u8; (w * h * 4) as usize];
             let at = Some(pixels.as_mut_ptr().cast());
-            GetDIBits(dc, bitmap, 0, h as u32, at, &mut info, DIB_RGB_COLORS);
             SelectObject(dc, before);
+            let rows = GetDIBits(dc, bitmap, 0, h as u32, at, &mut info, DIB_RGB_COLORS);
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(dc);
             ReleaseDC(None, screen);
+            assert!(printed.as_bool() || std::env::var_os("WINEPREFIX").is_some());
+            assert_eq!(rows, h);
             save(&self.pictures.join(format!("{name}.bmp")), w, h, &pixels);
         }
     }
@@ -255,7 +257,7 @@ fn a_vault_from_its_making_to_the_next_start() {
     assert_eq!(w.text(), "");
 
     key(VK_DOWN, false);
-    look(|a| assert!(a.selected().is_some()));
+    assert_eq!(look(|a| a.selected().is_some()), Some(true));
     key(VK_E, true);
     w.picture("5-edit");
     write("改");

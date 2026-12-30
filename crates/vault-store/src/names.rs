@@ -45,7 +45,7 @@ pub(crate) fn random() -> Result<String, Error> {
     Ok(hex(bytes.iter()))
 }
 
-fn is_random(s: &str) -> bool {
+pub(crate) fn is_random(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -154,8 +154,18 @@ pub(crate) fn pending_name(revision: u64) -> Result<String, Error> {
     Ok(format!("vault.pending-{revision}-{}.kdbx", random()?))
 }
 
+pub(crate) const PREVIOUS: &str = "vault.previous-";
+
+/// A main file held aside between the two non-replacing moves.
+pub fn previous_name(revision: u64) -> Result<String, Error> {
+    Ok(format!("{PREVIOUS}{revision}-{}.kdbx", random()?))
+}
+
 pub(crate) fn parse_pending(name: &str) -> Option<u64> {
-    let rest = name.strip_prefix("vault.pending-")?.strip_suffix(".kdbx")?;
+    let rest = name
+        .strip_prefix("vault.pending-")
+        .or_else(|| name.strip_prefix(PREVIOUS))?
+        .strip_suffix(".kdbx")?;
     let (revision, rand) = rest.split_once('-')?;
     is_random(rand).then(|| number(revision))?
 }

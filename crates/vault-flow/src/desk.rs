@@ -10,7 +10,7 @@ use vault_core::meta::{self, Id};
 use vault_core::vault::{Known, Notices, Vault};
 use vault_store::backup::{BackupKind, Removed};
 use vault_store::files::{Action, MainFile, Outcome, Report, Save, Startup, Swap, Warnings};
-use vault_store::state::Version;
+use vault_store::state::{VerifiedSecond, Version};
 use vault_store::{Files, Hash, KeyId, Store, files, hash};
 
 use crate::session::{Cipher, Forget, Session, Standing};
@@ -24,6 +24,8 @@ pub enum Place {
     Main,
     /// Written in full but not yet in place.
     Pending,
+    /// The main file held aside during an interrupted swap.
+    Previous,
     Backup,
 }
 
@@ -81,6 +83,8 @@ pub struct Opened {
     pub vault: Vault,
     pub notices: Notices,
     pub place: Place,
+    /// First read or format error when looking for an openable copy.
+    pub skipped_error: Option<Error>,
     /// Of the grants in the file, if some were cleaned away on opening. The
     /// record must fit the file until that has been saved.
     grants_in_file: Option<Hash>,
@@ -139,6 +143,8 @@ pub struct Desk<'a> {
     without_unread: bool,
     /// Windows does not let the main file be replaced.
     refused: bool,
+    /// A startup choice is possible, but not all backups could be listed.
+    backup_error: Option<Error>,
 }
 
 impl<'a> Desk<'a> {
@@ -147,6 +153,7 @@ impl<'a> Desk<'a> {
             store,
             without_unread: false,
             refused: false,
+            backup_error: None,
         }
     }
 
@@ -160,6 +167,7 @@ impl<'a> Desk<'a> {
     /// file can be read or the user goes on without.
     pub fn look(&mut self, without_unread: bool) -> Result<Look> {
         self.without_unread = without_unread;
+        self.backup_error = None;
         if !self.store.read_state() && !without_unread {
             return Err(Error::Unread);
         }
@@ -169,7 +177,12 @@ impl<'a> Desk<'a> {
         let mut pending = Vec::new();
         for p in &start.pending {
             if p.hash.is_some() {
-                pending.push(self.copy(p.path.clone(), Place::Pending, Some(p.revision), None)?);
+                let place = if p.is_previous() {
+                    Place::Previous
+                } else {
+                    Place::Pending
+                };
+                pending.push(self.copy(p.path.clone(), place, Some(p.revision), None)?);
             }
         }
         let main = match start.main {
@@ -181,12 +194,25 @@ impl<'a> Desk<'a> {
         Ok(match start.action {
             Action::Open | Action::FinishRecord => Look::Ready(main.into_iter().collect()),
             Action::Swap | Action::ConfirmPassword => {
-                Look::Ready(pending.into_iter().chain(main).collect())
+                let mut copies: Vec<_> = pending.into_iter().chain(main).collect();
+                if let Some(saved) = start.state.as_ref().and_then(|s| s.pending) {
+                    copies.sort_by_key(|c| c.hash != saved.hash);
+                }
+                Look::Ready(copies)
             }
             Action::Ask => Look::Choose(main.into_iter().chain(pending).collect()),
             Action::ChooseReplacement => {
                 let mut all = pending;
-                all.extend(self.backups()?);
+                let (backups, error) = self.list_backups();
+                all.extend(backups);
+                if let Some(error) = error {
+                    // Never send the user to first run on a read error, but
+                    // another location must not hide an openable waiting file.
+                    if !all.iter().any(|copy| copy.head.is_ok()) {
+                        return Err(error);
+                    }
+                    self.backup_error = Some(error);
+                }
                 if all.is_empty() && start.main == MainFile::Missing && start.pending.is_empty() {
                     Look::New
                 } else {
@@ -242,30 +268,57 @@ impl<'a> Desk<'a> {
         Ok(Arc::new(Locked::parse(&bytes)?))
     }
 
-    /// All readable backups, newest first, from both locations. An error only
-    /// if neither can be read.
+    /// Why the last startup choice could not include every backup.
+    pub fn backup_error(&self) -> Option<Error> {
+        self.backup_error
+    }
+
+    /// All readable backups, newest first, from both locations.
     pub fn backups(&self) -> Result<Vec<Copy>> {
-        let layout = &self.store.layout;
-        let mut all = self.store.backups(&layout.backups());
-        if let Some(second) = &layout.second
-            && let Ok(more) = self.store.backups(second)
+        self.backups_with_warning().map(|(found, _)| found)
+    }
+
+    /// The restore page must say when another location or file was unreadable.
+    pub fn backups_with_warning(&self) -> Result<(Vec<Copy>, Option<Error>)> {
+        let (found, unreadable) = self.list_backups();
+        if found.is_empty()
+            && let Some(e) = unreadable
         {
-            let mut both = all.unwrap_or_default();
-            both.extend(more);
-            all = Ok(both);
+            return Err(e);
         }
+        Ok((found, unreadable))
+    }
+
+    fn list_backups(&self) -> (Vec<Copy>, Option<Error>) {
+        let layout = &self.store.layout;
         let mut found: Vec<Copy> = Vec::new();
-        for backup in all? {
-            if let BackupKind::Saved(name) = backup.kind
-                && let (revision, time) = (Some(name.revision), Some(name.time))
-                && let Ok(copy) = self.copy(backup.path, Place::Backup, revision, time)
-                && !found.iter().any(|c| c.hash == copy.hash)
-            {
-                found.push(copy);
+        let mut unreadable = None;
+        for dir in std::iter::once(layout.backups()).chain(layout.second.clone()) {
+            let backups = match self.store.backups(&dir) {
+                Ok(backups) => backups,
+                Err(e) => {
+                    unreadable = Some(Error::Files(e));
+                    continue;
+                }
+            };
+            for backup in backups {
+                let BackupKind::Saved(name) = backup.kind else {
+                    continue;
+                };
+                match self.copy(
+                    backup.path,
+                    Place::Backup,
+                    Some(name.revision),
+                    Some(name.time),
+                ) {
+                    Ok(copy) if !found.iter().any(|c| c.hash == copy.hash) => found.push(copy),
+                    Ok(_) => {}
+                    Err(e) => unreadable = Some(e),
+                }
             }
         }
         found.sort_by_key(|c| std::cmp::Reverse((c.saved_at, c.revision)));
-        Ok(found)
+        (found, unreadable)
     }
 
     /// Opens one copy; nothing on disk changes yet. What the state file knows
@@ -298,6 +351,7 @@ impl<'a> Desk<'a> {
         )?;
         Ok(Opened {
             revision: vault.revision(),
+            skipped_error: None,
             grants_in_file: known.and_then(|k| k.grants.filter(|_| notices.grants_cleaned)),
             vault,
             notices,
@@ -307,21 +361,32 @@ impl<'a> Desk<'a> {
     }
 
     /// Opens the first of `copies` the password fits and says which it was.
-    /// Past the first, tell the user that newer content has another password.
+    /// Past the first, ask before entering. A skipped copy might be unreadable.
     pub fn open_first<'c>(
         &self,
         copies: impl IntoIterator<Item = &'c Copy>,
         password: &str,
         world: &mut World,
     ) -> Result<(usize, Opened)> {
+        let mut unreadable = None;
+        let mut rejected = false;
         for (n, copy) in copies.into_iter().enumerate() {
             match self.open(copy, password, world) {
-                Ok(opened) => return Ok((n, opened)),
-                Err(Error::Vault(VaultError::WrongKeyOrDamaged)) => {}
-                Err(e) => return Err(e),
+                Ok(mut opened) => {
+                    opened.skipped_error = unreadable;
+                    return Ok((n, opened));
+                }
+                Err(Error::Vault(VaultError::WrongKeyOrDamaged)) => rejected = true,
+                Err(e) => {
+                    unreadable.get_or_insert(e);
+                }
             }
         }
-        Err(Error::WrongPassword)
+        Err(match unreadable {
+            Some(_) if rejected => Error::MixedOpenFailure,
+            Some(e) => e,
+            None => Error::WrongPassword,
+        })
     }
 
     /// Makes an opened copy the current vault. The other copies in `seen`,
@@ -331,7 +396,8 @@ impl<'a> Desk<'a> {
         let start = self.store.startup()?;
         self.all_read(&start)?;
         let (version, key_id) = (opened.version, opened.key_id);
-        let (vault_id, grants) = (opened.vault_id, Some(opened.grants));
+        let backup = opened.place == Place::Backup;
+        let (vault_id, grants) = (opened.vault_id, (!backup).then_some(opened.grants));
         let on_disk = seen.iter().filter(|c| c.place != Place::Backup);
         let others = on_disk.filter(|c| c.hash != version.hash);
         // Of the main file only the record may know the revision.
@@ -339,43 +405,53 @@ impl<'a> Desk<'a> {
         let revision = |c: &Copy| recorded.filter(|v| v.hash == c.hash).map(|v| v.revision);
         let named = |c: &Copy| c.named(revision(c).unwrap_or(version.revision));
         let others: Vec<files::Copy> = others.map(named).collect();
-        if opened.place == Place::Backup {
-            self.store.resolve(None, &others, vault_id, None, now)?;
-            return Ok(Entered {
-                base: None,
-                main_key_id: key_id,
-            });
-        }
-
         let state = self.store.state().filter(|s| s.vault_id == vault_id);
         let newest = state.as_ref().and_then(|s| s.pending.or(s.current));
         let period = state
             .as_ref()
             .and_then(|s| s.pending_key_id.or(s.current_key_id));
-        let recorded = !matches!(start.action, Action::Ask | Action::ChooseReplacement)
+        let recorded = !backup
+            && !matches!(start.action, Action::Ask | Action::ChooseReplacement)
             && newest.is_some_and(|v| v.hash == version.hash)
             && period == Some(key_id)
             && state.as_ref().is_some_and(|s| s.grants == grants);
-        if recorded {
+        let (swap, warnings) = if recorded {
             self.store.confirm_password(version.hash);
-            self.retry()?;
+            self.retry()?
         } else {
-            let chosen = files::Copy { version, key_id };
-            let done = self
-                .store
-                .resolve(Some(chosen), &others, vault_id, grants, now)?;
-            self.refused = done.1.refused;
+            let chosen = (!backup).then_some(files::Copy { version, key_id });
+            self.store.resolve(chosen, &others, vault_id, grants, now)?
+        };
+        self.refused = warnings.refused;
+        match swap {
+            Swap::NeedsChoice => return Err(Error::Files(vault_store::Error::NotCovered)),
+            Swap::Unconfirmed(reason) => {
+                return Err(Error::ChoiceUnconfirmed {
+                    reason,
+                    state_not_written: warnings.state_not_written,
+                });
+            }
+            _ => {}
         }
         let main_period = self.store.state().and_then(|s| s.current_key_id);
         Ok(Entered {
-            base: Some(version),
+            base: (!backup).then_some(version),
             main_key_id: main_period.unwrap_or(key_id),
         })
     }
 
     /// Writes what a session prepared. May take long; no key is involved.
     pub fn save(&mut self, cipher: &Cipher, now: i64) -> Report {
-        let report = self.store.save(&Save {
+        self.write(cipher, now, false)
+    }
+
+    /// A restore is only reversible if the previous contents are safe.
+    pub fn save_for_restore(&mut self, cipher: &Cipher, now: i64) -> Report {
+        self.write(cipher, now, true)
+    }
+
+    fn write(&mut self, cipher: &Cipher, now: i64, restoring: bool) -> Report {
+        let save = Save {
             bytes: &cipher.bytes,
             revision: cipher.revision,
             key_id: cipher.key_id,
@@ -384,7 +460,12 @@ impl<'a> Desk<'a> {
             vault_id: cipher.vault_id,
             grants: Some(cipher.grants),
             now,
-        });
+        };
+        let report = if restoring {
+            self.store.save_for_restore(&save)
+        } else {
+            self.store.save(&save)
+        };
         if matches!(report.outcome, Outcome::Saved | Outcome::SavedPendingSwap) {
             self.refused = report.warnings.refused;
         }
@@ -431,9 +512,12 @@ impl<'a> Desk<'a> {
         Ok(self.store.mark_damaged(now)?)
     }
 
-    /// `Files::sync_second` has just succeeded.
-    pub fn second_done(&mut self, now: i64) -> Result<()> {
-        Ok(self.store.record_second_ok(now)?)
+    /// The content and destination must both still match the completed job.
+    pub fn second_done(&mut self, verified: VerifiedSecond, now: i64) -> Result<()> {
+        if !self.settled() || !self.store.record_second_ok(verified, now)? {
+            return Err(Error::NotInPlace);
+        }
+        Ok(())
     }
 
     /// When the second location was last up to date.

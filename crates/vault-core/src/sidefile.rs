@@ -1,6 +1,8 @@
 //! The small databases kept beside the vault: the recovery file (design 5)
 //! and the draft of an unfinished edit (design 6.1.1).
 
+use std::collections::BTreeSet;
+
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
@@ -69,22 +71,43 @@ impl Vault {
         let root = skeleton(&draft.group, now);
         let mut db = Database::new(self.kdf().clone(), root, Sealer::new(rng)?);
         db.set_key_id(&self.key_id()?);
-        self.protect_like_me(&mut db)?;
+        self.protect_like_me(&mut db, |name| {
+            draft.fields.iter().any(|f| f.name == name && f.protected)
+        })?;
         if let Some(name) = replaces {
             db.put(REPLACES, name, now)?;
         }
-        // Locking must not lose an edit over a character no file can hold.
-        let mut fields: Vec<DraftField> = Vec::with_capacity(draft.fields.len());
+        // A cleaned name must not displace a real one, even if the real one
+        // comes later. Only XML text has to lose non-XML characters.
+        let original: BTreeSet<_> = draft.fields.iter().map(|f| f.name.as_str()).collect();
+        let mut used = BTreeSet::new();
+        let mut fields = Vec::with_capacity(draft.fields.len());
         for field in &draft.fields {
-            let mut field = field.storable();
-            // Without it, its name may be that of another.
-            while fields.iter().any(|f| f.name == field.name) {
-                field.name.push('_');
+            let mut name: String = field.name.chars().filter(|&c| is_xml_char(c)).collect();
+            while used.contains(&name)
+                || (name != field.name
+                    && (original.contains(name.as_str()) || db.protects(&name).is_some()))
+            {
+                name.push('_');
             }
-            fields.push(field);
+            used.insert(name.clone());
+            let protected = field.protected || db.protects(&name) == Some(true);
+            let value = if protected {
+                field.value.clone()
+            } else {
+                Zeroizing::new(field.value.chars().filter(|&c| is_xml_char(c)).collect())
+            };
+            fields.push(DraftField {
+                name,
+                value,
+                protected,
+            });
         }
         let edits: Vec<FieldEdit> = fields.iter().map(DraftField::edit).collect();
         db.add_entry(&draft.group, &draft.entry, &edits, now)?;
+        if db.has_id_problem() {
+            return Err(Error::SelfCheck);
+        }
         let bytes = db.write(self.key(), rng)?;
         let again = Locked::parse(&bytes)?.open(self.key(), rng)?;
         if !again.same_content(&db) {
@@ -104,6 +127,10 @@ impl Vault {
     ) -> Result<OpenDraft> {
         let file = Locked::parse(bytes)?;
         let (db, _) = self.open_file(&file, password, physical_memory, rng)?;
+        db.check_shape()?;
+        if db.has_id_problem() {
+            return Err(Error::Damaged("draft"));
+        }
         let [entry] = &db.entries()[..] else {
             return Err(Error::Damaged("draft"));
         };
@@ -172,15 +199,6 @@ pub struct DraftField {
 }
 
 impl DraftField {
-    fn storable(&self) -> Self {
-        let keep = |text: &str| text.chars().filter(|c| is_xml_char(*c)).collect();
-        Self {
-            name: keep(&self.name),
-            value: Zeroizing::new(keep(&self.value)),
-            protected: self.protected,
-        }
-    }
-
     fn edit(&self) -> FieldEdit<'_> {
         FieldEdit {
             name: &self.name,

@@ -40,13 +40,19 @@ pub fn note_own(e: &VaultError) {
 pub fn describe(e: &Error) -> String {
     match e {
         Error::Vault(e) => vault(e).into(),
+        Error::Files(e @ (FileError::SecondDiffers(_) | FileError::SecondIncomplete { .. })) => second(*e),
         Error::Files(e) => file(e).into(),
         Error::SaveInProgress => "上一次儲存還沒完成，請稍候。".into(),
         Error::NewPasswordFirst => "請先設定新的主密碼。".into(),
         Error::WrongPassword => "主密碼不對，或這份檔案已損壞。".into(),
+        Error::MixedOpenFailure => "部分副本讀不到。其他副本的主密碼可能不對，或檔案已損壞。請先確認檔案可以讀取，再試一次。".into(),
         Error::WeakPassword(w) => weak(*w).into(),
         Error::NotInPlace => "最近的內容還沒換上正式檔，請等「已儲存」之後再試。".into(),
-        Error::Unread => "有一份較新的內容現在讀不出來，可能正被防毒或其他程式使用。請稍候再試；先開舊的那份，之後會多出兩份不同的內容要選。".into(),
+        Error::Unread => "有一份副本或存檔紀錄暫時讀不到，可能正被其他程式使用。請稍後再試。若要先開可讀的副本，請先確認版本。其他副本會保留，之後可再選擇。".into(),
+        Error::ChoiceUnconfirmed { reason, state_not_written } => {
+            let record = if *state_not_written { "存檔紀錄尚未寫入磁碟。" } else { "" };
+            format!("已處理副本選擇，但還無法核對正式檔。{record}{}請先確認重新列出的副本再繼續。", file(&FileError::Disk(*reason)))
+        }
         Error::RecoveryCode => "復原碼有誤，請照紙上再輸入一次。".into(),
     }
 }
@@ -79,15 +85,19 @@ fn unexpected(e: &Error) -> Option<(&'static str, Cause)> {
             FileError::Disk(DiskError::Other(_)) => None,
             FileError::Disk(DiskError::NotFound) => files("NotFound"),
             FileError::Disk(DiskError::AlreadyExists) => files("AlreadyExists"),
+            FileError::Disk(DiskError::Redirected) => files("Redirected"),
             FileError::Disk(DiskError::Busy) => files("Busy"),
             FileError::Random => files("Random"),
             FileError::TooLarge | FileError::Disk(DiskError::TooLarge) => files("TooLarge"),
             FileError::Verify => files("Verify"),
+            FileError::SecondDiffers(_) => files("SecondDiffers"),
+            FileError::SecondIncomplete { .. } => files("SecondIncomplete"),
             FileError::NotCovered => files("NotCovered"),
             FileError::Missing => files("Missing"),
             FileError::NotRecorded => files("NotRecorded"),
         },
-        Error::Unread => files("Unread"),
+        Error::Unread | Error::MixedOpenFailure => files("Unread"),
+        Error::ChoiceUnconfirmed { .. } => files("ChoiceUnconfirmed"),
         Error::SaveInProgress
         | Error::NewPasswordFirst
         | Error::WrongPassword
@@ -132,10 +142,38 @@ fn vault(e: &VaultError) -> &'static str {
     }
 }
 
+pub fn second(error: FileError) -> String {
+    match error {
+        FileError::SecondDiffers(n) => {
+            format!("第二個備份位置有 {n} 個同名檔案內容不同，已保留兩邊的檔案")
+        }
+        FileError::SecondIncomplete { differs, disk } => {
+            let cause = disk.map_or("請確認連線和檔案。", |d| file(&FileError::Disk(d)));
+            format!(
+                "第二個備份位置未完整同步，至少有 {differs} 個同名檔案內容不同，已保留兩邊的檔案。{cause}"
+            )
+        }
+        FileError::Disk(DiskError::Redirected) => {
+            "第二個備份位置不支援連結或掛載資料夾，請選擇實際資料夾".into()
+        }
+        FileError::Disk(DiskError::Busy) => {
+            "第二個備份位置未完整同步，檔案正被其他程式使用，請稍後再試。".into()
+        }
+        _ => "第二個備份位置未完整同步，請確認連線和檔案".into(),
+    }
+}
+
 fn file(e: &FileError) -> &'static str {
     match e {
         FileError::Disk(DiskError::NotFound) => "找不到檔案或資料夾。",
+        FileError::Disk(DiskError::AlreadyExists) => "已有同名檔案或資料夾，請確認位置。",
+        FileError::Disk(DiskError::Redirected) => {
+            "不支援轉接點、掛載資料夾或資料夾連結，請選擇實際資料夾。"
+        }
         FileError::Disk(DiskError::Busy) => "檔案正被其他程式使用，請稍後再試。",
+        FileError::TooLarge | FileError::Disk(DiskError::TooLarge) => {
+            "檔案超過 64 MB，無法讀取或寫入。"
+        }
         FileError::Disk(_) => "磁碟讀寫失敗，請確認空間足夠、權限正常。",
         FileError::Verify => "寫入後讀回的內容不一樣，這顆磁碟可能有問題。",
         FileError::Random => "系統的亂數產生器沒有回應，請重新開機後再試。",
@@ -303,6 +341,20 @@ mod tests {
             ))),
         ] {
             assert_eq!(unexpected(&e), None, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn an_applied_choice_is_not_described_as_a_conflict() {
+        for state_not_written in [false, true] {
+            let words = describe(&Error::ChoiceUnconfirmed {
+                reason: DiskError::Busy,
+                state_not_written,
+            });
+            assert!(words.contains("已處理副本選擇"));
+            assert!(words.contains("正被其他程式使用"));
+            assert_eq!(words.contains("存檔紀錄尚未寫入"), state_not_written);
+            assert!(!words.contains("改變了"));
         }
     }
 

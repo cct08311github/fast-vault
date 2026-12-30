@@ -391,7 +391,7 @@ dependencies = [
 [[package]]
 name = "fast-log"
 version = "0.1.0"
-source = "git+https://github.com/cct08311github/fast-common?rev=395b251478f1c1dd05d12ebebe48a4352d49c118#395b251478f1c1dd05d12ebebe48a4352d49c118"
+source = "git+https://github.com/cct08311github/fast-common?rev=f60e38acaaefc259b5db16d2c0125065ba5cc706#f60e38acaaefc259b5db16d2c0125065ba5cc706"
 dependencies = [
  "windows-sys",
 ]
@@ -399,12 +399,12 @@ dependencies = [
 [[package]]
 name = "fast-look"
 version = "0.1.0"
-source = "git+https://github.com/cct08311github/fast-common?rev=395b251478f1c1dd05d12ebebe48a4352d49c118#395b251478f1c1dd05d12ebebe48a4352d49c118"
+source = "git+https://github.com/cct08311github/fast-common?rev=f60e38acaaefc259b5db16d2c0125065ba5cc706#f60e38acaaefc259b5db16d2c0125065ba5cc706"
 
 [[package]]
 name = "fast-ui"
 version = "0.1.0"
-source = "git+https://github.com/cct08311github/fast-common?rev=395b251478f1c1dd05d12ebebe48a4352d49c118#395b251478f1c1dd05d12ebebe48a4352d49c118"
+source = "git+https://github.com/cct08311github/fast-common?rev=f60e38acaaefc259b5db16d2c0125065ba5cc706#f60e38acaaefc259b5db16d2c0125065ba5cc706"
 dependencies = [
  "fast-look",
  "windows",

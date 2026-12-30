@@ -9,7 +9,8 @@
 # fonts-liberation, fonts-dejavu, and `rustup target add x86_64-pc-windows-gnu`.
 # Everything it makes is below .work/ and target/.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+script=$(cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
+cd -- "$(dirname -- "$script")/.."
 target=x86_64-pc-windows-gnu
 prefix=$PWD/.work/wine-prefix
 wine=$(command -v wine64 || echo /usr/lib/wine/wine64)
@@ -26,7 +27,8 @@ if [ "${1:-}" = --inside ]; then
     exit
 fi
 
-if [ ! -e "$prefix/drive_c/windows/Fonts/msjh.otf" ]; then
+fonts=$prefix/drive_c/windows/Fonts
+if [[ ! -e "$prefix/.fonts-ready" || ! -s "$fonts/msjh.otf" || ! -s "$fonts/segoeui.ttf" || ! -s "$fonts/consola.ttf" ]]; then
     mkdir -p "$prefix"
     clean "$wine" wineboot -i
     python3 - "$prefix/drive_c/windows/Fonts" <<'PY'
@@ -52,11 +54,18 @@ PY
     for font in "Segoe UI=segoeui.ttf" "Consolas=consola.ttf" "Microsoft JhengHei UI=msjh.otf"; do
         clean "$wine" reg add "$key" /v "${font%=*} (TrueType)" /d "${font#*=}" /f
     done
+    touch "$prefix/.fonts-ready"
 fi
 # What still runs from the setup has no screen, and new windows would join it.
-clean /usr/lib/wine/wineserver64 -k || true
+server=$(command -v wineserver64 || command -v wineserver || echo /usr/lib/wine/wineserver64)
+if [ ! -x "$server" ]; then
+    echo "Wine server not found" >&2
+    exit 1
+fi
+clean "$server" -k || { status=$?; [ "$status" = 1 ] || exit "$status"; }
+clean timeout 30 "$server" -w
 
 cargo test --locked --target $target -p fast-vault --test frame --no-run
 exe=$(cargo test --locked --target $target -p fast-vault --test frame --no-run 2>&1 |
     grep -o 'target/[^)]*\.exe')
-timeout 300 xvfb-run -a -s "-screen 0 1280x900x24" "$0" --inside "$exe" "$@"
+timeout 300 xvfb-run -a -s "-screen 0 1280x900x24" "$script" --inside "$exe" "$@"

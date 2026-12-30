@@ -94,7 +94,7 @@ impl Lanes {
             second: lane(back.clone(), move |layout| {
                 Some(second(disk, layout, seconds()))
             }),
-            outside: lane(back.clone(), |job| Some(outside(job))),
+            outside: lane(back.clone(), move |job| Some(outside(disk, job))),
             printer: lane(back, |p: Paper| {
                 // Some printer drivers need it.
                 // SAFETY: it stays for as long as the thread.

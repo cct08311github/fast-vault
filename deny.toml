@@ -1,9 +1,15 @@
 # Every third-party component must come from crates.io, have a known licence and no known flaw.
-# Run by hand before each release: `cargo deny check`.
+# Run `cargo deny check` before each release with cargo-deny >= 0.21.0 (advisory allow lists).
 [graph]
 targets = ["x86_64-pc-windows-msvc"]
 [advisories]
 yanked = "deny"
+unmaintained = "all"
+# Only the independent KDBX test reader needs chrono. Revisit on any keepass update.
+# tools/licenses.py also rejects both packages in the Windows release build.
+ignore = [
+  { id = "RUSTSEC-2026-0543", allow = ["keepass@0.18.9"], reason = "chrono is required by the test-only KDBX reference implementation" },
+]
 [licenses]
 allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0", "Unlicense"]
 [licenses.private]

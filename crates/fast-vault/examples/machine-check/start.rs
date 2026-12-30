@@ -42,7 +42,7 @@ impl Busy {
                 })
             })
             .collect();
-        let (stopped, file) = (stop.clone(), folder.join("busy.tmp"));
+        let (stopped, file) = (stop.clone(), folder.join(made_up("busy")));
         threads.push(std::thread::spawn(move || {
             let block = vec![7u8; 64 << 20];
             while !stopped.load(Ordering::Relaxed) {
@@ -142,8 +142,12 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
             Ok(0)
         }
         "clean" => {
-            let (root, _) = kept_folder()?;
-            drop_folder(root);
+            let (root, _, _) = kept_folder()?;
+            drop_folder(root.clone())?;
+            clean_up();
+            if root.try_exists().map_err(|e| e.kind().to_string())? {
+                return Err("未清除測試資料".into());
+            }
             println!("已刪除測試用保險箱。");
             Ok(0)
         }
@@ -152,25 +156,36 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
             if what == "all" {
                 prepare(&exe)?;
             }
-            let (root, master) = kept_folder()?;
+            let (root, master, prepared) = kept_folder()?;
             if what == "all" {
-                drop_folder(root.clone());
+                drop_folder(root.clone())?;
             }
             let mut report = Report::new("start");
             report.fact("FastVault.exe SHA-256", program(&exe));
-            let up = ticks() / 1000;
-            report.fact("開始時距開機（秒）", up);
-            if up > 900 {
-                report.check(Outcome::Unverified, "冷開機後啟動", "距開機超過 15 分鐘");
+            let up = ticks();
+            report.fact("開始時距開機（秒）", up / 1000);
+            let cold = crate::checks::cold_start(what, prepared, time_ms()?, up);
+            if !cold {
+                report.check(
+                    Outcome::Unverified,
+                    "冷開機後啟動",
+                    "未確認準備後重新開機且在 15 分鐘內執行",
+                );
             }
-            let when = if up > 900 { "平常" } else { "冷開機後" };
-            starts(args, &mut report, &exe, &root, &master, when)?;
+            let when = if cold { "冷開機後" } else { "平常" };
+            if let Err(why) = starts(args, &mut report, &exe, &root, &master, when) {
+                report.check(Outcome::Fail, &format!("{when}啟動失敗"), why);
+                return report.finish(&args.out()?);
+            }
             {
                 let out = args.out()?;
                 std::fs::create_dir_all(&out).map_err(|e| e.kind().to_string())?;
                 let _busy = Busy::new(&out);
                 pause(5000);
-                starts(args, &mut report, &exe, &root, &master, "忙碌時")?;
+                if let Err(why) = starts(args, &mut report, &exe, &root, &master, "忙碌時") {
+                    report.check(Outcome::Fail, "忙碌時啟動失敗", why);
+                    return report.finish(&args.out()?);
+                }
             }
             let (running, errors) = log_of(&root);
             report.check(

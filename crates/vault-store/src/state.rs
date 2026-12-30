@@ -29,6 +29,14 @@ impl Version {
     }
 }
 
+/// Evidence from a completed copy. A version by itself cannot say where
+/// that copy was verified. Only the copying lane creates this value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedSecond {
+    pub(crate) version: Version,
+    pub(crate) location: Hash,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
@@ -47,6 +55,9 @@ pub struct State {
     pub max_revision: u64,
     /// Last time the second location was brought up to date.
     pub second_ok: Option<i64>,
+    /// Tie a successful check to its destination without storing a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    second_location: Option<Hash>,
     /// Pending files replaced by a newer one that are still to be removed.
     pub superseded: Vec<Hash>,
 }
@@ -64,6 +75,7 @@ impl State {
             saved_at: 0,
             max_revision: 0,
             second_ok: None,
+            second_location: None,
             superseded: Vec::new(),
         }
     }
@@ -93,12 +105,25 @@ impl State {
 }
 
 impl Files<'_> {
+    pub(crate) fn second_location(&self) -> Option<Hash> {
+        self.layout
+            .second
+            .as_ref()
+            .map(|p| crate::hash(p.as_os_str().as_encoded_bytes()))
+    }
+
     /// `None` when the file is missing or not understood.
     pub(crate) fn state_on_disk(&self) -> Result<Option<State>, DiskError> {
         match self.read_patiently(&self.layout.state(), MAX_STATE) {
             Ok(bytes) => {
                 let state = serde_json::from_slice::<State>(&bytes).ok();
-                Ok(state.filter(State::is_sound))
+                Ok(state.filter(State::is_sound).map(|mut s| {
+                    if s.second_location.is_none() || s.second_location != self.second_location() {
+                        s.second_ok = None;
+                        s.second_location = None;
+                    }
+                    s
+                }))
             }
             Err(DiskError::NotFound | DiskError::TooLarge) => Ok(None),
             Err(e) => Err(e),
@@ -176,10 +201,31 @@ impl Store<'_> {
         self.unsaved = !written;
     }
 
-    pub fn record_second_ok(&mut self, now: i64) -> Result<(), Error> {
+    /// False when a save or a change of destination overtook the check.
+    pub fn record_second_ok(&mut self, verified: VerifiedSecond, now: i64) -> Result<bool, Error> {
         let mut state = self.state().ok_or(Error::Missing)?;
+        if state.pending.is_some()
+            || state.current != Some(verified.version)
+            || self.second_location() != Some(verified.location)
+        {
+            return Ok(false);
+        }
+        state.second_location = Some(verified.location);
         state.second_ok = Some(now);
-        self.commit(state);
-        Ok(())
+        // A failed update must not advance the displayed success time.
+        self.write_state(&state)?;
+        self.hold(state, true);
+        Ok(true)
+    }
+
+    pub fn set_second(&mut self, second: Option<std::path::PathBuf>) {
+        if self.files.layout.second != second {
+            self.files.layout.second = second;
+            if let Some(mut state) = self.state().filter(|s| s.second_ok.is_some()) {
+                state.second_ok = None;
+                state.second_location = None;
+                self.commit(state);
+            }
+        }
     }
 }

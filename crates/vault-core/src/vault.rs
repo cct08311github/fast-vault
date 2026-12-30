@@ -349,9 +349,11 @@ impl Vault {
 
     /// Gives duplicates new ids so that the vault can be saved again.
     pub fn repair(&mut self, rng: &mut dyn Random) -> Result<()> {
-        self.db.repair_ids(rng)?;
-        let live = self.db.live_entries();
-        self.db.retain_grants(|id| live.contains(id))?;
+        let mut db = self.db.clone();
+        db.repair_ids(rng)?;
+        let live = db.live_entries();
+        db.retain_grants(|id| live.contains(id))?;
+        self.db = db;
         self.read_only = false;
         Ok(())
     }
@@ -432,6 +434,7 @@ impl Vault {
             title: e.title.clone(),
             kind,
         };
+        let current: BTreeMap<_, _> = mine.iter().map(|e| (e.id, e)).collect();
         let gone = mine.iter().filter(|e| !their_ids.contains_key(&e.id));
         let gone = gone.map(|e| change(e, ChangeKind::Gone));
         let other_ones = theirs.iter().filter_map(|e| {
@@ -439,7 +442,7 @@ impl Vault {
             match mine {
                 None => Some(change(e, ChangeKind::Added)),
                 Some(mine) if self.db.same_entry(mine, &other.db, theirs) => None,
-                Some(_) => Some(change(e, ChangeKind::Different)),
+                Some(_) => Some(change(current.get(&e.id)?, ChangeKind::Different)),
             }
         });
         gone.chain(other_ones).collect()
@@ -504,7 +507,9 @@ impl Vault {
         }
         let mut db = self.db.clone();
         let top = db.groups().first().ok_or(Error::NotFound)?.id;
-        let into = db.add_group(&top, name, now, rng)?;
+        let mut reserved = db.reserved_ids();
+        let mut next_id = || tree::reserve_id(&mut reserved, rng);
+        let into = db.add_group(&top, name, now, next_id()?)?;
         let mut groups: BTreeMap<(Id, &str), Id> = BTreeMap::new();
         for row in rows {
             let mut group = into;
@@ -516,7 +521,7 @@ impl Vault {
                     None if level == MAX_LEVELS || groups.len() == MAX_NEW_GROUPS => {
                         return Err(Error::TooLarge);
                     }
-                    None => db.add_group(&group, part, now, rng)?,
+                    None => db.add_group(&group, part, now, next_id()?)?,
                 };
                 groups.insert(below, group);
             }
@@ -534,14 +539,20 @@ impl Vault {
             ];
             // Under the names KeePassXC looks for.
             match row.totp.as_deref() {
-                Some(uri) if uri.starts_with("otpauth://") => edits.push(edit("otp", uri, true)),
+                Some(uri)
+                    if uri
+                        .get(.."otpauth://".len())
+                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("otpauth://")) =>
+                {
+                    edits.push(edit("otp", uri, true))
+                }
                 Some(secret) => {
                     edits.push(edit("TOTP Seed", secret, true));
                     edits.push(edit("TOTP Settings", "30;6", false));
                 }
                 None => {}
             }
-            db.add_entry(&group, &tree::new_id(rng)?, &edits, now)?;
+            db.add_entry(&group, &next_id()?, &edits, now)?;
         }
         if !db.root.fits() {
             return Err(Error::TooLarge);
@@ -573,8 +584,12 @@ impl Vault {
         self.db.has_edits(entry, edits)
     }
 
-    pub(crate) fn protect_like_me(&self, db: &mut Database) -> Result<()> {
-        db.protect_like(&self.db)
+    pub(crate) fn protect_like_me(
+        &self,
+        db: &mut Database,
+        protected: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        db.protect_like(&self.db, protected)
     }
 
     pub fn field_names(&self, entry: &Id) -> Vec<(String, bool)> {
@@ -588,8 +603,10 @@ impl Vault {
         now: i64,
         rng: &mut dyn Random,
     ) -> Result<Id> {
-        let id = Self::new_id(rng)?;
-        self.add_entry_as(group, &id, edits, now)?;
+        self.writable()?;
+        no_new_placeholder(edits, None)?;
+        let id = tree::reserve_id(&mut self.db.reserved_ids(), rng)?;
+        self.db.add_entry(group, &id, edits, now)?;
         Ok(id)
     }
 
@@ -607,7 +624,7 @@ impl Vault {
     ) -> Result<()> {
         self.writable()?;
         no_new_placeholder(edits, None)?;
-        self.db.add_entry(group, id, edits, now)
+        self.db.revive(group, id, edits, now)
     }
 
     pub fn version_times(&self, id: &Id) -> Vec<Option<i64>> {
@@ -675,7 +692,8 @@ impl Vault {
         rng: &mut dyn Random,
     ) -> Result<Id> {
         self.writable()?;
-        self.db.add_group(parent, name, now, rng)
+        let id = tree::reserve_id(&mut self.db.reserved_ids(), rng)?;
+        self.db.add_group(parent, name, now, id)
     }
 
     pub fn rename_group(&mut self, id: &Id, name: &str, now: i64) -> Result<()> {

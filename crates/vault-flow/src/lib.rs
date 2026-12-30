@@ -27,12 +27,19 @@ pub enum Error {
     NewPasswordFirst,
     /// The password is not the one of any copy that was tried.
     WrongPassword,
+    /// At least one copy could not be read and another rejected the key.
+    MixedOpenFailure,
     WeakPassword(vault_core::master_password::WeakPassword),
     /// Save once and wait until that is in place, then try again.
     NotInPlace,
     /// Newer content is there but cannot be read just now. Try again, or have
     /// the user decide to go on without it.
     Unread,
+    /// Do not open a session until a fresh look confirms the applied choice.
+    ChoiceUnconfirmed {
+        reason: vault_store::disk::DiskError,
+        state_not_written: bool,
+    },
     /// The typed recovery code is not what was printed.
     RecoveryCode,
 }

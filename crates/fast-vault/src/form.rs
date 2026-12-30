@@ -500,7 +500,7 @@ impl<A: Copy + PartialEq, S: Copy + Ord> Form<A, S> {
                 };
                 let pressed = match input.kind {
                     Kind::Lines => {
-                        matches!(*event, Event::Down(x, y) if input.lines.contains(x, y))
+                        matches!(*event, Event::Down(x, y) | Event::DoubleClick(x, y) if input.lines.contains(x, y))
                     }
                     _ => input.field.event(event) == Some(FieldAction::Focus),
                 };

@@ -3,10 +3,14 @@
 use std::io;
 use std::path::Path;
 
+use crate::state::Version;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskError {
     NotFound,
     AlreadyExists,
+    /// A selected directory redirects to a different location.
+    Redirected,
     /// Held by another program (antivirus, sync tool).
     Busy,
     TooLarge,
@@ -33,12 +37,93 @@ pub trait Disk: Sync {
     fn rename(&self, from: &Path, to: &Path) -> Result<(), DiskError>;
     /// Moves `from` over `to`; durable once it returns `Ok`.
     fn replace(&self, from: &Path, to: &Path) -> Result<(), DiskError>;
+    /// Put a verified waiting file in place. `AlreadyExists` means one of
+    /// the copies no longer matches, including files over MAX_FILE. Even with
+    /// Some(expected), a missing target may be filled by a non-replacing
+    /// rename. A target appearing in the meantime must stay. Platforms with file sharing
+    /// controls should keep the checked files open through the move.
+    fn replace_checked(
+        &self,
+        from: &Path,
+        to: &Path,
+        expected: Option<Version>,
+        new: crate::Hash,
+    ) -> Result<(), DiskError> {
+        match self.read(from, crate::MAX_FILE) {
+            Ok(bytes) if crate::hash(&bytes) == new => {}
+            Ok(_) | Err(DiskError::NotFound | DiskError::TooLarge) => {
+                return Err(DiskError::AlreadyExists);
+            }
+            Err(e) => return Err(e),
+        }
+        match self.read(to, crate::MAX_FILE) {
+            Ok(bytes) if Some(crate::hash(&bytes)) == expected.map(|v| v.hash) => {
+                self.replace(from, to)
+            }
+            Ok(_) | Err(DiskError::TooLarge) => Err(DiskError::AlreadyExists),
+            Err(DiskError::NotFound) => move_into_empty(self, from, to),
+            Err(e) => Err(e),
+        }
+    }
     fn remove(&self, path: &Path) -> Result<(), DiskError>;
+    /// Only retire the expected content. Return NotFound when the name is
+    /// gone: a waiting file may have moved into place already. Platforms
+    /// with file sharing controls keep the checked file open until removal.
+    fn remove_checked(&self, path: &Path, version: Version) -> Result<(), DiskError> {
+        if crate::hash(&self.read(path, crate::MAX_FILE)?) != version.hash {
+            return Err(DiskError::AlreadyExists);
+        }
+        self.remove(path)
+    }
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError>;
+    /// Inspect the selected directory itself before using its children.
+    fn check_location(&self, dir: &Path) -> Result<(), DiskError> {
+        self.list(dir).map(|_| ())
+    }
     /// Creates the folder and its parents; `Ok` if it already exists.
     fn create_dir(&self, path: &Path) -> Result<(), DiskError>;
+    /// Make a period inside a mounted location, never the location itself.
+    fn create_child(&self, path: &Path) -> Result<(), DiskError>;
     /// Pause before trying an occupied file again.
     fn wait(&self, millis: u64);
+}
+
+// A retry after the name has changed must never try to move the same source
+// twice. An unconfirmed flush leaves the save waiting for startup to verify.
+fn move_into_empty(disk: &(impl Disk + ?Sized), from: &Path, to: &Path) -> Result<(), DiskError> {
+    disk.rename(from, to)?;
+    for _ in 0..5 {
+        match disk.sync(to) {
+            Err(DiskError::Busy) => disk.wait(200),
+            done => return done,
+        }
+    }
+    match disk.sync(to) {
+        Err(DiskError::Busy) => Err(DiskError::Other(io::ErrorKind::ResourceBusy)),
+        done => done,
+    }
+}
+
+#[test]
+fn a_busy_flush_retries_only_the_new_name() {
+    use crate::fake::FakeDisk;
+    let (from, to) = (Path::new("/r/pending"), Path::new("/r/main"));
+    for release in [true, false] {
+        let disk = FakeDisk::new();
+        disk.put(from, b"saved");
+        disk.set_closed(to, true);
+        if release {
+            disk.release_after(2);
+        }
+        let result = move_into_empty(&disk, from, to);
+        if release {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert_eq!(result, Err(DiskError::Other(io::ErrorKind::ResourceBusy)));
+        }
+        assert!(disk.get(from).is_none());
+        assert_eq!(disk.get(to).unwrap(), b"saved");
+    }
 }
 
 /// For development and tests only. It keeps none of the promises about links
@@ -75,6 +160,13 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 
 #[cfg(any(test, feature = "test-util"))]
 impl Disk for RealDisk {
+    fn create_child(&self, path: &Path) -> Result<(), DiskError> {
+        match std::fs::create_dir(path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+            result => result.map_err(Into::into),
+        }
+    }
+
     fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
         use std::io::Read;
         let file = std::fs::File::open(path)?;

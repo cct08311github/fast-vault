@@ -77,7 +77,57 @@ fn nothing_is_replaced_by_accident() {
         Some(DiskError::NotFound)
     );
     // A file where a folder should be is no folder.
-    assert!(disk.create_dir(&b).is_err());
+    let exists = DiskError::AlreadyExists;
+    assert_eq!(disk.create_dir(&b), Err(exists));
+    assert_eq!(disk.create_child(&b), Err(exists));
+    assert_eq!(disk.list(&b), Err(exists));
+    let outside = WinDisk::new(root.join("elsewhere"));
+    assert_eq!(outside.create_dir(&b), Err(exists));
+    assert_eq!(outside.create_child(&b), Err(exists));
+    assert_eq!(outside.list(&b), Err(exists));
+}
+
+#[test]
+fn checked_move_matches_both_files_and_never_overwrites_a_new_target() {
+    use vault_store::hash;
+    use vault_store::state::Version;
+    let (_, root, disk) = place("checked");
+    let (new, main) = (root.join("new"), root.join("main"));
+    disk.create_new(&new, b"new").unwrap();
+    disk.create_new(&main, b"old").unwrap();
+    for (before, after) in [
+        (None, hash(b"new")),
+        (Some(Version::of(b"other", 1)), hash(b"new")),
+        (Some(Version::of(b"old", 1)), hash(b"other")),
+    ] {
+        assert_eq!(
+            disk.replace_checked(&new, &main, before, after),
+            Err(DiskError::AlreadyExists)
+        );
+        assert_eq!(disk.read(&main, 4).unwrap(), b"old");
+        assert_eq!(disk.read(&new, 4).unwrap(), b"new");
+    }
+    disk.replace_checked(&new, &main, Some(Version::of(b"old", 1)), hash(b"new"))
+        .unwrap();
+    assert_eq!(disk.read(&main, 4).unwrap(), b"new");
+    disk.replace_checked(&main, &new, None, hash(b"new"))
+        .unwrap();
+    assert_eq!(disk.read(&new, 4).unwrap(), b"new");
+    disk.replace_checked(&new, &main, Some(Version::of(b"old", 1)), hash(b"new"))
+        .unwrap();
+    assert_eq!(disk.read(&main, 4).unwrap(), b"new");
+    fs::File::create_new(&new)
+        .unwrap()
+        .set_len(vault_store::MAX_FILE + 1)
+        .unwrap();
+    for (from, to) in [(&main, &new), (&new, &main)] {
+        assert_eq!(
+            disk.replace_checked(from, to, Some(Version::of(b"new", 2)), hash(b"new")),
+            Err(DiskError::AlreadyExists)
+        );
+    }
+    assert_eq!(disk.read(&main, 4).unwrap(), b"new");
+    assert_eq!(fs::metadata(&new).unwrap().len(), vault_store::MAX_FILE + 1);
 }
 
 #[test]
@@ -133,6 +183,14 @@ fn links_are_not_followed() {
     assert!(disk.create_dir(&junction).is_err());
     assert!(disk.create_dir(&junction.join("0123abcd")).is_err());
     assert!(disk.list(&junction).is_err());
+    // An external period may inherit permissions, but must still be a directory.
+    let outside = WinDisk::new(outer.join("another"));
+    assert_eq!(
+        outside.check_location(&junction),
+        Err(DiskError::Redirected)
+    );
+    assert_eq!(outside.create_child(&junction), Err(DiskError::Redirected));
+    assert_eq!(outside.list(&junction), Err(DiskError::Redirected));
     assert!(fs::read_dir(&there).unwrap().next().is_none());
 }
 
@@ -140,8 +198,13 @@ fn links_are_not_followed() {
 fn outside_the_vault_folder_it_works_as_well() {
     let (outer, _, disk) = place("outside");
     let dir = outer.join("second").join("0123abcd");
+    assert_eq!(disk.create_child(&dir), Err(DiskError::NotFound));
+    assert!(!outer.join("second").exists());
     disk.create_dir(&dir).unwrap();
     disk.create_dir(&dir).unwrap();
+    fs::remove_dir(&dir).unwrap();
+    disk.create_child(&dir).unwrap();
+    disk.create_child(&dir).unwrap();
     let file = dir.join("a");
     disk.create_new(&file, b"a").unwrap();
     disk.sync(&file).unwrap();
@@ -170,6 +233,11 @@ fn a_file_that_may_not_be_replaced_is_not_called_busy() {
     };
     read_only(true);
     let refused = DiskError::Other(std::io::ErrorKind::PermissionDenied);
+    let old = vault_store::state::Version::of(b"old", 1);
+    assert_eq!(
+        disk.replace_checked(&new, &main, Some(old), vault_store::hash(b"new")),
+        Err(refused)
+    );
     assert_eq!(disk.replace(&new, &main), Err(refused));
     assert_eq!(disk.read(&main, 10).unwrap(), b"old");
     read_only(false);

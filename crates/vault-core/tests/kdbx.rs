@@ -107,7 +107,7 @@ fn any_difference_is_seen() {
     let back = || open(&write(&db)).unwrap();
     let changes: [fn(&mut Database); 10] = [
         |d| d.minor_version = 1,
-        |d| d.cipher = Cipher::Aes256,
+        |d| d.cipher = Cipher::ChaCha20,
         |d| d.kdf = KdfParams::new_argon2id(4, &mut SystemRandom).unwrap(),
         |d| d.public_data = None,
         |d| d.binaries[0].protected = false,

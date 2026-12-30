@@ -2,28 +2,37 @@
 //! look at what can be seen from outside (its edit controls, the clipboard,
 //! its files).
 
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use vault_core::kdbx::Locked;
 use vault_core::kdf::CompositeKey;
 use vault_core::random::{Random, SystemRandom};
 use vault_core::vault::Vault;
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::*;
+use windows::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetTickCount64};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PWSTR, w};
+
+use crate::observations::{self, SaveProblem, TestFolder};
 
 const CF_UNICODETEXT: u32 = 13;
 const MARKER: &str = "machine-check.marker";
@@ -51,11 +60,35 @@ impl Args {
                 Some("sabotage") => args.sabotage = true,
                 Some("as-is") => AS_IS.store(true, Ordering::Relaxed),
                 Some(name) => {
-                    let value = all.next().ok_or(format!("--{name} 少了值"))?;
+                    if !matches!(
+                        name,
+                        "dir"
+                            | "ack-dir"
+                            | "exe"
+                            | "out"
+                            | "detach"
+                            | "attach"
+                            | "target"
+                            | "seconds"
+                    ) || args.get(name).is_some()
+                    {
+                        return Err(crate::USAGE.into());
+                    }
+                    let value = all
+                        .next()
+                        .filter(|v| !v.starts_with("--") && !v.trim().is_empty())
+                        .ok_or(format!("--{name} 少了值"))?;
                     args.options.push((name.into(), value));
                 }
                 None => args.words.push(a),
             }
+        }
+        let count = match args.words.first().map(String::as_str) {
+            Some("lock" | "start" | "power") => 2,
+            _ => 1,
+        };
+        if args.words.len() != count {
+            return Err(crate::USAGE.into());
         }
         Ok(args)
     }
@@ -118,6 +151,122 @@ pub fn file_hash(path: &Path) -> Option<[u8; 32]> {
     std::fs::read(path).ok().map(|b| Sha256::digest(b).into())
 }
 
+pub fn system_tool(name: &str) -> Result<PathBuf, String> {
+    let mut buf = [0u16; 32768];
+    // SAFETY: the slice includes the full capacity of the buffer.
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err("無法確認系統工具位置".into());
+    }
+    Ok(
+        PathBuf::from(String::from_utf16(&buf[..n]).map_err(|_| "無法確認系統工具位置")?)
+            .join(name),
+    )
+}
+
+pub fn hold_dir(path: &Path) -> Result<File, String> {
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .open(path)
+        .map_err(|e| e.kind().to_string())?;
+    let info = dir.metadata().map_err(|e| e.kind().to_string())?;
+    if !info.is_dir() || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err("不能使用連結或轉接點".into());
+    }
+    Ok(dir)
+}
+
+pub fn directory_id(dir: &File) -> Result<(u32, u64), String> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file handle remains open and Windows fills one structure.
+    unsafe { GetFileInformationByHandle(HANDLE(dir.as_raw_handle()), &mut info) }.map_err(win)?;
+    let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+    if index == 0 || info.dwVolumeSerialNumber == 0 {
+        return Err("無法識別磁碟及資料夾".into());
+    }
+    Ok((info.dwVolumeSerialNumber, index))
+}
+
+pub fn read_plain(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    read_checked(path, limit, false)
+}
+
+/// Status can be requested while a log is being appended to. Read only
+/// the prefix present when this handle was opened, without denying writes.
+pub fn read_appending(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    read_checked(path, limit, true)
+}
+
+fn read_checked(path: &Path, limit: u64, appending: bool) -> Result<Vec<u8>, String> {
+    let share = if appending {
+        FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0
+    } else {
+        FILE_SHARE_READ.0
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode(share)
+        .open(path)
+        .map_err(|e| e.kind().to_string())?;
+    let info = file.metadata().map_err(|e| e.kind().to_string())?;
+    if !info.is_file()
+        || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || info.len() > limit
+    {
+        return Err("不能核對測試檔".into());
+    }
+    let mut bytes = Vec::new();
+    let size = if appending {
+        info.len()
+    } else {
+        limit.saturating_add(1)
+    };
+    file.take(size)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.kind().to_string())?;
+    if bytes.len() as u64 != info.len() {
+        return Err("讀取期間檔案已變動".into());
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn a_status_reader_coexists_with_a_writer_and_still_checks_the_limit() {
+    let path = std::env::current_exe()
+        .unwrap()
+        .with_file_name(made_up("log-test"));
+    let mut writer = OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writer.write_all(b"0\n").unwrap();
+    assert!(read_plain(&path, 16).is_err());
+    assert_eq!(read_appending(&path, 16).unwrap(), b"0\n");
+    writer.write_all(b"1\n").unwrap();
+    assert!(read_appending(&path, 3).is_err());
+    assert_eq!(read_appending(&path, 4).unwrap(), b"0\n1\n");
+    drop(writer);
+    std::fs::remove_file(path).unwrap();
+}
+
+pub fn checked_hash(path: &Path) -> Result<[u8; 32], String> {
+    Ok(Sha256::digest(read_plain(path, vault_store::MAX_FILE)?).into())
+}
+
+pub fn time_ms() -> Result<u64, String> {
+    let elapsed = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_err(|_| "無法確認系統時間")?;
+    elapsed
+        .as_millis()
+        .try_into()
+        .map_err(|_| "無法確認系統時間".into())
+}
+
 /// Letters and digits that nothing else on the computer holds.
 pub fn made_up(prefix: &str) -> String {
     const SET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
@@ -130,15 +279,15 @@ pub fn made_up(prefix: &str) -> String {
 // ----- What is to be taken away at the end -----
 
 struct Made {
-    /// The vault folder, if this program made it and is not to keep it.
-    root: Option<PathBuf>,
+    /// Only a verified folder can be handed to cleanup.
+    root: TestFolder<(PathBuf, (u32, u64))>,
     /// FastVault processes this program started, as numbers.
     running: Vec<usize>,
     clipboard: bool,
 }
 
 static MADE: Mutex<Made> = Mutex::new(Made {
-    root: None,
+    root: TestFolder::Unused,
     running: Vec::new(),
     clipboard: false,
 });
@@ -149,22 +298,38 @@ fn made() -> std::sync::MutexGuard<'static, Made> {
 }
 
 pub fn clean_up() {
+    finish(true);
+}
+
+fn finish(close_handles: bool) {
     let mut made = made();
+    let folder = made.root.take_verified();
+    // A normal launch error carries this warning back to the caller. A
+    // console interruption or panic may never return there.
+    if !close_handles && let Err(why) = &folder {
+        let _ = writeln!(std::io::stderr(), "注意：{why}");
+    }
     for process in made.running.drain(..) {
         // SAFETY: a handle of a process started here and still open.
         unsafe {
             let process = HANDLE(process as *mut _);
             let _ = TerminateProcess(process, 1);
             WaitForSingleObject(process, 5000);
+            // A console signal can run while the main thread is waiting on
+            // this handle. In that case let process exit close it instead.
+            if close_handles {
+                let _ = CloseHandle(process);
+            }
         }
     }
-    if let Some(root) = made.root.take() {
-        let gone = wait(10, || {
-            let _ = std::fs::remove_dir_all(&root);
-            !root.exists()
-        });
+    if let Ok(Some((root, id))) = folder {
+        let gone = !any_fastvault()
+            && wait(10, || {
+                hold_dir(&root).and_then(|d| directory_id(&d)).ok() == Some(id)
+                    && std::fs::remove_dir_all(&root).is_ok()
+            });
         if !gone {
-            println!("注意：測試建立的 %LOCALAPPDATA%\\FastVault 沒有刪掉，請手動刪除。");
+            println!("注意：無法安全清理測試資料夾，請保留現場核對。");
         }
     }
     if std::mem::take(&mut made.clipboard) {
@@ -173,7 +338,7 @@ pub fn clean_up() {
 }
 
 unsafe extern "system" fn on_ctrl(_: u32) -> BOOL {
-    clean_up();
+    finish(false);
     false.into()
 }
 
@@ -182,7 +347,7 @@ pub fn clean_up_on_the_way_out() {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |about| {
         before(about);
-        clean_up();
+        finish(false);
     }));
     // SAFETY: the function stays for as long as the program runs.
     let _ = unsafe { SetConsoleCtrlHandler(Some(on_ctrl), true) };
@@ -191,13 +356,17 @@ pub fn clean_up_on_the_way_out() {
 // ----- The vault folder -----
 
 pub fn vault_folder() -> Result<PathBuf, String> {
+    Ok(known_folder(&FOLDERID_LocalAppData, None)?.join("FastVault"))
+}
+
+pub fn known_folder(id: &windows::core::GUID, token: Option<HANDLE>) -> Result<PathBuf, String> {
     // SAFETY: the text is freed after it has been copied.
     unsafe {
-        let text = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None);
+        let text = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, token);
         let text = text.map_err(win)?;
         let path = PathBuf::from(text.to_hstring().to_os_string());
         windows::Win32::System::Com::CoTaskMemFree(Some(text.0.cast()));
-        Ok(path.join("FastVault"))
+        Ok(path)
     }
 }
 
@@ -218,28 +387,54 @@ pub fn claim_folder() -> Result<PathBuf, String> {
     if any_fastvault() {
         return Err("已有 FastVault 在執行，請先關閉".into());
     }
-    made().root = Some(root.clone());
     Ok(root)
 }
 
 /// Leaves the folder for a later run of this program.
 pub fn keep_folder(secret: &str) -> Result<(), String> {
-    let root = made().root.clone().ok_or("沒有可以保留的資料夾")?;
-    std::fs::write(root.join(MARKER), secret).map_err(|e| e.kind().to_string())?;
-    made().root = None;
+    let TestFolder::Verified((root, id)) = made().root.clone() else {
+        return Err("沒有可以保留的資料夾".into());
+    };
+    let dir = hold_dir(&root)?;
+    if directory_id(&dir)? != id {
+        return Err("測試資料夾已變動".into());
+    }
+    let mut marker = File::create_new(root.join(MARKER)).map_err(|e| e.kind().to_string())?;
+    let now = time_ms()?;
+    writeln!(marker, "{} {} {now} {secret}", id.0, id.1)
+        .and_then(|()| marker.sync_all())
+        .map_err(|e| e.kind().to_string())?;
+    made().root = TestFolder::Unused;
     Ok(())
 }
 
 /// The folder an earlier run of this program kept, and its master password.
-pub fn kept_folder() -> Result<(PathBuf, String), String> {
+pub fn kept_folder() -> Result<(PathBuf, String, u64), String> {
     let root = vault_folder()?;
-    let secret = std::fs::read_to_string(root.join(MARKER))
-        .map_err(|_| "沒有本程式建立的保險箱，請先執行 start prepare")?;
-    Ok((root, secret))
+    let id = directory_id(&hold_dir(&root)?)?;
+    let invalid = "無法確認先前建立的測試保險箱";
+    let data = read_plain(&root.join(MARKER), 128)?;
+    let text = std::str::from_utf8(&data).map_err(|_| invalid)?;
+    let fields: Vec<_> = text.split_whitespace().collect();
+    let [volume, index, prepared, secret] = fields.as_slice() else {
+        return Err(invalid.into());
+    };
+    if any_fastvault()
+        || volume.parse().ok() != Some(id.0)
+        || index.parse().ok() != Some(id.1)
+        || !secret
+            .strip_prefix("master-")
+            .is_some_and(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Err(invalid.into());
+    }
+    Ok((root, secret.to_string(), crate::checks::positive(prepared)?))
 }
 
-pub fn drop_folder(root: PathBuf) {
-    made().root = Some(root);
+pub fn drop_folder(root: PathBuf) -> Result<(), String> {
+    let id = directory_id(&hold_dir(&root)?)?;
+    made().root = TestFolder::Verified((root, id));
+    Ok(())
 }
 
 // ----- Tokens -----
@@ -305,14 +500,50 @@ pub fn debug_privilege() -> Result<(), String> {
     }
 }
 
-/// The token of the desktop, which is not raised when UAC splits the account.
-fn shell_token() -> windows::core::Result<Own> {
+fn same_user(token: &Own) -> Result<(), String> {
+    let mut a = [0u64; 32];
+    let mut b = [0u64; 32];
+    // SAFETY: both aligned TOKEN_USER buffers keep their SIDs alive through EqualSid.
+    unsafe {
+        let current = token_of(GetCurrentProcess(), TOKEN_QUERY).map_err(win)?;
+        for (handle, buf) in [(&current, &mut a), (token, &mut b)] {
+            let mut got = 0;
+            GetTokenInformation(
+                handle.0,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                size_of_val(buf) as u32,
+                &mut got,
+            )
+            .map_err(win)?;
+        }
+        let sid = |buf: &[u64; 32]| (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        EqualSid(sid(&a), sid(&b)).map_err(|_| "桌面與驗收工具的使用者不同")?;
+        if about::<u32>(&current, TokenSessionId).map_err(win)?
+            != about::<u32>(token, TokenSessionId).map_err(win)?
+        {
+            return Err("無法確認相同桌面工作階段".into());
+        }
+    }
+    Ok(())
+}
+
+fn shell_token(split: bool) -> Result<Own, String> {
     // SAFETY: locals; the handles are closed again.
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid));
-        let shell = Own(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?);
-        let token = token_of(shell.0, TOKEN_DUPLICATE | TOKEN_QUERY)?;
+        let shell = Own(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(win)?);
+        let rights = if split {
+            TOKEN_DUPLICATE | TOKEN_QUERY
+        } else {
+            TOKEN_QUERY
+        };
+        let token = token_of(shell.0, rights).map_err(win)?;
+        same_user(&token)?;
+        if !split {
+            return restricted_token().map_err(|e| lowering(&e));
+        }
         let mut copy = HANDLE::default();
         DuplicateTokenEx(
             token.0,
@@ -321,7 +552,8 @@ fn shell_token() -> windows::core::Result<Own> {
             SecurityImpersonation,
             TokenPrimary,
             &mut copy,
-        )?;
+        )
+        .map_err(win)?;
         Ok(Own(copy))
     }
 }
@@ -345,7 +577,10 @@ fn restricted_token() -> windows::core::Result<Own> {
             },
         };
         let size = size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(sid);
-        SetTokenInformation(less.0, TokenIntegrityLevel, (&raw const label).cast(), size)?;
+        let result =
+            SetTokenInformation(less.0, TokenIntegrityLevel, (&raw const label).cast(), size);
+        let _ = LocalFree(Some(HLOCAL(sid.0)));
+        result?;
         // The default rights of a raised token are for administrators, which
         // would keep the new process from its own objects.
         let mut user = [0u64; 32];
@@ -389,7 +624,13 @@ fn create_process(exe: &Path) -> Result<PROCESS_INFORMATION, String> {
     let mut made = PROCESS_INFORMATION::default();
     // SAFETY: the texts and structures outlive the calls.
     unsafe {
-        if AS_IS.load(Ordering::Relaxed) || !elevated() {
+        let as_is = AS_IS.load(Ordering::Relaxed);
+        let (raised, kind) = if as_is {
+            (false, 0)
+        } else {
+            elevation(GetCurrentProcess())?
+        };
+        if !raised {
             CreateProcessW(
                 &name,
                 None::<PWSTR>,
@@ -406,8 +647,17 @@ fn create_process(exe: &Path) -> Result<PROCESS_INFORMATION, String> {
             return Ok(made);
         }
         // A split account has a desktop that is not raised.
-        if elevation(GetCurrentProcess())?.1 == TokenElevationTypeFull.0 {
-            let token = shell_token().map_err(|e| lowering(&e))?;
+        if kind == 0 {
+            return Err("無法確認提權狀態".into());
+        }
+        let split = kind == TokenElevationTypeFull.0;
+        let token = shell_token(split)?;
+        same_user(&token)?;
+        if known_folder(&FOLDERID_LocalAppData, Some(token.0))?.join("FastVault") != vault_folder()?
+        {
+            return Err("無法確認桌面使用相同測試資料夾".into());
+        }
+        if split {
             CreateProcessWithTokenW(
                 token.0,
                 CREATE_PROCESS_LOGON_FLAGS(0),
@@ -421,7 +671,6 @@ fn create_process(exe: &Path) -> Result<PROCESS_INFORMATION, String> {
             )
             .map_err(|e| lowering(&e))?;
         } else {
-            let token = restricted_token().map_err(|e| lowering(&e))?;
             CreateProcessAsUserW(
                 Some(token.0),
                 &name,
@@ -669,6 +918,19 @@ impl Vaulted {
         self.key(VK_DOWN)
     }
 
+    pub fn exited(&self) -> bool {
+        self.exit_status() == Some(true)
+    }
+
+    pub fn exit_status(&self) -> Option<bool> {
+        // SAFETY: our own process handle, still held until close.
+        match unsafe { WaitForSingleObject(self.process, 0) } {
+            WAIT_OBJECT_0 => Some(true),
+            WAIT_TIMEOUT => Some(false),
+            _ => None,
+        }
+    }
+
     pub fn close(self) -> Result<(), String> {
         // SAFETY: no pointers are passed.
         unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(win)?;
@@ -706,11 +968,23 @@ fn open_clipboard() -> bool {
 }
 
 pub fn clipboard_text() -> Option<String> {
+    read_clipboard().ok().flatten()
+}
+
+pub fn read_clipboard() -> Result<Option<String>, String> {
     if !open_clipboard() {
-        return None;
+        return Err("剪貼簿打不開".into());
     }
     // SAFETY: the clipboard is open; no more is read than the block holds.
     unsafe {
+        SetLastError(ERROR_SUCCESS);
+        if CountClipboardFormats() == 0 {
+            let empty = GetLastError() == ERROR_SUCCESS;
+            CloseClipboard().map_err(win)?;
+            return empty
+                .then_some(None)
+                .ok_or_else(|| "無法確認剪貼簿為空".into());
+        }
         let text = GetClipboardData(CF_UNICODETEXT).ok().and_then(|block| {
             let block = HGLOBAL(block.0);
             let size = windows::Win32::System::Memory::GlobalSize(block) / 2;
@@ -720,14 +994,14 @@ pub fn clipboard_text() -> Option<String> {
             }
             let units = std::slice::from_raw_parts(at, size);
             let text = units
-                .split(|u| *u == 0)
-                .next()
-                .map(String::from_utf16_lossy);
+                .iter()
+                .position(|u| *u == 0)
+                .and_then(|n| String::from_utf16(&units[..n]).ok());
             let _ = GlobalUnlock(block);
             text
         });
-        let _ = CloseClipboard();
-        text
+        CloseClipboard().map_err(win)?;
+        text.map(Some).ok_or_else(|| "無法核對剪貼簿內容".into())
     }
 }
 
@@ -754,9 +1028,17 @@ pub fn put_clipboard(text: &str) -> Result<(), String> {
             EmptyClipboard()?;
             let block = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2)?;
             let at = GlobalLock(block).cast::<u16>();
+            if at.is_null() {
+                let err = windows::core::Error::from_thread();
+                let _ = GlobalFree(Some(block));
+                return Err(err);
+            }
             std::ptr::copy_nonoverlapping(units.as_ptr(), at, units.len());
             let _ = GlobalUnlock(block);
-            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(block.0)))?;
+            if let Err(e) = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(block.0))) {
+                let _ = GlobalFree(Some(block));
+                return Err(e);
+            }
             Ok::<(), windows::core::Error>(())
         })();
         let _ = CloseClipboard();
@@ -805,18 +1087,28 @@ fn has_recovery(root: &Path) -> bool {
 }
 
 /// Waits until the vault file is another one than `before`.
-pub fn saved(root: &Path, before: Option<[u8; 32]>) -> bool {
+fn saved(root: &Path, before: Option<[u8; 32]>) -> Result<(), SaveProblem> {
     let main = root.join("vault.kdbx");
-    let changed = wait(60, || file_hash(&main).is_some_and(|h| Some(h) != before));
+    let mut after = None;
+    wait(60, || {
+        after = file_hash(&main);
+        after.is_some() && after != before
+    });
     pause(2000);
-    changed
+    observations::saved(before, after)
 }
 
 /// Makes a vault through the window of the program, with a recovery code.
 pub fn new_vault(exe: &Path) -> Result<Trial, String> {
     let root = claim_folder()?;
     let master = made_up("master");
-    let app = launch(exe)?;
+    made().root = TestFolder::Starting;
+    let app = launch(exe)
+        .and_then(|app| {
+            drop_folder(root.clone())?;
+            Ok(app)
+        })
+        .map_err(|why| format!("{why}。{}", observations::CHECK_FOLDER))?;
     pause(1500);
     made().clipboard = true;
     app.text(&master)?;
@@ -834,15 +1126,18 @@ pub fn new_vault(exe: &Path) -> Result<Trial, String> {
     app.keys(&[(&[VK_SHIFT], VK_TAB)])?;
     app.key(VK_SPACE)?;
     let code = clipboard_text().unwrap_or_default();
-    if code.len() < 20 || !code.contains('-') {
+    if vault_core::recovery_code::parse(&code).is_err() || !code.is_ascii() {
         return Err("沒有從畫面上的按鈕複製到復原碼".into());
     }
     let before = file_hash(&root.join("vault.kdbx"));
     app.key(VK_TAB)?;
     app.text(&code[code.len() - 9..])?;
     app.key(VK_RETURN)?;
-    if !saved(&root, before) {
-        return Err("復原碼沒有生效".into());
+    if let Err(error) = saved(&root, before) {
+        return Err(match error {
+            SaveProblem::Failed(_) => "復原碼沒有生效".into(),
+            SaveProblem::Unverified(why) => why,
+        });
     }
     Ok(Trial {
         root,
@@ -853,22 +1148,19 @@ pub fn new_vault(exe: &Path) -> Result<Trial, String> {
 }
 
 impl Trial {
-    pub fn add(&self, entry: &Entry) -> Result<(), String> {
+    pub fn add(&self, entry: &Entry) -> Result<(), SaveProblem> {
         let before = file_hash(&self.root.join("vault.kdbx"));
         self.app.ctrl('N')?;
         self.app.text(&entry.title)?;
         if self.app.edit_text().as_deref() != Some(&entry.title) {
-            return Err("名稱欄沒有收到文字".into());
+            return Err(SaveProblem::Unverified("名稱欄沒有收到文字".into()));
         }
         self.app.key(VK_TAB)?;
         self.app.text(&entry.user)?;
         self.app.key(VK_TAB)?;
         self.app.text(&entry.password)?;
         self.app.ctrl('S')?;
-        match saved(&self.root, before) {
-            true => Ok(()),
-            false => Err("項目沒有存檔".into()),
-        }
+        saved(&self.root, before)
     }
 
     /// Writes the settings the program reads at its start, and starts it anew.
@@ -892,14 +1184,17 @@ impl Trial {
     }
 
     /// The entries the vault file holds, read by ourselves: title and password.
-    pub fn stored(&self) -> Result<Vec<(String, String)>, String> {
-        stored(&self.root.join("vault.kdbx"), &self.master)
+    pub fn stored(&self) -> Result<Vec<(String, String)>, SaveProblem> {
+        read_entries(&self.root.join("vault.kdbx"), &self.master)
     }
 }
 
 pub fn stored(path: &Path, master: &str) -> Result<Vec<(String, String)>, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.kind().to_string())?;
-    let file = Locked::parse(&bytes).map_err(|_| "保險箱檔讀不了")?;
+    read_entries(path, master).map_err(String::from)
+}
+
+fn read_entries(path: &Path, master: &str) -> Result<Vec<(String, String)>, SaveProblem> {
+    let file = observations::saved_file(std::fs::read(path))?;
     let (vault, _) = Vault::unlock(
         &file,
         &CompositeKey::from_password(master),
@@ -908,7 +1203,10 @@ pub fn stored(path: &Path, master: &str) -> Result<Vec<(String, String)>, String
         0,
         &mut SystemRandom,
     )
-    .map_err(|_| "保險箱檔打不開")?;
+    .map_err(|error| match error {
+        vault_core::error::Error::Random => SaveProblem::Unverified("系統亂數無法使用".into()),
+        _ => SaveProblem::Failed("保險箱檔打不開"),
+    })?;
     let entries = vault.entries().into_iter().map(|e| {
         let password = vault.field(&e.id, "Password").unwrap_or_default();
         (e.title.to_string(), password.to_string())
@@ -919,12 +1217,20 @@ pub fn stored(path: &Path, master: &str) -> Result<Vec<(String, String)>, String
 /// Lines of the log that tell of an error, and whether the log runs at all.
 /// Read after the program has ended, or while it runs: it locks only `running`.
 pub fn log_of(root: &Path) -> (bool, Vec<String>) {
+    read_log(root).unwrap_or_else(|why| (false, vec![why]))
+}
+
+pub fn read_log(root: &Path) -> Result<(bool, Vec<String>), String> {
     let logs = root.join("Logs");
-    let text = std::fs::read_to_string(logs.join("errors.log")).unwrap_or_default();
+    let text = match std::fs::read_to_string(logs.join("errors.log")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return Err("無法讀取錯誤日誌".into()),
+    };
     let errors = text.lines().filter(|l| l.contains(" kind="));
     // Only fixed words and numbers are in these lines.
     let errors = errors.map(|l| l[l.find(" kind=").unwrap_or(0)..].trim().to_owned());
-    (logs.join("running").exists(), errors.collect())
+    Ok((logs.join("running").exists(), errors.collect()))
 }
 
 pub const EXCLUDED_FROM_CAPTURE: u32 = 0x11;

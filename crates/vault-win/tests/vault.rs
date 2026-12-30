@@ -121,14 +121,40 @@ fn killing_the_program_while_it_saves_loses_nothing() {
             .args(["--exact", "child_that_saves_until_killed", "--nocapture"])
             .env(FOLDER, &root)
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         // A different moment each time.
         std::thread::sleep(Duration::from_millis(150 + round * 37 % 211));
-        child.kill().unwrap();
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "child exited before interruption in round {round}, code {:?}",
+                status.code()
+            );
+        }
+        child.kill().unwrap_or_else(|error| {
+            let code = child.try_wait().ok().flatten().and_then(|s| s.code());
+            panic!(
+                "could not interrupt child in round {round}, code {code:?}, {:?}",
+                error.kind()
+            );
+        });
         let out = child.wait_with_output().unwrap();
-        let out = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(!out.contains("panicked"), "{out}");
+        let code = out.status.code();
+        assert!(
+            !out.status.success(),
+            "child completed in round {round}, code {code:?}"
+        );
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !errors.contains("panicked"),
+            "child panicked in round {round}, code {code:?}"
+        );
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !out.contains("panicked"),
+            "child panicked in round {round}, code {code:?}"
+        );
         let said = out
             .lines()
             .filter_map(|l| l.split("saved ").nth(1)?.parse().ok());

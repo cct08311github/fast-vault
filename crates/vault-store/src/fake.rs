@@ -75,7 +75,14 @@ impl Change {
     }
 }
 
-#[derive(Clone, Default)]
+type ReadAction = Box<dyn FnOnce(&FakeDisk, &Path) + Send>;
+
+struct ReadEvent {
+    matches: Box<dyn Fn(&Path) -> bool + Send>,
+    run: ReadAction,
+}
+
+#[derive(Default)]
 struct Inner {
     nodes: Vec<Node>,
     names: BTreeMap<PathBuf, usize>,
@@ -87,6 +94,8 @@ struct Inner {
     crashed: bool,
     /// Another program's write, made before the given operation.
     meddle: Option<(u64, PathBuf, Vec<u8>)>,
+    before_read: Option<ReadEvent>,
+    missing_on_list: Option<PathBuf>,
     busy: BTreeSet<PathBuf>,
     closed: BTreeSet<PathBuf>,
     offline: Vec<PathBuf>,
@@ -243,6 +252,11 @@ impl FakeDisk {
         }
     }
 
+    /// A directory observed in its parent disappears before its own listing.
+    pub fn miss_next_list(&self, dir: &Path) {
+        self.lock().missing_on_list = Some(dir.into());
+    }
+
     pub fn set_fail_sync(&self, fail: bool) {
         self.lock().fail_sync = fail;
     }
@@ -277,6 +291,37 @@ impl FakeDisk {
     pub fn put_at(&self, n: u64, path: &Path, bytes: &[u8]) {
         let mut d = self.lock();
         d.meddle = Some((d.ops + n, path.into(), bytes.to_vec()));
+    }
+
+    /// Whether a scheduled external write has yet to occur.
+    pub fn put_pending(&self) -> bool {
+        self.lock().meddle.is_some()
+    }
+
+    /// Interleave another operation just before the next matching read.
+    pub fn before_read(
+        &self,
+        matches: impl Fn(&Path) -> bool + Send + 'static,
+        run: impl FnOnce(&FakeDisk, &Path) + Send + 'static,
+    ) {
+        self.lock().before_read = Some(ReadEvent {
+            matches: Box::new(matches),
+            run: Box::new(run),
+        });
+    }
+
+    /// Simulate a scanner holding the installed file, not its predecessor.
+    pub fn close_after_move(&self, from: PathBuf, to: PathBuf) {
+        self.before_read(
+            move |p| p == to,
+            move |disk, path| {
+                if disk.get(&from).is_none() {
+                    disk.set_closed(path, true);
+                } else {
+                    disk.close_after_move(from, path.to_owned());
+                }
+            },
+        );
     }
 
     pub fn delete(&self, path: &Path) {
@@ -347,8 +392,56 @@ impl FakeDisk {
     }
 }
 
+impl FakeDisk {
+    fn move_over(
+        &self,
+        from: &Path,
+        to: &Path,
+        check: Option<(Option<crate::Hash>, crate::Hash)>,
+    ) -> Result<(), DiskError> {
+        let mut d = self.lock();
+        d.writable(from)?;
+        d.writable(to)?;
+        d.unoccupied(from)?;
+        d.unoccupied(to)?;
+        let cut = d.step()?;
+        let id = match d.lookup(from) {
+            Err(DiskError::NotFound) if check.is_some() => return Err(DiskError::AlreadyExists),
+            result => result?,
+        };
+        if let Some((expected, new)) = check {
+            if d.closed.contains(from) || d.closed.contains(to) {
+                return Err(DiskError::Busy);
+            }
+            let matches = |id: usize, wanted| {
+                let bytes = &d.nodes[id].current;
+                bytes.len() as u64 <= crate::MAX_FILE && Some(crate::hash(bytes)) == wanted
+            };
+            if !matches(id, Some(new)) || d.lookup(to).is_ok_and(|i| !matches(i, expected)) {
+                return Err(DiskError::AlreadyExists);
+            }
+        }
+        if cut == Some(CrashMode::Partial) {
+            // The old target is gone, the source is not moved yet.
+            d.names.remove(to);
+            d.durable.remove(to);
+            return Err(dead());
+        }
+        d.names.remove(from);
+        d.names.insert(to.into(), id);
+        d.pending.retain(|c| c.id() != id);
+        d.durable.retain(|p, v| *v != id && p != to);
+        d.durable.insert(to.into(), id);
+        finish(cut)
+    }
+}
+
 impl Disk for FakeDisk {
     fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
+        let event = self.lock().before_read.take_if(|e| (e.matches)(path));
+        if let Some(event) = event {
+            (event.run)(self, path);
+        }
         let d = self.lock();
         d.reachable(path)?;
         let id = d.lookup(path)?;
@@ -415,39 +508,28 @@ impl Disk for FakeDisk {
         let mut d = self.lock();
         d.writable(from)?;
         d.writable(to)?;
+        d.unoccupied(from)?;
+        let cut = d.step()?;
         let id = d.lookup(from)?;
         if d.names.contains_key(to) {
             return Err(DiskError::AlreadyExists);
         }
-        d.unoccupied(from)?;
-        let cut = d.step()?;
         d.change(Change::Rename(id, from.into(), to.into()));
         finish(cut)
     }
 
     fn replace(&self, from: &Path, to: &Path) -> Result<(), DiskError> {
-        let mut d = self.lock();
-        d.writable(from)?;
-        d.writable(to)?;
-        let id = d.lookup(from)?;
-        d.unoccupied(from)?;
-        d.unoccupied(to)?;
-        match d.step()? {
-            // Not atomic: the old target is gone, the source is not moved yet.
-            Some(CrashMode::Partial) => {
-                d.names.remove(to);
-                d.durable.remove(to);
-                Err(dead())
-            }
-            cut => {
-                d.names.remove(from);
-                d.names.insert(to.into(), id);
-                d.pending.retain(|c| c.id() != id);
-                d.durable.retain(|p, v| *v != id && p != to);
-                d.durable.insert(to.into(), id);
-                finish(cut)
-            }
-        }
+        self.move_over(from, to, None)
+    }
+
+    fn replace_checked(
+        &self,
+        from: &Path,
+        to: &Path,
+        expected: Option<crate::state::Version>,
+        new: crate::Hash,
+    ) -> Result<(), DiskError> {
+        self.move_over(from, to, Some((expected.map(|v| v.hash), new)))
     }
 
     fn remove(&self, path: &Path) -> Result<(), DiskError> {
@@ -464,9 +546,9 @@ impl Disk for FakeDisk {
     }
 
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError> {
-        let d = self.lock();
+        let mut d = self.lock();
         d.reachable(dir)?;
-        if !d.dirs.contains(dir) {
+        if d.missing_on_list.take_if(|p| p == dir).is_some() || !d.dirs.contains(dir) {
             return Err(DiskError::NotFound);
         }
         let inside = |p: &&PathBuf| p.parent() == Some(dir);
@@ -493,6 +575,11 @@ impl Disk for FakeDisk {
             d.dirs.insert(dir.into());
         }
         finish(cut)
+    }
+
+    fn create_child(&self, path: &Path) -> Result<(), DiskError> {
+        self.lock().parent_exists(path)?;
+        self.create_dir(path)
     }
 
     fn wait(&self, _millis: u64) {

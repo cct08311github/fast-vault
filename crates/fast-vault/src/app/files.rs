@@ -3,17 +3,21 @@
 use super::*;
 
 impl App {
-    pub(super) fn backups(&mut self, copies: vault_flow::Result<Vec<Copy>>) {
+    pub(super) fn backups(&mut self, copies: vault_flow::Result<(Vec<Copy>, Option<Error>)>) {
         self.busy = None;
-        if let Ok(copies) = &copies {
+        if let Ok((copies, error)) = &copies {
+            self.state.backup_error = *error;
+            if let Some(error) = error {
+                words::note(error);
+            }
             answers::note_unreadable(copies);
         }
         match copies {
-            Ok(copies) if matches!(self.screen, Screen::Main) => {
+            Ok((copies, _)) if matches!(self.screen, Screen::Main) => {
                 self.page = Page::Backups(Some(Arc::new(copies)));
                 self.refresh();
             }
-            Ok(mut backups) => {
+            Ok((mut backups, _)) => {
                 // Those on disk have to stay named, so that the choice can
                 // move them into the backups.
                 let Screen::Gate { copies, .. } = &self.screen else {
@@ -91,14 +95,15 @@ impl App {
         // It may have locked while the window for picking was open.
         if self.asked != Some(self.epoch)
             || self.busy.is_some()
-            || self.quitting
+            || self.is_quitting()
             || self.vault().is_none() != (what == Browse::Recovery)
         {
             return;
         }
         self.asked = None;
         if what == Browse::Second {
-            self.set_second(Some(path));
+            self.busy = Some("正在確認備份位置…");
+            self.tell(Job::Outside(OutsideJob::CheckSecond(path)));
         } else {
             self.busy = Some("正在讀取檔案…");
             self.tell(Job::Outside(OutsideJob::Read(what, path)));
@@ -217,11 +222,19 @@ impl App {
             // The settings are a text file.
             return self.say("這個資料夾的名稱含有無法記錄的字元，請換一個");
         }
+        if self.layout.second != second {
+            self.state.second_generation = self.state.second_generation.wrapping_add(1);
+            self.state.second_ok = None;
+            self.second.1 |= self.second.0;
+        }
         self.settings.second.clone_from(&second);
         self.layout.second.clone_from(&second);
         self.keep_settings();
-        self.second_failed = false;
-        self.tell(Job::File(FileJob::SecondLocation(second)));
+        self.second_error = None;
+        self.tell(Job::File(FileJob::SecondLocation(
+            second,
+            self.state.second_generation,
+        )));
         if self.state.settled {
             self.after_files();
         }

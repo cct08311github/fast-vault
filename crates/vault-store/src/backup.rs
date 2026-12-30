@@ -1,11 +1,12 @@
 //! Backups per master password period, their retention and the second location.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::disk::DiskError;
 use crate::names::{self, BackupName, DAY, parse_backup};
+use crate::state::{State, VerifiedSecond, Version};
 use crate::{Error, Files, Hash, KeyId, MAX_FILE, hash};
 
 const LATEST: usize = 20;
@@ -23,6 +24,30 @@ pub enum BackupKind {
 pub struct Backup {
     pub path: PathBuf,
     pub kind: BackupKind,
+}
+
+enum Transfer {
+    Verified,
+    Different,
+    Retired,
+}
+
+#[derive(Default)]
+struct Transferred {
+    differs: u32,
+    // A different recovery file protects its whole period too.
+    keep_all: BTreeSet<PathBuf>,
+    newest: BTreeMap<PathBuf, PathBuf>,
+}
+
+impl Transferred {
+    fn retain(&self, files: &Files<'_>, now: i64) {
+        for (dir, verified) in &self.newest {
+            if !self.keep_all.contains(dir) {
+                files.clean(dir, verified, now);
+            }
+        }
+    }
 }
 
 fn kind(name: &str) -> Option<BackupKind> {
@@ -71,10 +96,10 @@ fn partial(path: &Path) -> Result<PathBuf, Error> {
 fn intended(name: &str) -> Option<&str> {
     let name = name.strip_suffix(PARTIAL)?;
     // With or without the random part.
-    Some(
-        name.split_once(".kdbx.")
-            .map_or(name, |(n, _)| &name[..n.len() + 5]),
-    )
+    match name.rsplit_once('.') {
+        Some((base, suffix)) if names::is_random(suffix) => Some(base),
+        _ => Some(name),
+    }
 }
 
 /// What is left of earlier periods.
@@ -134,7 +159,12 @@ impl Files<'_> {
     fn period_everywhere(&self, key_id: &KeyId) -> Vec<PathBuf> {
         let local = self.layout.period(key_id);
         let name = local.file_name().map(PathBuf::from).unwrap_or_default();
-        let second = self.layout.second.iter().map(|s| s.join(&name));
+        let second = self
+            .layout
+            .second
+            .iter()
+            .filter(|s| self.disk.check_location(s).is_ok())
+            .map(|s| s.join(&name));
         std::iter::once(local.clone()).chain(second).collect()
     }
 
@@ -154,11 +184,29 @@ impl Files<'_> {
         // name would also keep the second location from ever being cleaned.
         let name = path.file_name().and_then(|n| n.to_str());
         name.is_some_and(|n| {
-            if let Ok(random) = names::random() {
-                let aside = local.join(format!("{n}.damaged-{random}"));
-                let _ = self.disk.rename(&local.join(n), &aside);
+            let original = local.join(n);
+            let aside = match self.read_patiently(&original, MAX_FILE) {
+                Ok(current) if hash(&current) == *wanted => return true,
+                Ok(_) | Err(DiskError::TooLarge) => {
+                    let Ok(random) = names::random() else {
+                        return false;
+                    };
+                    let aside = local.join(format!("{n}.damaged-{random}"));
+                    if self.disk.rename(&original, &aside).is_err() {
+                        return false;
+                    }
+                    Some(aside)
+                }
+                Err(DiskError::NotFound) => None,
+                Err(_) => return false,
+            };
+            if self.put_in_period(key_id, n, &bytes).is_ok() {
+                return true;
             }
-            self.put_in_period(key_id, n, &bytes).is_ok()
+            if let Some(aside) = aside {
+                let _ = self.disk.rename(&aside, &original);
+            }
+            false
         }) || self.write_recovery(key_id, now, &bytes).is_ok()
     }
 
@@ -219,6 +267,18 @@ impl Files<'_> {
                     continue;
                 };
                 for item in items.iter().filter(|i| !i.is_dir) {
+                    // A set-aside recovery still exists. Report it without
+                    // extending deletion to files outside the normal names.
+                    if item
+                        .name
+                        .rsplit_once(".damaged-")
+                        .is_some_and(|(name, suffix)| {
+                            names::is_recovery(name) && names::is_random(suffix)
+                        })
+                    {
+                        *count += 1;
+                        continue;
+                    }
                     // Also what an interrupted write left behind.
                     let ours = kind(intended(&item.name).unwrap_or(&item.name)).is_some();
                     if ours && !(is_past && self.disk.remove(&dir.join(&item.name)).is_ok()) {
@@ -233,12 +293,21 @@ impl Files<'_> {
     /// Our files in the period folders under `root`.
     pub fn backups(&self, root: &Path) -> Result<Vec<Backup>, Error> {
         let mut found = Vec::new();
-        for period in self.list(root)? {
+        // A new local vault may have no backup folder yet. A configured
+        // second location that went missing is not proof of an empty vault.
+        let periods = if self.layout.second.as_deref() == Some(root) {
+            self.disk.list(root)?
+        } else {
+            self.list(root)?
+        };
+        for period in periods {
             if !period.is_dir || !names::is_period(&period.name) {
                 continue;
             }
             let dir = root.join(&period.name);
-            for item in self.list(&dir)? {
+            // The parent already named this folder. If it disappears, the
+            // rest of the listing is no longer evidence of an empty vault.
+            for item in self.disk.list(&dir)? {
                 if let Some(kind) = kind(&item.name).filter(|_| !item.is_dir) {
                     let path = dir.join(&item.name);
                     found.push(Backup { path, kind });
@@ -288,21 +357,74 @@ impl Files<'_> {
         }
     }
 
-    /// Copies what the second location lacks, reading each copy back, then
-    /// applies the same retention there. Existing copies are never
-    /// overwritten; returns how many differ from the local file.
-    pub fn sync_second(&self, now: i64) -> Result<u32, Error> {
-        let Some(second) = &self.layout.second else {
-            return Ok(0);
+    /// Retention on the saving lane can run between listing and reading.
+    /// Check the same retention rule again, with the missing name included.
+    /// An unavailable period, a missing recovery or a recent file still fails.
+    fn retired(&self, source: &Path, now: i64) -> bool {
+        let Some(name) = source.file_name().and_then(|n| n.to_str()) else {
+            return false;
         };
+        let Some(dir) = source.parent() else {
+            return false;
+        };
+        let Ok(items) = self.disk.list(dir) else {
+            return false;
+        };
+        if parse_backup(name).is_none() || items.iter().any(|i| i.name == name) {
+            return false;
+        }
+        let mut names: Vec<_> = items
+            .into_iter()
+            .filter(|i| !i.is_dir)
+            .map(|i| i.name)
+            .collect();
+        names.push(name.to_owned());
+        expired(&names, now).iter().any(|n| n == name)
+    }
+
+    fn sync_copy(
+        &self,
+        source: &Path,
+        dir: &Path,
+        copy: &Path,
+        now: i64,
+    ) -> Result<Transfer, Error> {
+        let bytes = match self.read_patiently(source, MAX_FILE) {
+            Err(DiskError::NotFound) if self.retired(source, now) => return Ok(Transfer::Retired),
+            other => other?,
+        };
+        // Check the period itself even when this copy is already present.
+        self.disk.create_child(dir)?;
+        let matches = match self.read_patiently(copy, MAX_FILE) {
+            Ok(there) => there == bytes,
+            Err(DiskError::TooLarge) => false,
+            Err(DiskError::NotFound) => {
+                self.write_verified(&partial(copy)?, copy, &bytes)?;
+                self.read_patiently(copy, MAX_FILE)? == bytes
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Ok(if matches {
+            Transfer::Verified
+        } else {
+            Transfer::Different
+        })
+    }
+
+    /// Copy without deleting anything. The newest available source may be
+    /// older than the main file if its local backup failed.
+    fn transfer_second(
+        &self,
+        second: &Path,
+        now: i64,
+        transferred: &mut Transferred,
+    ) -> Result<(), Error> {
         // Never create the location itself: an unplugged drive must not turn
         // into a folder on the local disk.
         self.disk.list(second)?;
-        let mut differs = 0;
+        let mut failure = None;
         // Newest verified copy of each folder.
-        let mut newest = std::collections::BTreeMap::new();
-        // Folders with a bad copy, which is no reason to remove good ones.
-        let mut bad = BTreeSet::new();
+        let mut newest = BTreeMap::new();
         for backup in self.backups(&self.layout.backups())? {
             let (Some(name), Some(period)) = (
                 backup.path.file_name(),
@@ -310,25 +432,31 @@ impl Files<'_> {
             ) else {
                 continue;
             };
-            let bytes = match self.read(&backup.path) {
-                // Removed by retention since it was listed.
-                Err(DiskError::NotFound) => continue,
-                other => other?,
-            };
             let dir = second.join(period);
             let copy = dir.join(name);
-            match self.read(&copy) {
-                Ok(there) if there == bytes => {}
-                Ok(_) | Err(DiskError::TooLarge) => {
-                    differs += 1;
-                    bad.insert(dir);
+            match self.sync_copy(&backup.path, &dir, &copy, now) {
+                Ok(Transfer::Verified) => {}
+                Ok(Transfer::Retired) => continue,
+                Ok(Transfer::Different) => {
+                    transferred.differs = transferred.differs.saturating_add(1);
+                    transferred.keep_all.insert(dir);
                     continue;
                 }
-                Err(DiskError::NotFound) => {
-                    self.disk.create_dir(&dir)?;
-                    self.write_verified(&partial(&copy)?, &copy, &bytes)?;
+                Err(e) => {
+                    if matches!(
+                        e,
+                        Error::Disk(DiskError::Other(std::io::ErrorKind::StorageFull))
+                    ) {
+                        // Retention needs proof of the newest backup. A full
+                        // drive must not force deletion to make room for it.
+                        return Err(e);
+                    }
+                    // A bad file need not delay its neighbours. An unavailable
+                    // destination would just repeat the same timeout for each.
+                    self.disk.list(second)?;
+                    failure.get_or_insert(e);
+                    continue;
                 }
-                Err(e) => return Err(e.into()),
             }
             if let BackupKind::Saved(b) = backup.kind {
                 let key = (b.time, b.revision);
@@ -338,10 +466,116 @@ impl Files<'_> {
                 }
             }
         }
-        newest.retain(|dir, _| !bad.contains(dir));
-        for (dir, (_, verified)) in newest {
-            self.clean(&dir, &verified, now);
+        if let Some(e) = failure {
+            return Err(e);
         }
-        Ok(differs)
+        transferred.newest = newest
+            .into_iter()
+            .map(|(dir, (_, path))| (dir, path))
+            .collect();
+        Ok(())
+    }
+
+    /// Transfer standalone backups, returning how many existing copies differ.
+    /// With a vault, only sync_current_to_second can authorize retention.
+    pub fn sync_second(&self, now: i64) -> Result<u32, Error> {
+        let Some(second) = &self.layout.second else {
+            return Ok(0);
+        };
+        let mut transferred = Transferred::default();
+        self.transfer_second(second, now, &mut transferred)?;
+        if matches!(self.read(&self.layout.state()), Err(DiskError::NotFound))
+            && matches!(self.read(&self.layout.main()), Err(DiskError::NotFound))
+        {
+            transferred.retain(self, now);
+        }
+        Ok(transferred.differs)
+    }
+
+    /// A complete transfer of older files is still useful when today's
+    /// local backup failed. Only certify the version actually present after
+    /// retention, and leave all reads of the second location on this lane.
+    /// Ok(None) means the transfer worked but a pending or newer save
+    /// requires its own check before retention or a success timestamp.
+    pub fn sync_current_to_second(&self, now: i64) -> Result<Option<VerifiedSecond>, Error> {
+        let mut transferred = Transferred::default();
+        let result = self.verify_current_second(now, &mut transferred);
+        match (result, transferred.differs) {
+            (result, 0) => result,
+            (Ok(_), n) => Err(Error::SecondDiffers(n)),
+            (Err(error), differs) => Err(Error::SecondIncomplete {
+                differs,
+                disk: match error {
+                    Error::Disk(e) => Some(e),
+                    _ => None,
+                },
+            }),
+        }
+    }
+
+    fn verify_current_second(
+        &self,
+        now: i64,
+        transferred: &mut Transferred,
+    ) -> Result<Option<VerifiedSecond>, Error> {
+        let second = self.layout.second.as_ref().ok_or(Error::Missing)?;
+        let location = self.second_location().ok_or(Error::Missing)?;
+        // A save runs on a different lane. A list made for an older version
+        // cannot prove anything about the new one, even in the same period.
+        let target = |s: &State| (s.vault_id, s.current, s.current_key_id, s.pending);
+        let before = self.state_on_disk();
+        self.transfer_second(second, now, transferred)?;
+        let state = self.state_on_disk()?.ok_or(Error::Missing)?;
+        if state.pending.is_some() || before?.as_ref().map(target) != Some(target(&state)) {
+            return Ok(None);
+        }
+        let current = state.current.ok_or(Error::Missing)?;
+        let period = self
+            .layout
+            .period(&state.current_key_id.ok_or(Error::Missing)?);
+        let dir = second.join(period.file_name().ok_or(Error::Missing)?);
+        let protected = self.matching_backup(&dir, current);
+        // The state write can fail along with the backup. An old state
+        // and its matching copy must not authorize retention either.
+        let main = self.read_patiently(&self.layout.main(), MAX_FILE);
+        let latest = self.state_on_disk()?.ok_or(Error::Missing)?;
+        if target(&latest) != target(&state) {
+            return Ok(None);
+        }
+        let protected = protected?;
+        if hash(&main?) != current.hash {
+            return Err(Error::Verify);
+        }
+        transferred.newest.insert(dir, protected.clone());
+        transferred.retain(self, now);
+        if hash(&self.read_patiently(&protected, MAX_FILE)?) != current.hash {
+            return Err(Error::Verify);
+        }
+        Ok(Some(VerifiedSecond {
+            version: current,
+            location,
+        }))
+    }
+
+    /// A period may have several copies with the same revision. If none
+    /// matches, distinguish an unreadable candidate from different content.
+    fn matching_backup(&self, dir: &Path, current: Version) -> Result<PathBuf, Error> {
+        let mut unread = None;
+        for item in self.disk.list(dir)? {
+            if item.is_dir
+                || !parse_backup(&item.name).is_some_and(|b| b.revision == current.revision)
+            {
+                continue;
+            }
+            let path = dir.join(item.name);
+            match self.read_patiently(&path, MAX_FILE) {
+                Ok(bytes) if hash(&bytes) == current.hash => return Ok(path),
+                Ok(_) => {}
+                Err(e) => {
+                    unread.get_or_insert(e);
+                }
+            }
+        }
+        Err(unread.map_or(Error::Verify, Error::Disk))
     }
 }
