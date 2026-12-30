@@ -12,7 +12,7 @@ use vault_store::names::{parse_backup, parse_recovery};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
 use windows::core::HSTRING;
 
-use crate::checks::{Files, matched_copies};
+use crate::checks::{Files, Listing, matched_copies};
 use crate::driver::*;
 use crate::report::{Outcome, Report};
 
@@ -24,8 +24,8 @@ fn disk(e: std::io::Error) -> String {
 
 /// Refuse unknown names, links and incomplete listings. Only the second
 /// location has a marker. An empty period is not a complete copy.
-fn files(folder: &Path, second: bool) -> Result<Files, String> {
-    let mut found = Files::new();
+fn files(folder: &Path, second: bool) -> Result<Listing, String> {
+    let mut found = Listing::default();
     for period in fs::read_dir(folder).map_err(disk)? {
         let period = period.map_err(disk)?;
         if second && period.file_name() == MARKER {
@@ -39,7 +39,7 @@ fn files(folder: &Path, second: bool) -> Result<Files, String> {
             return Err("有不屬於測試的項目".into());
         }
         let _period = hold_dir(&period.path())?;
-        let before = found.len();
+        let before = found.files.len();
         for file in fs::read_dir(period.path()).map_err(disk)? {
             let file = file.map_err(disk)?;
             let leaf = file.file_name().into_string().map_err(|_| "無法核對檔名")?;
@@ -47,13 +47,29 @@ fn files(folder: &Path, second: bool) -> Result<Files, String> {
                 return Err("有不屬於測試的檔案".into());
             }
             let hash = checked_hash(&file.path())?;
-            found.insert(PathBuf::from(&name).join(leaf), hash);
+            found.files.insert(PathBuf::from(&name).join(leaf), hash);
         }
-        if found.len() == before {
-            return Err("時期資料夾是空的".into());
-        }
+        // Finish the scan. An inaccessible folder still makes the comparison
+        // inconclusive, but a readable empty period is evidence of a gap.
+        found.empty_period |= found.files.len() == before;
     }
     Ok(found)
+}
+
+#[test]
+fn an_empty_destination_period_is_a_readable_mismatch() {
+    let root = std::env::current_exe()
+        .unwrap()
+        .with_file_name(made_up("second-test"));
+    fs::create_dir(&root).unwrap();
+    let period = root.join("0123abcd");
+    fs::create_dir(&period).unwrap();
+    let theirs = files(&root, true).unwrap();
+    assert!(theirs.empty_period);
+    let mine = Files::from([(PathBuf::from("0123abcd").join("backup"), [1; 32])]);
+    assert_eq!(matched_copies(Ok((mine, theirs)), false), Ok(None));
+    fs::remove_dir(period).unwrap();
+    fs::remove_dir(root).unwrap();
 }
 
 struct Second {
@@ -90,10 +106,14 @@ impl Second {
         Ok(dir)
     }
 
-    fn compare(&self, local: &Path) -> Result<(Files, Files), String> {
+    fn compare(&self, local: &Path) -> Result<(Files, Listing), String> {
         let _second = self.verify()?;
         let _local = hold_dir(local)?;
         let mine = files(local, false)?;
+        if mine.empty_period {
+            return Err("本機時期資料夾是空的，無法核對".into());
+        }
+        let mine = mine.files;
         let theirs = files(&self.dir, true)?;
         if !mine.keys().any(|p| {
             p.file_name()
@@ -115,7 +135,7 @@ impl Second {
         let mut result = Err("尚未核對".into());
         wait(60, || {
             result = self.compare(local);
-            matches!(&result, Ok((mine, theirs)) if mine == theirs)
+            matches!(&result, Ok((mine, theirs)) if theirs.matches(mine))
         });
         matched_copies(result, sabotage)
     }
@@ -123,7 +143,7 @@ impl Second {
     fn clean(&self, local: &Path, expected: &Files) -> Result<(), String> {
         let dir = self.verify()?;
         let (mine, theirs) = self.compare(local)?;
-        if mine != *expected || theirs != *expected {
+        if mine != *expected || !theirs.matches(expected) {
             return Err("結束前資料已變動".into());
         }
         let mut periods = BTreeSet::new();
@@ -274,7 +294,7 @@ fn steps(
         return Err("第二位置沒有接回來".into());
     }
     let (mine, theirs) = second.compare(local)?;
-    if theirs != before
+    if !theirs.matches(&before)
         || !before
             .iter()
             .all(|(key, value)| mine.get(key) == Some(value))

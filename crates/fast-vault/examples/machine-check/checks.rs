@@ -16,17 +16,29 @@ pub fn test_task(dir: &Path, executable: &str, arguments: &str) -> bool {
 
 pub type Files = BTreeMap<PathBuf, [u8; 32]>;
 
+#[derive(Clone, Default)]
+pub struct Listing {
+    pub files: Files,
+    pub empty_period: bool,
+}
+
+impl Listing {
+    pub fn matches(&self, expected: &Files) -> bool {
+        !self.empty_period && self.files == *expected
+    }
+}
+
 /// A readable mismatch is a failed check. Only an unreadable comparison
 /// leaves the result unknown. Exercise the same decision for --sabotage.
 pub fn matched_copies(
-    comparison: Result<(Files, Files), String>,
+    comparison: Result<(Files, Listing), String>,
     sabotage: bool,
 ) -> Result<Option<Files>, String> {
     let (mine, mut theirs) = comparison?;
-    if sabotage && mine == theirs {
-        theirs.pop_first();
+    if sabotage && theirs.matches(&mine) {
+        theirs.files.pop_first();
     }
-    Ok((mine == theirs).then_some(mine))
+    Ok(theirs.matches(&mine).then_some(mine))
 }
 
 pub fn lock_delay(event: Option<u64>, locked: Option<u64>) -> Option<u64> {
@@ -173,13 +185,34 @@ mod tests {
     #[test]
     fn a_readable_mismatch_is_decisive() {
         let mine = Files::from([("backup".into(), [1; 32])]);
-        let same = Ok((mine.clone(), mine.clone()));
+        let listing = |files| Listing {
+            files,
+            empty_period: false,
+        };
+        let same = Ok((mine.clone(), listing(mine.clone())));
         assert_eq!(matched_copies(same.clone(), false), Ok(Some(mine.clone())));
         assert_eq!(matched_copies(same, true), Ok(None));
         let changed = Files::from([("backup".into(), [2; 32])]);
-        assert_eq!(matched_copies(Ok((mine.clone(), changed)), false), Ok(None));
-        assert_eq!(matched_copies(Ok((mine, Files::new())), false), Ok(None));
+        assert_eq!(
+            matched_copies(Ok((mine.clone(), listing(changed))), false),
+            Ok(None)
+        );
+        assert_eq!(
+            matched_copies(Ok((mine, Listing::default())), false),
+            Ok(None)
+        );
         assert!(matched_copies(Err("讀取失敗".into()), false).is_err());
+    }
+
+    #[test]
+    fn an_empty_period_is_incomplete_even_if_the_rest_matches() {
+        let mine = Files::from([("backup".into(), [1; 32])]);
+        let theirs = Listing {
+            files: mine.clone(),
+            empty_period: true,
+        };
+        assert!(!theirs.matches(&mine));
+        assert_eq!(matched_copies(Ok((mine, theirs)), false), Ok(None));
     }
 
     #[test]
