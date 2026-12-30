@@ -566,6 +566,53 @@ fn save_waiting(d: &FakeDisk, desk: &mut Desk, session: &mut Session, changed: &
 }
 
 #[test]
+fn a_pending_copy_opens_while_waiting_but_not_after_an_unconfirmed_move() {
+    for recorded in [false, true] {
+        for installed in [false, true] {
+            let d = disk();
+            let (mut writer, mut session, id) = start(&d);
+            let changed = with_password(&session, &id, "x2");
+            save_waiting(&d, &mut writer, &mut session, &changed);
+            drop((writer, session));
+            d.set_busy(&main_path(), true);
+            if !recorded {
+                d.delete(&layout().state());
+            }
+            let mut desk = desk(&d);
+            let copies = if recorded {
+                ready(&mut desk)
+            } else {
+                choose(&mut desk)
+            };
+            let pending = copies.iter().find(|c| c.place == Place::Pending).unwrap();
+            let path = pending.path.clone();
+            let opened = desk.open(pending, ONE, w!()).unwrap();
+            if installed {
+                d.set_busy(&main_path(), false);
+                d.close_after_move(path.clone(), main_path());
+            }
+            let result = enter(&mut desk, opened, &copies, false);
+            if installed {
+                assert!(d.get(&path).is_none());
+                assert_eq!(
+                    result.err(),
+                    Some(Error::ChoiceUnconfirmed {
+                        reason: vault_store::disk::DiskError::Busy,
+                        state_not_written: false,
+                    })
+                );
+            } else {
+                assert!(d.get(&path).is_some());
+                assert_eq!(password(&result.unwrap(), &id), "x2");
+            }
+            d.set_closed(&main_path(), false);
+            assert_eq!(password(&unlock(&mut desk, ONE), &id), "x2");
+            assert!(desk.settled());
+        }
+    }
+}
+
+#[test]
 fn an_occupied_main_file_loses_nothing() {
     let d = disk();
     let (mut desk, mut session, id) = start(&d);

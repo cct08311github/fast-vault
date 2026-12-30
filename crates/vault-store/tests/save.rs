@@ -768,6 +768,67 @@ fn an_applied_choice_reports_a_late_lock_with_its_record_warning() {
 }
 
 #[test]
+fn a_pending_choice_waits_only_while_the_selected_copy_is_still_there() {
+    for cannot_write in [false, true] {
+        for installed in [true, false] {
+            let d = conflict();
+            let mut s = store(&d);
+            d.set_read_only(&layout().state(), cannot_write);
+            if installed {
+                let waiting = s.startup().unwrap().pending[0].path.clone();
+                d.close_after_move(waiting, main_path());
+            } else {
+                d.set_busy(&main_path(), true);
+            }
+            let (swap, warnings) = s
+                .resolve(Some(copy(V2, 2, K1)), &[copy(V3, 3, K2)], VAULT, None, NOW)
+                .unwrap();
+            assert_eq!(warnings.state_not_written, cannot_write);
+            assert_eq!(s.state_unsaved(), cannot_write);
+            assert!(s.backed_up(&K2, &vault_store::hash(V3)));
+            d.set_closed(&main_path(), false);
+            if installed {
+                assert_eq!(swap, Swap::Unconfirmed(DiskError::Busy));
+                assert_eq!(main_of(&d).unwrap(), V2);
+                assert!(pending_of(&s, &d).is_empty());
+            } else {
+                assert_eq!(swap, Swap::Waiting);
+                assert_eq!(main_of(&d).unwrap(), V3);
+                assert_eq!(pending_of(&s, &d), [V2]);
+            }
+            d.set_read_only(&layout().state(), false);
+            assert_eq!(s.retry_swap().unwrap(), (Swap::Done, Warnings::default()));
+            assert_eq!(main_of(&d).unwrap(), V2);
+            assert_eq!(store(&d).startup().unwrap().action, Action::Open);
+        }
+    }
+}
+
+#[test]
+fn finishing_an_installed_copy_waits_for_a_confirmed_read() {
+    let d = waiting();
+    d.set_busy(&main_path(), false);
+    d.put(&main_path(), V2);
+    let mut s = store(&d);
+    assert_eq!(s.startup().unwrap().action, Action::FinishRecord);
+    d.set_fail_sync(true);
+    assert!(matches!(
+        s.retry_swap().unwrap().0,
+        Swap::Unconfirmed(DiskError::Other(_))
+    ));
+    d.set_fail_sync(false);
+    before_read_number(&d, main_path(), 2, |disk, p| disk.set_closed(p, true));
+    assert_eq!(
+        s.retry_swap().unwrap().0,
+        Swap::Unconfirmed(DiskError::Busy)
+    );
+    assert_eq!(s.state().unwrap().pending, Some(Version::of(V2, 2)));
+    d.set_closed(&main_path(), false);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Done);
+    assert_eq!(store(&d).startup().unwrap().action, Action::Open);
+}
+
+#[test]
 fn both_choice_checks_outlast_a_short_lock_on_the_main_file() {
     for n in [2, 3] {
         let d = conflict();

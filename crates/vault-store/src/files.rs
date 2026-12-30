@@ -149,6 +149,9 @@ pub struct Copy {
 enum Swapped {
     Done,
     Waiting,
+    /// The selected name may already have changed. Do not open a session
+    /// on the assumption that the waiting file is still there.
+    Unconfirmed(DiskError),
     /// As `Waiting`, and no use trying again as things are.
     Refused,
     Changed,
@@ -430,7 +433,7 @@ impl Store<'_> {
         // 7. Put it in place.
         let outcome = match self.swap(&path, new.hash, original) {
             Swapped::Done => Outcome::Saved,
-            Swapped::Waiting => Outcome::SavedPendingSwap,
+            Swapped::Waiting | Swapped::Unconfirmed(_) => Outcome::SavedPendingSwap,
             Swapped::Refused => {
                 warnings.refused = true;
                 Outcome::SavedPendingSwap
@@ -481,20 +484,31 @@ impl Store<'_> {
             }
             match self.disk.replace_checked(pending, &main, original, new) {
                 Ok(()) => {
-                    return match self.main_file() {
-                        MainFile::Present(h) if h == new => Swapped::Done,
-                        MainFile::Present(_) => Swapped::Changed,
-                        _ => Swapped::Waiting,
+                    return match self.checked_main_hash() {
+                        Ok(Some(h)) if h == new => Swapped::Done,
+                        Ok(_) => Swapped::Changed,
+                        Err(e) => Swapped::Unconfirmed(e),
                     };
                 }
                 Err(DiskError::Busy) => {}
                 Err(DiskError::AlreadyExists | DiskError::NotFound | DiskError::TooLarge) => {
                     return Swapped::Changed;
                 }
-                Err(DiskError::Other(ErrorKind::PermissionDenied)) => return Swapped::Refused,
-                // Possibly moved but not durably: leave the record as it is,
-                // so that the next start looks again.
-                Err(_) => return Swapped::Waiting,
+                // A flush or a read after the move may have failed. A busy
+                // read at that point must not retry the move itself.
+                Err(DiskError::Other(ErrorKind::ResourceBusy)) => {
+                    return Swapped::Unconfirmed(DiskError::Busy);
+                }
+                Err(e) => {
+                    return match self.read_patiently(pending, MAX_FILE) {
+                        Ok(bytes) if hash(&bytes) == new => match e {
+                            DiskError::Other(ErrorKind::PermissionDenied) => Swapped::Refused,
+                            _ => Swapped::Waiting,
+                        },
+                        Ok(_) | Err(DiskError::TooLarge) => Swapped::Changed,
+                        Err(_) => Swapped::Unconfirmed(e),
+                    };
+                }
             }
         }
         Swapped::Waiting
@@ -573,15 +587,15 @@ impl Store<'_> {
         };
         if start.action == Action::FinishRecord {
             // The move may not be durable yet.
-            if self.disk.sync(&self.layout.main()).is_err() {
-                return Ok((Swap::Waiting, warnings));
+            if let Err(e) = self.disk.sync(&self.layout.main()) {
+                return Ok((Swap::Unconfirmed(e), warnings));
             }
             // Startup inspected the main file before scanning its siblings.
             // Do not retire the staged original on a stale observation.
-            match self.main_file() {
-                MainFile::Present(h) if h == new.hash => {}
-                MainFile::Busy => return Ok((Swap::Waiting, warnings)),
-                _ => return Ok((Swap::NeedsChoice, warnings)),
+            match self.checked_main_hash() {
+                Ok(Some(h)) if h == new.hash => {}
+                Err(e) => return Ok((Swap::Unconfirmed(e), warnings)),
+                Ok(_) => return Ok((Swap::NeedsChoice, warnings)),
             }
         } else {
             let Some(file) = start.pending.iter().find(|p| p.hash == Some(new.hash)) else {
@@ -590,6 +604,7 @@ impl Store<'_> {
             match self.swap(&file.path, new.hash, state.current) {
                 Swapped::Done => {}
                 Swapped::Waiting => return Ok((Swap::Waiting, warnings)),
+                Swapped::Unconfirmed(e) => return Ok((Swap::Unconfirmed(e), warnings)),
                 Swapped::Refused => {
                     warnings.refused = true;
                     return Ok((Swap::Waiting, warnings));
@@ -648,7 +663,7 @@ impl Store<'_> {
 
     /// A missing file can be the expected result of a choice. An unavailable
     /// file cannot tell us whether the choice still covers everything.
-    fn choice_main(&self) -> Result<Option<Hash>, DiskError> {
+    fn checked_main_hash(&self) -> Result<Option<Hash>, DiskError> {
         match self.read_patiently(&self.layout.main(), MAX_FILE) {
             Ok(bytes) => Ok(Some(hash(&bytes))),
             Err(DiskError::NotFound) => Ok(None),
@@ -672,7 +687,7 @@ impl Store<'_> {
     ) -> Result<(Swap, Warnings), Error> {
         self.flush_state();
         let main_path = self.layout.main();
-        let main_hash = self.choice_main()?;
+        let main_hash = self.checked_main_hash()?;
         let pending = self.pending_files()?;
         // The user was not shown the replaced ones.
         let mut shown = pending.clone();
@@ -703,7 +718,7 @@ impl Store<'_> {
             };
             self.keep_copy(c, path, now)?;
         }
-        if self.choice_main()? != main_hash {
+        if self.checked_main_hash()? != main_hash {
             return Err(Error::NotCovered);
         }
 
@@ -759,7 +774,7 @@ impl Store<'_> {
         let written = !self.state_unsaved();
         self.hold(state.clone(), written);
         let Some(new) = waiting else {
-            return match self.choice_main() {
+            return match self.checked_main_hash() {
                 Ok(observed) if observed == chosen_hash => Ok((Swap::Done, warnings)),
                 Ok(_) => Err(Error::NotCovered),
                 Err(e) => Ok((Swap::Unconfirmed(e), warnings)),
@@ -772,6 +787,7 @@ impl Store<'_> {
                 Swap::Done
             }
             Swapped::Waiting => Swap::Waiting,
+            Swapped::Unconfirmed(e) => Swap::Unconfirmed(e),
             Swapped::Refused => {
                 warnings.refused = true;
                 Swap::Waiting

@@ -310,6 +310,20 @@ impl FakeDisk {
         });
     }
 
+    /// Simulate a scanner holding the installed file, not its predecessor.
+    pub fn close_after_move(&self, from: PathBuf, to: PathBuf) {
+        self.before_read(
+            move |p| p == to,
+            move |disk, path| {
+                if disk.get(&from).is_none() {
+                    disk.set_closed(path, true);
+                } else {
+                    disk.close_after_move(from, path.to_owned());
+                }
+            },
+        );
+    }
+
     pub fn delete(&self, path: &Path) {
         let mut d = self.lock();
         d.names.remove(path);
