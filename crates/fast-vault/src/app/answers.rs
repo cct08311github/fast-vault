@@ -11,7 +11,7 @@ impl App {
         let current = epoch == self.epoch;
         match done {
             Done::Saved(report, state) => {
-                self.state = state;
+                self.state.update(state);
                 if current {
                     self.saved(&report);
                 } else if !matches!(report.outcome, Outcome::Saved | Outcome::SavedPendingSwap) {
@@ -21,38 +21,35 @@ impl App {
             }
             Done::Retried(state) => {
                 self.retrying = false;
-                let news = state != self.state;
-                self.state = state;
-                if news {
+                if self.state.update(state) {
                     self.after_files();
                 }
             }
             Done::DraftsWritten(all) => {
                 self.retrying_drafts = false;
-                if !self.quitting || !self.drafts_written {
-                    self.drafts_written = all;
-                }
+                // A successful retry may precede a failed write of a newer edit.
+                self.drafts_written = all;
             }
             Done::Settings(ok) => {
                 if !ok {
                     self.say("設定沒有寫入磁碟，下次啟動會是原本的設定");
                 }
             }
-            Done::Second(ok) => {
+            Done::Second(verified) => {
                 // A newer save or another destination supersedes this work.
                 if std::mem::take(&mut self.second).1 {
                     self.update_second();
                 } else if self.layout.second.is_some() {
-                    self.second_failed = !ok;
-                    if ok {
-                        self.file(FileJob::SecondDone);
+                    self.second_failed = verified.is_none();
+                    if let Some(version) = verified {
+                        self.file(FileJob::SecondDone(version));
                         self.check_code();
                     }
                 }
             }
             Done::SecondRecorded(state) => {
                 // A timestamp update must not start another sync.
-                self.state = state;
+                self.state.update(state);
             }
             Done::Written(ok) => self.say(match ok {
                 true => "附件已存成檔案，它沒有加密",
@@ -183,7 +180,7 @@ impl App {
             "鎖定前最後一次變更沒有存入。{why}{previous}解鎖後請確認草稿和變更內容。"
         ));
         // Not before the user has seen it.
-        self.quitting = false;
+        self.exit = Exit::Running;
     }
 
     pub(super) fn go_unless(&mut self, there: impl Fn(&Page) -> bool, page: Page) {
@@ -202,7 +199,7 @@ impl App {
                 self.open();
             }
             Ok((look, state)) => {
-                self.state = state;
+                self.state.update(state);
                 match look {
                     Look::New => self.start_new(),
                     Look::Ready(copies) => {
@@ -210,6 +207,9 @@ impl App {
                         self.gate(Arc::new(copies), false, None, false);
                     }
                     Look::Choose(copies) => {
+                        if let Some(error) = self.state.backup_error {
+                            words::note(&error);
+                        }
                         note_unreadable(&copies);
                         self.gate(Arc::new(copies), true, None, false);
                     }

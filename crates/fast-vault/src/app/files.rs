@@ -91,7 +91,7 @@ impl App {
         // It may have locked while the window for picking was open.
         if self.asked != Some(self.epoch)
             || self.busy.is_some()
-            || self.quitting
+            || self.is_quitting()
             || self.vault().is_none() != (what == Browse::Recovery)
         {
             return;
@@ -218,6 +218,7 @@ impl App {
             return self.say("這個資料夾的名稱含有無法記錄的字元，請換一個");
         }
         if self.layout.second != second {
+            self.state.second_generation = self.state.second_generation.wrapping_add(1);
             self.state.second_ok = None;
             self.second.1 |= self.second.0;
         }
@@ -225,7 +226,10 @@ impl App {
         self.layout.second.clone_from(&second);
         self.keep_settings();
         self.second_failed = false;
-        self.tell(Job::File(FileJob::SecondLocation(second)));
+        self.tell(Job::File(FileJob::SecondLocation(
+            second,
+            self.state.second_generation,
+        )));
         if self.state.settled {
             self.after_files();
         }

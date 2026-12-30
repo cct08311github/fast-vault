@@ -189,7 +189,7 @@ pub fn parts(app: &App) -> Vec<Part> {
     if let Some(words) = app.busy {
         parts.push(dim(words));
     }
-    if app.is_quitting() && !app.drafts_written {
+    if app.is_quitting() && app.waiting_for_drafts() {
         return vec![
             title("還不能結束"),
             text("有一筆沒完成的編輯寫不進磁碟，正在重試。請確認磁碟還有空間。"),
@@ -265,6 +265,15 @@ fn costly(kdf: &KdfParams) -> Option<Part> {
 fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: bool) -> Vec<Part> {
     let mut parts = vec![title("FastVault")];
     if choose && pick.is_none() {
+        if let Some(error) = app.state.backup_error {
+            parts.push(card(
+                CardKind::Error,
+                "部分備份讀不到",
+                &words::describe(&error),
+                "可以選擇下方列出的檔案，或稍後重新讀取。",
+                Vec::new(),
+            ));
+        }
         parts.push(text(
             "請選擇要打開哪一份。沒選的不會刪除，會移進備份資料夾，之後還能再打開。",
         ));

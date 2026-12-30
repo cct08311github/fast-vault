@@ -103,6 +103,82 @@ fn an_edit_cut_off_by_locking_comes_back() {
 }
 
 #[test]
+fn quitting_waits_for_the_new_edit_even_when_an_older_retry_succeeded() {
+    use fast_vault::lanes::Done;
+
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "earlier edit");
+    disk.set_full(true);
+    s.lock();
+    assert!(!s.app.drafts_written);
+    disk.set_full(false);
+    s.unlock(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "later edit");
+
+    // The retry succeeded but its answer is still on the way.
+    s.now.ms += 10_000;
+    s.app.begin(s.now);
+    s.app.tick();
+    s.work();
+    assert!(matches!(
+        s.answers.front(),
+        Some((_, Done::DraftsWritten(true)))
+    ));
+    disk.set_full(true);
+    s.app.quit();
+    s.settle();
+    assert!(!s.app.drafts_written);
+    assert!(!s.wants.iter().any(|w| matches!(w, Want::Quit)));
+    s.sees("還不能結束");
+
+    disk.set_full(false);
+    s.pass(10);
+    assert!(s.wants.iter().any(|w| matches!(w, Want::Quit)));
+    let mut reopened = Stage::new(&disk);
+    reopened.unlock(ONE);
+    let session = reopened.app.session.as_ref().unwrap();
+    assert_eq!(session.drafts().count(), 2);
+    assert!(session.drafts().any(|(_, draft)| {
+        draft
+            .fields
+            .iter()
+            .any(|field| field.name == "Title" && field.value.as_str() == "later edit")
+    }));
+}
+
+#[test]
+fn a_late_failed_retry_respects_an_explicit_decision_to_discard() {
+    use fast_vault::lanes::Done;
+
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "unfinished");
+    disk.set_full(true);
+    s.app.quit();
+    s.settle();
+    s.sees("還不能結束");
+    s.now.ms += 10_000;
+    s.app.begin(s.now);
+    s.app.tick();
+    s.work();
+    assert!(matches!(
+        s.answers.front(),
+        Some((_, Done::DraftsWritten(false)))
+    ));
+    s.app.act(Act::DropDrafts);
+    assert!(!s.app.take_wants().iter().any(|w| matches!(w, Want::Quit)));
+    s.settle();
+    assert!(!s.app.drafts_written);
+    assert!(s.wants.iter().any(|w| matches!(w, Want::Quit)));
+}
+
+#[test]
 fn an_answer_that_comes_after_locking_opens_nothing() {
     let disk = FakeDisk::new();
     let mut s = Stage::new(&disk);
@@ -216,6 +292,33 @@ fn unread_newer_content_and_a_swapped_vault_are_not_passed_over() {
 }
 
 #[test]
+fn a_readable_pending_file_can_be_chosen_when_the_backups_are_busy() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    disk.set_busy(&layout().main(), true);
+    s.add("waiting", "user", SECRET);
+    drop(s);
+    disk.set_busy(&layout().main(), false);
+    disk.delete(&layout().main());
+    disk.delete(&layout().state());
+    for path in disk.files() {
+        if path.starts_with(layout().backups()) {
+            disk.set_closed(&path, true);
+        }
+    }
+
+    let mut s = Stage::new(&disk);
+    s.sees("部分備份讀不到");
+    s.sees("請選擇要打開哪一份");
+    s.click(Act::Pick(0));
+    s.unlock(ONE);
+    assert!(s.app.session.is_some(), "{}", s.words());
+    assert_eq!(s.app.lines.0.len(), 1);
+    assert!(disk.get(&layout().main()).is_some());
+}
+
+#[test]
 fn import_change_and_go_back() {
     let disk = FakeDisk::new();
     let mut s = Stage::new(&disk);
@@ -281,7 +384,7 @@ fn second_copy_mismatch_and_switch_to_an_offline_folder() {
     let files = vault_store::Files::new(&disk, active.clone());
     let count = files.sync_second(s.now.secs).unwrap();
     assert_eq!(count, 1);
-    let lane = matches!(second(&disk, active, s.now.secs), Done::Second(true));
+    let lane = matches!(second(&disk, active, s.now.secs), Done::Second(Some(_)));
     let before = s.app.state.second_ok;
     s.now.secs += 8;
     s.add("sample", "test-user", "test-only-b");
@@ -296,6 +399,74 @@ fn second_copy_mismatch_and_switch_to_an_offline_folder() {
     s.settle();
     assert!(s.app.second_failed);
     assert!(s.app.state.second_ok.is_none());
+}
+
+#[test]
+fn copying_only_older_backups_does_not_advance_the_success_time() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("original", "user", SECRET);
+    let dest = PathBuf::from("/second");
+    disk.put(&dest.join("marker"), b"test marker");
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, dest);
+    s.settle();
+    let before = s.app.state.second_ok;
+    assert!(before.is_some());
+
+    s.now.secs += 60;
+    disk.set_read_only(&layout().backups(), true);
+    s.add("latest", "user", SECRET);
+    assert!(s.app.state.backup_missing);
+    assert!(s.app.second_failed);
+    assert_eq!(s.app.state.second_ok, before);
+
+    disk.set_read_only(&layout().backups(), false);
+    s.now.secs += 60;
+    s.add("next", "user", SECRET);
+    assert!(!s.app.state.backup_missing);
+    assert!(!s.app.second_failed);
+    assert_eq!(s.app.state.second_ok, Some(s.now.secs));
+}
+
+#[test]
+fn a_late_backup_time_is_never_shown_for_a_different_destination() {
+    use fast_vault::lanes::Done;
+
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("sample", "user", SECRET);
+    let first = PathBuf::from("/online");
+    disk.put(&first.join("marker"), b"test marker");
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, first);
+    s.work();
+    while let Some((epoch, answer)) = s.answers.pop_front() {
+        s.app.done(epoch, answer);
+    }
+    // The first copy succeeded and the file lane recorded it. Hold the reply.
+    s.work();
+    let (epoch, recorded) = s.answers.pop_front().unwrap();
+    assert!(matches!(&recorded, Done::SecondRecorded(state) if state.second_ok.is_some()));
+    let other = PathBuf::from("/offline");
+    disk.set_offline(&other, true);
+    s.app.act(Act::PickSecond);
+    s.app.picked(Browse::Second, other.clone());
+    assert_eq!(s.app.settings.second.as_ref(), Some(&other));
+    s.app.done(epoch, recorded);
+    assert_eq!(s.app.state.second_ok, None);
+    s.settle();
+    assert!(s.app.second_failed);
+    assert_eq!(s.app.state.second_ok, None);
+
+    disk.set_offline(&other, false);
+    disk.put(&other.join("marker"), b"test marker");
+    s.now.secs += 60;
+    s.add("next", "user", SECRET);
+    assert!(!s.app.second_failed);
+    assert_eq!(s.app.state.second_ok, Some(s.now.secs));
 }
 
 #[test]

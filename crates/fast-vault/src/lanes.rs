@@ -21,6 +21,7 @@ use vault_store::backup::Removed;
 use vault_store::disk::Disk;
 use vault_store::files::Report;
 use vault_store::names::Layout;
+use vault_store::state::Version;
 use vault_store::{Files, Store};
 use zeroize::Zeroizing;
 
@@ -87,8 +88,8 @@ pub enum FileJob {
         with: Lent<(Session, Option<Zeroizing<String>>)>,
     },
     ForgetOld(Lent<(Session, Zeroizing<String>)>),
-    SecondLocation(Option<PathBuf>),
-    SecondDone,
+    SecondLocation(Option<PathBuf>, u64),
+    SecondDone(Version),
     Settings(Settings),
 }
 
@@ -130,10 +131,26 @@ pub enum Job {
 pub struct State {
     pub settled: bool,
     pub backup_missing: bool,
+    pub(crate) backup_error: Option<Error>,
     pub record_missing: bool,
     /// Windows does not let the main file be replaced.
     pub refused: bool,
     pub second_ok: Option<i64>,
+    pub(crate) second_generation: u64,
+}
+
+impl State {
+    /// Replies already in the window's queue can predate a destination
+    /// change. Keep their other file status, but never restore an old time.
+    pub(crate) fn update(&mut self, mut next: State) -> bool {
+        if next.second_generation != self.second_generation {
+            next.second_generation = self.second_generation;
+            next.second_ok = self.second_ok;
+        }
+        let changed = *self != next;
+        *self = next;
+        changed
+    }
 }
 
 /// Which copy it was, with the password.
@@ -156,7 +173,7 @@ pub enum Done {
     Drafts(Box<Session>, Result<Vec<OtherDraft>>),
     /// False while a draft is only in memory.
     DraftsWritten(bool),
-    Second(bool),
+    Second(Option<Version>),
     Settings(bool),
     /// Nothing if it could not be read or is too large.
     Read(Browse, PathBuf, Option<Zeroizing<Vec<u8>>>),
@@ -198,7 +215,10 @@ impl<'a> FileLane<'a> {
     pub fn run(&mut self, job: FileJob, now: i64) -> Option<Done> {
         match job {
             FileJob::Lock => self.desk.lock(),
-            FileJob::SecondLocation(second) => self.desk.set_second(second),
+            FileJob::SecondLocation(second, generation) => {
+                self.desk.set_second(second);
+                self.state.second_generation = generation;
+            }
             job => return Some(self.answer(job, now).unwrap_or(Done::Dropped)),
         }
         None
@@ -215,6 +235,7 @@ impl<'a> FileLane<'a> {
         Some(match job {
             FileJob::Look { without_unread } => {
                 let look = self.desk.look(without_unread);
+                self.state.backup_error = self.desk.backup_error();
                 Done::Looked(look.map(|l| (l, self.state())))
             }
             FileJob::Open { copies, pick, key } => {
@@ -289,13 +310,13 @@ impl<'a> FileLane<'a> {
                 drop(with);
                 Done::Forgot(leave.and_then(|l| self.desk.forget_old_periods(&l)))
             }
-            FileJob::Lock | FileJob::SecondLocation(_) => return None,
+            FileJob::Lock | FileJob::SecondLocation(..) => return None,
             FileJob::Settings(settings) => {
                 Done::Settings(settings.store(self.disk, &self.root).is_ok())
             }
-            FileJob::SecondDone => {
+            FileJob::SecondDone(verified) => {
                 // If this is not recorded, the older time stays on show.
-                let _ = self.desk.second_done(now);
+                let _ = self.desk.second_done(verified, now);
                 Done::SecondRecorded(self.state())
             }
         })
@@ -401,7 +422,7 @@ impl<'a> DraftLane<'a> {
 }
 
 pub fn second(disk: &dyn Disk, layout: Layout, now: i64) -> Done {
-    Done::Second(matches!(Files::new(disk, layout).sync_second(now), Ok(0)))
+    Done::Second(Files::new(disk, layout).sync_current_to_second(now))
 }
 
 pub fn outside(job: OutsideJob) -> Done {

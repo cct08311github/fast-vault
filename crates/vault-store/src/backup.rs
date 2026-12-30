@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::disk::DiskError;
 use crate::names::{self, BackupName, DAY, parse_backup};
+use crate::state::Version;
 use crate::{Error, Files, Hash, KeyId, MAX_FILE, hash};
 
 const LATEST: usize = 20;
@@ -383,5 +384,32 @@ impl Files<'_> {
             self.clean(&dir, &verified, now);
         }
         failure.map_or(Ok(differs), Err)
+    }
+
+    /// A complete transfer of older files is still useful when today's
+    /// local backup failed. Only certify the version actually present after
+    /// retention, and leave all reads of the second location on this lane.
+    pub fn sync_current_to_second(&self, now: i64) -> Option<Version> {
+        let second = self.layout.second.as_ref()?;
+        if self.sync_second(now).ok()? != 0 {
+            return None;
+        }
+        let state = self.state_on_disk().ok()??;
+        if state.pending.is_some() {
+            return None;
+        }
+        let current = state.current?;
+        let dir = second.join(self.layout.period(&state.current_key_id?).file_name()?);
+        self.list(&dir)
+            .ok()?
+            .iter()
+            .any(|item| {
+                !item.is_dir
+                    && parse_backup(&item.name).is_some_and(|b| b.revision == current.revision)
+                    && self
+                        .read(&dir.join(&item.name))
+                        .is_ok_and(|b| hash(&b) == current.hash)
+            })
+            .then_some(current)
     }
 }

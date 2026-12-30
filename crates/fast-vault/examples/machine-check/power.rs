@@ -18,7 +18,7 @@ use vault_store::files::Outcome as Saved;
 use vault_store::names::{Layout, parse_backup, parse_recovery};
 use vault_win::disk::WinDisk;
 
-use crate::checks::{boots, last_saved, positive, records};
+use crate::checks::{boots, last_saved, live_log, positive, records, test_task};
 use crate::driver::*;
 use crate::report::{Outcome, Report};
 use windows::Win32::UI::Shell::FOLDERID_ProgramFiles;
@@ -61,10 +61,21 @@ fn read_log(path: &Path) -> Result<String, String> {
     String::from_utf8(read_plain(path, 64 << 20)?).map_err(|_| "無法讀取完整紀錄".into())
 }
 
+fn status_log(path: &Path) -> Result<String, String> {
+    live_log(
+        || {
+            String::from_utf8(read_appending(path, 64 << 20)?)
+                .map_err(|_| "無法讀取完整紀錄".into())
+        },
+        || pause(100),
+    )
+}
+
 struct Places {
     dir: PathBuf,
     /// Where what was saved is noted, on another disk if there is one.
     acks: PathBuf,
+    ack_id: (u32, u64),
 }
 
 impl Places {
@@ -78,7 +89,8 @@ impl Places {
         std::path::absolute(dir).map_err(kind)
     }
 
-    fn of(args: &Args) -> Result<Self, String> {
+    /// Removing the local test task must also work with the other disk away.
+    fn local(args: &Args) -> Result<Self, String> {
         let dir = Self::dir(args)?;
         let id = directory_id(&hold_dir(&dir)?)?;
         let marker = read_log(&dir.join(MARKER))?;
@@ -87,16 +99,34 @@ impl Places {
             return Err("無法確認測試標記".into());
         };
         let acks = PathBuf::from(ack);
-        let aid = directory_id(&hold_dir(&acks)?)?;
+        let ack_id = (
+            ack_volume.parse().map_err(|_| "無法確認紀錄磁碟")?,
+            ack_index.parse().map_err(|_| "無法確認紀錄資料夾")?,
+        );
         if !acks.is_absolute()
             || volume.parse().ok() != Some(id.0)
             || index.parse().ok() != Some(id.1)
-            || ack_volume.parse().ok() != Some(aid.0)
-            || ack_index.parse().ok() != Some(aid.1)
+            || ack_id.0 == 0
+            || ack_id.1 == 0
+            || acks == dir && ack_id != id
         {
             return Err("無法確認測試資料夾".into());
         }
-        Ok(Self { dir, acks })
+        Ok(Self { dir, acks, ack_id })
+    }
+
+    fn check_acks(&self) -> Result<std::fs::File, String> {
+        let dir = hold_dir(&self.acks)?;
+        if directory_id(&dir)? != self.ack_id {
+            return Err("無法確認紀錄資料夾".into());
+        }
+        Ok(dir)
+    }
+
+    fn of(args: &Args) -> Result<Self, String> {
+        let places = Self::local(args)?;
+        places.check_acks()?;
+        Ok(places)
     }
 
     fn vault(&self) -> PathBuf {
@@ -407,26 +437,96 @@ fn create(args: &Args) -> Result<Places, String> {
     )?;
     append(&dir.join("target"), &target.to_string())?;
     std::fs::File::create_new(dir.join("results.log")).map_err(kind)?;
-    Ok(Places { dir, acks })
+    Ok(Places {
+        dir,
+        acks,
+        ack_id: aid,
+    })
 }
 
-fn remove(places: &Places) -> Result<(), String> {
-    if places.dir.join("installed").try_exists().map_err(kind)? {
-        if places.dir != managed()?
-            || read_log(&places.dir.join("installed"))? != format!("{TASK}\n")
-        {
-            return Err("無法確認開機工作".into());
+/// Read only the named task on this computer. Only a confirmed absence is
+/// equivalent to no task. Refuse an unrelated action, even under our name.
+fn registered_here(dir: &Path) -> Result<bool, String> {
+    use windows::Win32::Foundation::{E_INVALIDARG, ERROR_FILE_NOT_FOUND};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::Win32::System::TaskScheduler::{IExecAction, ITaskService, TaskScheduler};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::{BSTR, Interface};
+
+    // SAFETY: COM is initialized and balanced on this thread.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .map_err(win)?;
+    let query = || -> windows::core::Result<Option<(BSTR, BSTR)>> {
+        // SAFETY: COM is active. All interfaces stay in this closure and the
+        // output variables remain valid across the calls that fill them.
+        unsafe {
+            let service: ITaskService =
+                CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+            let empty = VARIANT::default();
+            service.Connect(&empty, &empty, &empty, &empty)?;
+            let root = service.GetFolder(&BSTR::from("\\"))?;
+            let task = match root.GetTask(&BSTR::from(TASK)) {
+                Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(None),
+                result => result?,
+            };
+            let actions = task.Definition()?.Actions()?;
+            let mut count = 0;
+            actions.Count(&mut count)?;
+            if count != 1 {
+                return Err(E_INVALIDARG.into());
+            }
+            let action: IExecAction = actions.get_Item(1)?.cast()?;
+            let (mut exe, mut args) = (BSTR::new(), BSTR::new());
+            action.Path(&mut exe)?;
+            action.Arguments(&mut args)?;
+            Ok(Some((exe, args)))
+        }
+    };
+    let result = query();
+    // SAFETY: the initialization above succeeded, including S_FALSE.
+    unsafe { CoUninitialize() };
+    let Some((exe, args)) = result.map_err(|_| "無法核對開機工作的內容")? else {
+        return Ok(false);
+    };
+    let exe = String::try_from(&exe).map_err(|_| "無法核對程式位置")?;
+    let args = String::try_from(&args).map_err(|_| "無法核對開機工作參數")?;
+    if !test_task(dir, &exe, &args) {
+        return Err("同名工作不屬於這次測試，保留現場".into());
+    }
+    Ok(true)
+}
+
+fn remove(args: &Args) -> Result<(), String> {
+    let local = hold_dir(&Places::dir(args)?)?;
+    let places = Places::local(args)?;
+    let marker = places.dir.join("installed");
+    let marked = marker.try_exists().map_err(kind)?;
+    let managed = places.dir == managed()?;
+    if marked && (!managed || read_log(&marker)? != format!("{TASK}\n")) {
+        return Err("無法確認開機工作標記，保留現場".into());
+    }
+    if managed && registered_here(&places.dir)? {
+        if !marked {
+            return Err("開機工作仍在，但缺少安裝標記。保留現場，請核對工作".into());
         }
         let _ = schtasks(&["/End", "/TN", TASK]);
-        if !schtasks(&["/Delete", "/TN", TASK, "/F"]) {
+        if !schtasks(&["/Delete", "/TN", TASK, "/F"]) || registered_here(&places.dir)? {
             return Err("無法移除開機工作，保留測試資料".into());
         }
-        std::fs::remove_file(places.dir.join("installed")).map_err(kind)?;
     }
     if places.acks != places.dir {
+        let ack_dir = places.check_acks().map_err(|_| {
+            "本機開機工作已移除或不存在。紀錄資料夾無法確認，保留資料，請接回原磁碟後再執行 power remove"
+        })?;
         std::fs::remove_file(places.acks()).map_err(kind)?;
+        drop(ack_dir);
         std::fs::remove_dir(&places.acks).map_err(kind)?;
     }
+    drop(local);
     std::fs::remove_dir_all(&places.dir).map_err(kind)
 }
 
@@ -437,8 +537,10 @@ fn status(args: &Args, places: &Places) -> Result<i32, String> {
         report.check(Outcome::Fail, "斷電測試已停止", "保留現場核對");
         return report.finish(&args.out()?);
     }
-    let text = read_log(&places.results())?;
-    let last = places.last_saved()?;
+    // A successful boot is logged after its save. Read in reverse order so
+    // a boot that just finished cannot outrun the count being checked.
+    let text = status_log(&places.results())?;
+    let last = last_saved(&status_log(&places.acks())?)?;
     let history = boots(&text, last)?;
     let target = places.target()?;
     let cuts = history.cuts;
@@ -486,6 +588,9 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
             if Places::dir(args)? != managed()? || !elevated() {
                 return Err("開機工作必須由管理員安裝在指定的 Program Files 測試資料夾".into());
             }
+            if registered_here(&managed()?)? {
+                return Err("開機工作已經存在，請先確認先前的測試".into());
+            }
             let places = create(args)?;
             let _dir = hold_dir(&places.dir)?;
             let exe = places.dir.join("machine-check.exe");
@@ -498,12 +603,16 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
                     exe.display(),
                     places.dir.display()
                 );
+                // Record ownership before registration. A failed marker write
+                // must never leave an untracked task. Removal also checks the
+                // live action, so an interrupted registration is safe to retry.
+                append(&places.dir.join("installed"), TASK)?;
                 let made = schtasks(&[
                     "/Create", "/TN", TASK, "/TR", &run, "/SC", "ONSTART", "/RU", "SYSTEM",
                 ]);
                 // The task keeps the default time limit of three days; each boot starts it anew.
                 match made {
-                    true => append(&places.dir.join("installed"), TASK),
+                    true => Ok(()),
                     false => Err("建不了開機排程，請以系統管理員執行".into()),
                 }
             });
@@ -532,9 +641,45 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
         }
         "status" => status(args, &Places::of(args)?),
         _ => {
-            remove(&Places::of(args)?)?;
-            println!("已移除開機工作與測試資料。");
+            remove(args)?;
+            println!("已完成本輪測試清理。");
             Ok(0)
         }
     }
+}
+
+#[test]
+fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
+    // Use fresh sibling directories only. No task is created or queried.
+    let root = std::env::current_exe()
+        .unwrap()
+        .with_file_name(made_up("power-test"));
+    std::fs::create_dir(&root).unwrap();
+    let dir = root.join("local");
+    let other = root.join("other");
+    let args = Args::parse(
+        [
+            "power",
+            "init",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--ack-dir",
+            other.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    )
+    .unwrap();
+    let places = create(&args).unwrap();
+    assert!(Places::of(&args).is_ok());
+    let moved = other.join("away");
+    std::fs::rename(&places.acks, &moved).unwrap();
+    assert!(Places::of(&args).is_err());
+    assert_eq!(Places::local(&args).unwrap().dir, dir);
+    std::fs::create_dir(&places.acks).unwrap();
+    assert!(Places::local(&args).unwrap().check_acks().is_err());
+    std::fs::remove_dir(&places.acks).unwrap();
+    std::fs::rename(moved, &places.acks).unwrap();
+    assert!(Places::of(&args).is_ok());
+    std::fs::remove_dir_all(root).unwrap();
 }

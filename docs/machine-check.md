@@ -30,6 +30,8 @@
 
 第二位置經由正式程式的 `settings.txt`（`second=`）指定，走的就是使用者的路徑。`--dir` 要是已存在的空資料夾。工具在裡面建立本輪專用子資料夾，接回後核對磁碟、資料夾識別碼及標記，再比對所有備份與復原檔。核對失敗時保留第二位置的檔案供檢查。沒給 `--detach`、`--attach` 時，程式會停下來等人拿走或接回，再按 Enter。程式在存檔後才複製，所以接回後是在下一次存檔補齊。
 
+每次存檔後最多等 60 秒。兩邊清單都能讀取，檔案仍有缺漏或內容不一致就記為 FAIL。若無法確認資料夾或讀取清單，記為「未驗證」。`--sabotage` 只改記憶體中的比對清單，會在第一次比對回報 FAIL 並保留現場。
+
 **exFAT**（系統管理員）。把下面五行存成 `make.txt`，執行 `diskpart /s make.txt`（`X` 換成沒用到的代號）：
 
 ```
@@ -58,8 +60,8 @@ machine-check second --dir X:\copy --detach "diskpart /s detach.txt" --attach "d
 1. `machine-check power install [--target 20]`：建立測試保險箱與以 SYSTEM 執行的開機工作 `FastVaultPowerCheck`，檔案放在 `%ProgramFiles%\FastVaultCheck`。安裝只接受此位置。指定 `--ack-dir` 時，工具在該處建立專用子資料夾存放本輪成功紀錄。
 2. 正常重新開機一次，存檔迴圈開始。這次只建立基準，從下一次開機起才計入斷電次數。
 3. 反覆：開機後等 3 分鐘以上，在控制端執行 `az vm stop --skip-shutdown -g <群組> -n <虛擬機>`，再 `az vm start -g <群組> -n <虛擬機>`。
-4. `machine-check power status`：沒有任何失敗，且「非正常關機後通過」達到目標次數（預設 20）才是 PASS。
-5. `machine-check power remove`：刪除排程與資料夾。
+4. 存檔期間可執行 `machine-check power status`。沒有任何失敗，且「非正常關機後通過」達到目標次數（預設 20）才是 PASS。若重讀後紀錄仍不完整，保留現場，不計為通過。
+5. 執行 `machine-check power remove` 清理。工具會核對本機資料夾、標記及開機工作的程式與參數，再移除本輪工作。同名工作無法確認時會停止。若外接紀錄碟離線，本機工作可先移除，資料仍會保留。接回原磁碟後再次執行相同指令完成清理。
 
 每次開機先確認保險箱打得開、最後回報存好的內容在、沒有多餘的檔，才繼續存檔。失敗後停止存檔，保留現場。
 

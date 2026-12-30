@@ -139,6 +139,8 @@ pub struct Desk<'a> {
     without_unread: bool,
     /// Windows does not let the main file be replaced.
     refused: bool,
+    /// A startup choice is possible, but not all backups could be listed.
+    backup_error: Option<Error>,
 }
 
 impl<'a> Desk<'a> {
@@ -147,6 +149,7 @@ impl<'a> Desk<'a> {
             store,
             without_unread: false,
             refused: false,
+            backup_error: None,
         }
     }
 
@@ -160,6 +163,7 @@ impl<'a> Desk<'a> {
     /// file can be read or the user goes on without.
     pub fn look(&mut self, without_unread: bool) -> Result<Look> {
         self.without_unread = without_unread;
+        self.backup_error = None;
         if !self.store.read_state() && !without_unread {
             return Err(Error::Unread);
         }
@@ -186,7 +190,16 @@ impl<'a> Desk<'a> {
             Action::Ask => Look::Choose(main.into_iter().chain(pending).collect()),
             Action::ChooseReplacement => {
                 let mut all = pending;
-                all.extend(self.backups()?);
+                let (backups, error) = self.list_backups();
+                all.extend(backups);
+                if let Some(error) = error {
+                    // Never send the user to first run on a read error, but
+                    // another location must not hide an openable waiting file.
+                    if !all.iter().any(|copy| copy.head.is_ok()) {
+                        return Err(error);
+                    }
+                    self.backup_error = Some(error);
+                }
                 if all.is_empty() && start.main == MainFile::Missing && start.pending.is_empty() {
                     Look::New
                 } else {
@@ -242,9 +255,23 @@ impl<'a> Desk<'a> {
         Ok(Arc::new(Locked::parse(&bytes)?))
     }
 
-    /// All readable backups, newest first, from both locations. An error only
-    /// if neither can be read.
+    /// Why the last startup choice could not include every backup.
+    pub fn backup_error(&self) -> Option<Error> {
+        self.backup_error
+    }
+
+    /// All readable backups, newest first, from both locations.
     pub fn backups(&self) -> Result<Vec<Copy>> {
+        let (found, unreadable) = self.list_backups();
+        if found.is_empty()
+            && let Some(e) = unreadable
+        {
+            return Err(e);
+        }
+        Ok(found)
+    }
+
+    fn list_backups(&self) -> (Vec<Copy>, Option<Error>) {
         let layout = &self.store.layout;
         let mut found: Vec<Copy> = Vec::new();
         let mut unreadable = None;
@@ -272,15 +299,8 @@ impl<'a> Desk<'a> {
                 }
             }
         }
-        // An empty result allows the first-run screen. Only offer that
-        // when the locations were actually readable.
-        if found.is_empty()
-            && let Some(e) = unreadable
-        {
-            return Err(e);
-        }
         found.sort_by_key(|c| std::cmp::Reverse((c.saved_at, c.revision)));
-        Ok(found)
+        (found, unreadable)
     }
 
     /// Opens one copy; nothing on disk changes yet. What the state file knows
@@ -465,8 +485,11 @@ impl<'a> Desk<'a> {
         Ok(self.store.mark_damaged(now)?)
     }
 
-    /// `Files::sync_second` has just succeeded.
-    pub fn second_done(&mut self, now: i64) -> Result<()> {
+    /// A save may have overtaken the check on the second location.
+    pub fn second_done(&mut self, verified: Version, now: i64) -> Result<()> {
+        if !self.settled() || self.store.state().and_then(|s| s.current) != Some(verified) {
+            return Err(Error::NotInPlace);
+        }
         Ok(self.store.record_second_ok(now)?)
     }
 

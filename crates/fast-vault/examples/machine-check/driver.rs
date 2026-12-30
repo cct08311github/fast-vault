@@ -189,10 +189,25 @@ pub fn directory_id(dir: &File) -> Result<(u32, u64), String> {
 }
 
 pub fn read_plain(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    read_checked(path, limit, false)
+}
+
+/// Status can be requested while a log is being appended to. Read only
+/// the prefix present when this handle was opened, without denying writes.
+pub fn read_appending(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    read_checked(path, limit, true)
+}
+
+fn read_checked(path: &Path, limit: u64, appending: bool) -> Result<Vec<u8>, String> {
+    let share = if appending {
+        FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0
+    } else {
+        FILE_SHARE_READ.0
+    };
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .share_mode(FILE_SHARE_READ.0)
+        .share_mode(share)
         .open(path)
         .map_err(|e| e.kind().to_string())?;
     let info = file.metadata().map_err(|e| e.kind().to_string())?;
@@ -203,13 +218,38 @@ pub fn read_plain(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
         return Err("不能核對測試檔".into());
     }
     let mut bytes = Vec::new();
-    file.take(limit + 1)
+    let size = if appending {
+        info.len()
+    } else {
+        limit.saturating_add(1)
+    };
+    file.take(size)
         .read_to_end(&mut bytes)
         .map_err(|e| e.kind().to_string())?;
     if bytes.len() as u64 != info.len() {
         return Err("讀取期間檔案已變動".into());
     }
     Ok(bytes)
+}
+
+#[test]
+fn a_status_reader_coexists_with_a_writer_and_still_checks_the_limit() {
+    let path = std::env::current_exe()
+        .unwrap()
+        .with_file_name(made_up("log-test"));
+    let mut writer = OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writer.write_all(b"0\n").unwrap();
+    assert!(read_plain(&path, 16).is_err());
+    assert_eq!(read_appending(&path, 16).unwrap(), b"0\n");
+    writer.write_all(b"1\n").unwrap();
+    assert!(read_appending(&path, 3).is_err());
+    assert_eq!(read_appending(&path, 4).unwrap(), b"0\n1\n");
+    drop(writer);
+    std::fs::remove_file(path).unwrap();
 }
 
 pub fn checked_hash(path: &Path) -> Result<[u8; 32], String> {

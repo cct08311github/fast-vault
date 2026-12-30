@@ -1,5 +1,34 @@
 //! Decisions that can be checked without operating the computer.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// A name by itself cannot identify the test task. Both the single action
+/// and its arguments must still point at the installation being removed.
+pub fn test_task(dir: &Path, executable: &str, arguments: &str) -> bool {
+    let expected = dir.join("machine-check.exe");
+    let (Some(expected), Some(dir)) = (expected.to_str(), dir.to_str()) else {
+        return false;
+    };
+    (executable == expected || executable == format!("\"{expected}\""))
+        && arguments == format!("power loop --dir \"{dir}\"")
+}
+
+pub type Files = BTreeMap<PathBuf, [u8; 32]>;
+
+/// A readable mismatch is a failed check. Only an unreadable comparison
+/// leaves the result unknown. Exercise the same decision for --sabotage.
+pub fn matched_copies(
+    comparison: Result<(Files, Files), String>,
+    sabotage: bool,
+) -> Result<Option<Files>, String> {
+    let (mine, mut theirs) = comparison?;
+    if sabotage && mine == theirs {
+        theirs.pop_first();
+    }
+    Ok((mine == theirs).then_some(mine))
+}
+
 pub fn lock_delay(event: Option<u64>, locked: Option<u64>) -> Option<u64> {
     locked?.checked_sub(event?)
 }
@@ -24,6 +53,24 @@ pub fn records(text: &str) -> Result<Vec<&str>, String> {
         return Err("紀錄最後一行沒有寫完，保留現場".into());
     }
     Ok(text.lines().collect())
+}
+
+/// Re-read a live log once if the snapshot ended in the middle of a write.
+/// Never drop an incomplete row, even when the preceding rows would pass.
+pub fn live_log(
+    mut read: impl FnMut() -> Result<String, String>,
+    wait: impl FnOnce(),
+) -> Result<String, String> {
+    let mut text = read()?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        wait();
+        let next = read()?;
+        if !next.starts_with(&text) || !next.ends_with('\n') {
+            return Err("紀錄尚未寫完或已變動，請保留現場核對".into());
+        }
+        text = next;
+    }
+    Ok(text)
 }
 
 pub fn last_saved(text: &str) -> Result<u64, String> {
@@ -109,6 +156,46 @@ pub fn boots(text: &str, last: u64) -> Result<Boots, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_test_task_must_point_at_this_copy_only() {
+        let dir = Path::new("test folder");
+        let exe = dir.join("machine-check.exe");
+        let exe = exe.to_str().unwrap();
+        let args = "power loop --dir \"test folder\"";
+        assert!(test_task(dir, exe, args));
+        assert!(test_task(dir, &format!("\"{exe}\""), args));
+        assert!(!test_task(dir, "other.exe", args));
+        assert!(!test_task(dir, exe, "power loop --dir \"other\""));
+        assert!(!test_task(dir, exe, &format!("{args} --other")));
+    }
+
+    #[test]
+    fn a_readable_mismatch_is_decisive() {
+        let mine = Files::from([("backup".into(), [1; 32])]);
+        let same = Ok((mine.clone(), mine.clone()));
+        assert_eq!(matched_copies(same.clone(), false), Ok(Some(mine.clone())));
+        assert_eq!(matched_copies(same, true), Ok(None));
+        let changed = Files::from([("backup".into(), [2; 32])]);
+        assert_eq!(matched_copies(Ok((mine.clone(), changed)), false), Ok(None));
+        assert_eq!(matched_copies(Ok((mine, Files::new())), false), Ok(None));
+        assert!(matched_copies(Err("讀取失敗".into()), false).is_err());
+    }
+
+    #[test]
+    fn a_live_log_must_include_every_complete_record() {
+        let read = |next: &str| {
+            let mut lines = ["0\n1", next].into_iter();
+            live_log(|| Ok(lines.next().unwrap().to_string()), || {})
+        };
+        assert_eq!(read("0\n1\n2\n").unwrap(), "0\n1\n2\n");
+        assert!(read("0\n1").is_err());
+        assert!(read("0\n").is_err());
+        assert!(read("0\n2\n").is_err());
+        assert!(last_saved(&read("0\n1\n5\n").unwrap()).is_err());
+        assert!(live_log(|| Err("無法讀取".into()), || panic!()).is_err());
+        assert_eq!(live_log(|| Ok("0\n".into()), || panic!()).unwrap(), "0\n");
+    }
 
     #[test]
     fn evidence_must_follow_event() {

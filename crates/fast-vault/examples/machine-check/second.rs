@@ -2,7 +2,7 @@
 //! a save, and what was missed while it was away is copied later. The folder
 //! is given through the settings file the program reads.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,11 +12,11 @@ use vault_store::names::{parse_backup, parse_recovery};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
 use windows::core::HSTRING;
 
+use crate::checks::{Files, matched_copies};
 use crate::driver::*;
 use crate::report::{Outcome, Report};
 
 const MARKER: &str = "machine-check.marker";
-type Files = BTreeMap<PathBuf, [u8; 32]>;
 
 fn disk(e: std::io::Error) -> String {
     format!("讀寫測試資料夾失敗（{}）", e.kind())
@@ -111,17 +111,13 @@ impl Second {
         Ok((mine, theirs))
     }
 
-    fn synced(&self, local: &Path) -> Result<Files, String> {
+    fn synced(&self, local: &Path, sabotage: bool) -> Result<Option<Files>, String> {
         let mut result = Err("尚未核對".into());
         wait(60, || {
             result = self.compare(local);
             matches!(&result, Ok((mine, theirs)) if mine == theirs)
         });
-        let (mine, theirs) = result?;
-        if mine != theirs {
-            return Err("副本不完整或與本機不一致".into());
-        }
-        Ok(mine)
+        matched_copies(result, sabotage)
     }
 
     fn clean(&self, local: &Path, expected: &Files) -> Result<(), String> {
@@ -207,7 +203,7 @@ pub fn run(args: &Args) -> Result<i32, String> {
     report.fact("第二位置", filesystem(&dir));
     let trial = new_vault(&exe)?;
     let second = Second::create(&dir)?;
-    let result = (|| {
+    let result: Result<(), String> = (|| {
         let path = second.dir.to_str().ok_or("資料夾名稱無法寫進設定檔")?;
         if path.contains(['\r', '\n']) {
             return Err("資料夾名稱無法寫進設定檔".into());
@@ -218,7 +214,10 @@ pub fn run(args: &Args) -> Result<i32, String> {
         let local = trial.root.join("backups");
         let expected = steps(args, &mut report, &trial, &second, &local);
         trial.app.close()?;
-        second.clean(&local, &expected?)
+        if let Some(expected) = expected? {
+            second.clean(&local, &expected)?;
+        }
+        Ok(())
     })();
     if let Err(why) = result {
         report.check(
@@ -236,19 +235,21 @@ fn steps(
     trial: &Trial,
     second: &Second,
     local: &Path,
-) -> Result<Files, String> {
+) -> Result<Option<Files>, String> {
     trial
         .app
         .key(windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE)?;
     trial.add(&Entry::made_up())?;
-    let before = second.synced(local)?;
-    // Inject a mismatched reference without writing over any file on the disk.
-    let mut reference = before.clone();
-    if args.sabotage {
-        reference.pop_first();
-    }
+    let Some(before) = second.synced(local, args.sabotage)? else {
+        report.check(
+            Outcome::Fail,
+            "存檔後逐位元組相同",
+            "副本不完整或內容不同，保留現場",
+        );
+        return Ok(None);
+    };
     report.check(
-        Outcome::of(reference == before),
+        Outcome::Pass,
         "存檔後逐位元組相同",
         format!("共 {} 個檔", before.len()),
     );
@@ -278,18 +279,30 @@ fn steps(
             .iter()
             .all(|(key, value)| mine.get(key) == Some(value))
     {
-        return Err("接回的內容與取走前不符".into());
+        report.check(
+            Outcome::Fail,
+            "接回的內容與取走前相同",
+            "內容不同，保留現場",
+        );
+        return Ok(None);
     }
     let behind = mine.len() - before.len();
     if behind == 0 {
         return Err("沒有可核對的離線備份".into());
     }
     trial.add(&Entry::made_up())?;
-    let expected = second.synced(local)?;
+    let Some(expected) = second.synced(local, false)? else {
+        report.check(
+            Outcome::Fail,
+            "接回後下一次存檔補齊",
+            "副本不完整或內容不同，保留現場",
+        );
+        return Ok(None);
+    };
     report.check(
         Outcome::Pass,
         "接回後下一次存檔補齊",
         format!("接回時缺 {behind} 個，之後 {} 個檔相同", expected.len()),
     );
-    Ok(expected)
+    Ok(Some(expected))
 }

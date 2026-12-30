@@ -101,6 +101,21 @@ fn a_view_or_stale_revision_cannot_start_a_save() {
 }
 
 #[test]
+fn second_location_confirmation_must_match_the_current_vault() {
+    let d = disk();
+    let (mut desk, mut session, id) = start(&d);
+    let verified = desk.files().sync_current_to_second(NOW).unwrap();
+    desk.second_done(verified, NOW).unwrap();
+    let changed = with_password(&session, &id, "x2");
+    saved(&mut desk, &mut session, &changed);
+    assert_eq!(desk.second_done(verified, NOW + 1), Err(Error::NotInPlace));
+    assert_eq!(desk.second_ok(), Some(NOW));
+    let latest = desk.files().sync_current_to_second(NOW + 2).unwrap();
+    desk.second_done(latest, NOW + 2).unwrap();
+    assert_eq!(desk.second_ok(), Some(NOW + 2));
+}
+
+#[test]
 fn unreadable_backup_is_not_an_empty_vault() {
     let d = disk();
     let s = Store::new(&d, layout());
