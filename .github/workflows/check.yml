@@ -63,6 +63,8 @@ jobs:
           persist-credentials: false
       # What goes into the zip has to name all that is linked into the program.
       - if: env.RELEASE == 'true'
+        run: python tools/test_licenses.py
+      - if: env.RELEASE == 'true'
         run: python tools/licenses.py --check
       - if: env.RELEASE == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings

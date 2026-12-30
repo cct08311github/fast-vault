@@ -50,22 +50,34 @@ def cargo(*args):
     ).stdout
 
 
-def linked():
-    """Names and versions of the normal dependencies, without procedural macros.
+def dependency_tree(edges):
+    """Names and versions for the requested dependency kinds.
 
     `cargo tree` and not the graph of `cargo metadata`, which also has what only
     the features asked for by tests bring in.
     """
     tree = cargo(
         "tree", "--package", PACKAGE, "--target", TARGET,
-        "--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}",
+        "--edges", edges, "--prefix", "none", "--format", "{p}",
     )
     found = set()
     for line in tree.splitlines():
         words = line.split()
         if words:
             found.add((words[0], words[1].removeprefix("v")))
+    if not any(name == PACKAGE for name, _ in found):
+        sys.exit(f"cargo tree did not include {PACKAGE}")
     return found
+
+
+def linked():
+    """Check the entire release build, but list only what is linked into the program."""
+    # The exception in deny.toml is for tests only, never even a build script or macro.
+    build = dependency_tree("normal,build")
+    test_only = sorted({name for name, _ in build} & {"chrono", "keepass"})
+    if test_only:
+        sys.exit("test-only dependencies in the release build: " + ", ".join(test_only))
+    return dependency_tree("normal,no-proc-macro")
 
 
 def packages():

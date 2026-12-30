@@ -32,6 +32,8 @@ gh attestation verify FastVault-<版本>-win-x64.zip --repo cct08311github/fast-
 cargo fmt --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --no-fail-fast
+python tools/test_licenses.py
+python tools/licenses.py --check
 # 在 Linux 或 Mac 上檢查 Windows 的程式碼
 cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 # 在 Linux 用 Wine 跑視窗測試
@@ -39,6 +41,10 @@ scripts/wine-test.sh
 ```
 
 正式建置與 Windows 檢查由 `.github/workflows/check.yml` 執行。改了依賴後要重新產生授權清單：`python tools/licenses.py`。
+
+`keepass` 與它所需的 `chrono` 只供測試對照。產生或核對授權清單時也會檢查 Windows 正式建置的相依套件，包含建置工具與程序巨集。若其中出現這兩個套件的任何一個，檢查就會失敗。
+
+`deny.toml` 使用 [cargo-deny 0.21.0 起支援的 `ignore.allow`](https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html#allow)，把單項例外限定在指定版本的 `keepass`。更新 `keepass` 時須重查並移除不再需要的例外。
 
 ## 發佈新版
 
