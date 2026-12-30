@@ -74,10 +74,11 @@ pub fn parts(app: &App) -> Vec<Part> {
             Screen::Gate {
                 candidate: Some(c),
                 copies,
+                pick,
                 ..
             },
             _,
-        ) => confirm(app, c, copies),
+        ) => confirm(app, c, copies, pick.is_some()),
         (
             Screen::Gate {
                 copies,
@@ -360,8 +361,8 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
     parts
 }
 
-/// Opening this copy leaves something newer behind, so the user decides.
-fn confirm(app: &App, c: &Candidate, copies: &[Copy]) -> Vec<Part> {
+/// Only an automatic search tries copies in order of freshness.
+fn confirm(app: &App, c: &Candidate, copies: &[Copy], picked: bool) -> Vec<Part> {
     let mut parts = vec![title("要用這一份嗎？")];
     if let Some(copy) = copies.get(c.at) {
         let (what, detail) = named(app, copy);
@@ -383,6 +384,10 @@ fn confirm(app: &App, c: &Candidate, copies: &[Copy]) -> Vec<Part> {
             &words::describe(&error),
             "建議先返回，確認較新的檔案。改用這一份會看不到之後的修改。",
             Vec::new(),
+        ));
+    } else if picked && c.opened.place != Place::Backup {
+        parts.push(dim(
+            "請確認選取的檔案。使用這一份時，其他未選取的內容會移進備份資料夾。",
         ));
     } else if c.at > 0 && c.opened.place != Place::Backup {
         parts.push(card(

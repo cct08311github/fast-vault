@@ -319,6 +319,31 @@ fn an_older_copy_requires_confirmation_when_a_newer_one_cannot_be_read() {
 }
 
 #[test]
+fn picking_a_waiting_file_by_hand_does_not_imply_it_is_older() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.lock();
+    let Screen::Gate { copies, choose, .. } = &mut s.app.screen else {
+        panic!("locked")
+    };
+    let copies = std::sync::Arc::make_mut(copies);
+    let mut pending = copies[0].clone();
+    pending.place = vault_flow::Place::Pending;
+    pending.revision = Some(2);
+    copies.push(pending);
+    *choose = true;
+    s.app.open();
+    s.place();
+    s.click(Act::Pick(1));
+    s.unlock(ONE);
+    s.sees("請確認選取的檔案");
+    assert!(!s.words().contains("用舊的這份"));
+    assert!(!s.words().contains("有較新的副本"));
+    assert!(s.app.session.is_none());
+}
+
+#[test]
 fn a_readable_pending_file_can_be_chosen_when_the_backups_are_busy() {
     let disk = FakeDisk::new();
     let mut s = Stage::new(&disk);

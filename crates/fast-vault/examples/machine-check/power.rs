@@ -125,12 +125,6 @@ impl Places {
         Ok(dir)
     }
 
-    fn of(args: &Args) -> Result<Self, String> {
-        let places = Self::local(args, MARKER)?;
-        places.check_acks()?;
-        Ok(places)
-    }
-
     fn vault(&self) -> PathBuf {
         self.dir.join("vault")
     }
@@ -696,7 +690,8 @@ fn remove(args: &Args) -> Result<(), String> {
     clean_files(&places, local, resuming)
 }
 
-fn status(args: &Args, places: &Places) -> Result<i32, String> {
+fn status(args: &Args) -> Result<i32, String> {
+    let places = Places::local(args, MARKER)?;
     let mut report = Report::new("power");
     let stopped = places.dir.join("stopped");
     if stopped.try_exists().map_err(kind)? {
@@ -708,6 +703,9 @@ fn status(args: &Args, places: &Places) -> Result<i32, String> {
         report.check(outcome, "斷電測試已停止", stop.record());
         return report.finish(&args.out()?);
     }
+    // A stop reason is local, including when the other disk went away.
+    // Only the normal check needs the original acknowledgement folder.
+    let _acks = places.check_acks()?;
     // A successful boot is logged after its save. Read in reverse order so
     // a boot that just finished cannot outrun the count being checked.
     let text = status_log(&places.results())?;
@@ -792,11 +790,12 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
             Ok(0)
         }
         "loop" => {
-            let places = Places::of(args)?;
+            let places = Places::local(args, MARKER)?;
             let stopped = places.dir.join("stopped");
             if stopped.try_exists().map_err(kind)? {
                 return Ok(Stop::load(&stopped).exit());
             }
+            let _acks = places.check_acks()?;
             match verify_and_save(args, &places) {
                 Ok(()) => Ok(0),
                 Err(why) => {
@@ -807,7 +806,7 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
                 }
             }
         }
-        "status" => status(args, &Places::of(args)?),
+        "status" => status(args),
         _ => {
             remove(args)?;
             println!("已完成本輪測試清理。");
@@ -825,6 +824,7 @@ fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
     std::fs::create_dir(&root).unwrap();
     let dir = root.join("local");
     let other = root.join("other");
+    let out = root.join("out");
     let args = Args::parse(
         [
             "power",
@@ -833,22 +833,37 @@ fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
             dir.to_str().unwrap(),
             "--ack-dir",
             other.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
         ]
         .into_iter()
         .map(str::to_owned),
     )
     .unwrap();
     let places = create(&args).unwrap();
-    assert!(Places::of(&args).is_ok());
+    let check = || Places::local(&args, MARKER)?.check_acks();
+    assert!(check().is_ok());
     let moved = other.join("away");
     std::fs::rename(&places.acks, &moved).unwrap();
-    assert!(Places::of(&args).is_err());
+    assert!(check().is_err());
     assert_eq!(Places::local(&args, MARKER).unwrap().dir, dir);
+    assert!(status(&args).is_err());
+    for (reason, code) in [(Stop::ACK, UNVERIFIED), (Stop::COUNT, 1)] {
+        let stopped = dir.join("stopped");
+        append(&stopped, reason.record()).unwrap();
+        assert_eq!(status(&args).unwrap(), code);
+        assert!(std::fs::read_dir(&out).unwrap().any(|item| {
+            read_log(&item.unwrap().path())
+                .unwrap()
+                .contains(reason.record())
+        }));
+        std::fs::remove_file(stopped).unwrap();
+    }
     std::fs::create_dir(&places.acks).unwrap();
     assert!(Places::local(&args, MARKER).unwrap().check_acks().is_err());
     std::fs::remove_dir(&places.acks).unwrap();
     std::fs::rename(moved, &places.acks).unwrap();
-    assert!(Places::of(&args).is_ok());
+    assert!(check().is_ok());
     let clean = |resuming| {
         let marker = if resuming { REMOVING } else { MARKER };
         clean_files(&Places::local(&args, marker)?, hold_dir(&dir)?, resuming)
@@ -859,7 +874,7 @@ fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
     append(&places.acks(), "0").unwrap();
     assert!(clean(false).is_err());
     assert!(!places.acks().exists());
-    assert!(Places::of(&args).is_err());
+    assert!(check().is_err());
     assert_eq!(std::fs::read(&other_file).unwrap(), b"keep");
     assert!(clean(true).is_err());
     assert_eq!(std::fs::read(&other_file).unwrap(), b"keep");
@@ -930,7 +945,7 @@ fn incomplete_evidence_stops_before_opening_and_never_reports_a_vault_failure() 
         assert_eq!(read_log(&places.results()).unwrap(), results);
         std::fs::write(&stopped, format!("{}\n", reason.record())).unwrap();
         assert_eq!(Stop::load(&stopped), reason);
-        assert_eq!(status(&args, &places).unwrap(), UNVERIFIED);
+        assert_eq!(status(&args).unwrap(), UNVERIFIED);
     }
     for reason in [
         Stop::PRIOR,
@@ -941,16 +956,16 @@ fn incomplete_evidence_stops_before_opening_and_never_reports_a_vault_failure() 
     ] {
         std::fs::write(&stopped, format!("{}\n", reason.record())).unwrap();
         assert_eq!(Stop::load(&stopped), reason);
-        assert_eq!(status(&args, &places).unwrap(), 1);
+        assert_eq!(status(&args).unwrap(), 1);
     }
     std::fs::write(&stopped, "FAIL unexpected\n").unwrap();
     assert_eq!(Stop::load(&stopped), Stop::MARK);
-    assert_eq!(status(&args, &places).unwrap(), UNVERIFIED);
+    assert_eq!(status(&args).unwrap(), UNVERIFIED);
     let unrelated = dir.join("keep");
     std::fs::write(&unrelated, b"not ours").unwrap();
     assert!(clean_files(&places, hold_dir(&dir).unwrap(), false).is_err());
     assert_eq!(std::fs::read(&unrelated).unwrap(), b"not ours");
-    assert!(Places::of(&args).is_ok());
+    assert!(Places::local(&args, MARKER).unwrap().check_acks().is_ok());
     std::fs::remove_file(unrelated).unwrap();
     clean_files(&places, hold_dir(&dir).unwrap(), false).unwrap();
     assert!(!dir.exists());
