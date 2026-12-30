@@ -186,10 +186,25 @@ impl WinDisk {
                 self.make_dir(parent)?;
             }
         }
-        match Self::create_private_dir(path) {
+        Self::make_child(path, true)
+    }
+
+    fn make_child(path: &Path, private: bool) -> io::Result<()> {
+        let made = if private {
+            Self::create_private_dir(path)
+        } else {
+            fs::create_dir(path)
+        };
+        match made {
             Err(e) if is(&e, &[ERROR_ALREADY_EXISTS]) => {
-                let about = fs::symlink_metadata(path)?;
-                no_link(&about)?;
+                let about = if private {
+                    let info = fs::symlink_metadata(path)?;
+                    no_link(&info)?;
+                    info
+                } else {
+                    // Cloud-backed folders may carry a reparse tag.
+                    fs::metadata(path)?
+                };
                 match about.is_dir() {
                     true => Ok(()),
                     false => Err(e),
@@ -235,7 +250,12 @@ impl Disk for WinDisk {
         // Check that file last and release it immediately before the move.
         // This is not an atomic comparison against an outside rename.
         let checked = |path: &Path, wanted: Option<vault_store::Hash>| {
-            let (file, bytes) = self.read_held(path, vault_store::MAX_FILE)?;
+            let (file, bytes) =
+                self.read_held(path, vault_store::MAX_FILE)
+                    .map_err(|e| match e {
+                        DiskError::TooLarge => DiskError::AlreadyExists,
+                        _ => e,
+                    })?;
             if Some(vault_store::hash(&bytes)) != wanted {
                 return Err(DiskError::AlreadyExists);
             }
@@ -309,6 +329,10 @@ impl Disk for WinDisk {
 
     fn create_dir(&self, path: &Path) -> Result<(), DiskError> {
         self.make_dir(path).map_err(|e| told(e))
+    }
+
+    fn create_child(&self, path: &Path) -> Result<(), DiskError> {
+        Self::make_child(path, self.is_ours(path)).map_err(|e| told(e))
     }
 
     fn wait(&self, millis: u64) {

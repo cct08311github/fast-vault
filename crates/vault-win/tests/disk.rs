@@ -105,6 +105,21 @@ fn checked_move_matches_both_files_and_never_overwrites_a_new_target() {
     disk.replace_checked(&main, &new, None, hash(b"new"))
         .unwrap();
     assert_eq!(disk.read(&new, 4).unwrap(), b"new");
+    disk.replace_checked(&new, &main, Some(hash(b"old")), hash(b"new"))
+        .unwrap();
+    assert_eq!(disk.read(&main, 4).unwrap(), b"new");
+    fs::File::create_new(&new)
+        .unwrap()
+        .set_len(vault_store::MAX_FILE + 1)
+        .unwrap();
+    for (from, to) in [(&main, &new), (&new, &main)] {
+        assert_eq!(
+            disk.replace_checked(from, to, Some(hash(b"new")), hash(b"new")),
+            Err(DiskError::AlreadyExists)
+        );
+    }
+    assert_eq!(disk.read(&main, 4).unwrap(), b"new");
+    assert_eq!(fs::metadata(&new).unwrap().len(), vault_store::MAX_FILE + 1);
 }
 
 #[test]
@@ -167,8 +182,13 @@ fn links_are_not_followed() {
 fn outside_the_vault_folder_it_works_as_well() {
     let (outer, _, disk) = place("outside");
     let dir = outer.join("second").join("0123abcd");
+    assert_eq!(disk.create_child(&dir), Err(DiskError::NotFound));
+    assert!(!outer.join("second").exists());
     disk.create_dir(&dir).unwrap();
     disk.create_dir(&dir).unwrap();
+    fs::remove_dir(&dir).unwrap();
+    disk.create_child(&dir).unwrap();
+    disk.create_child(&dir).unwrap();
     let file = dir.join("a");
     disk.create_new(&file, b"a").unwrap();
     disk.sync(&file).unwrap();

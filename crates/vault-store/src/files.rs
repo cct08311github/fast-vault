@@ -571,8 +571,8 @@ impl Store<'_> {
             .read_patiently(&path, MAX_FILE)
             .is_ok_and(|b| hash(&b) == version.hash)
         {
-            if self.disk.rename(&path, &main).is_ok() {
-                let _ = self.disk.sync(&main);
+            if self.patiently(|| self.disk.rename(&path, &main)).is_ok() {
+                let _ = self.patiently(|| self.disk.sync(&main));
             }
             return Err(Error::NotCovered);
         }

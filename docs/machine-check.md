@@ -57,11 +57,18 @@ machine-check second --dir X:\copy --detach "diskpart /s detach.txt" --attach "d
 
 全部用系統管理員執行。不開視窗，走 `vault-flow`、`vault-store` 的存檔路徑。
 
-1. `machine-check power install [--target 20]`：建立測試保險箱與以 SYSTEM 執行的開機工作 `FastVaultPowerCheck`，檔案放在 `%ProgramFiles%\FastVaultCheck`。安裝只接受此位置。指定 `--ack-dir` 時，工具在該處建立專用子資料夾存放本輪成功紀錄。
+1. 執行 `machine-check power install [--target 20]`，建立測試保險箱與以 SYSTEM 執行的開機工作 `FastVaultPowerCheck`。安裝位置固定為 `%ProgramFiles%\FastVaultCheck`。如需另存成功紀錄，請用 `--ack-dir` 指定測試資料夾以外的位置，工具會在該處建立本輪專用的子資料夾。
 2. 正常重新開機一次，存檔迴圈開始。這次只建立基準，從下一次開機起才計入斷電次數。
 3. 反覆：開機後等 3 分鐘以上，在控制端執行 `az vm stop --skip-shutdown -g <群組> -n <虛擬機>`，再 `az vm start -g <群組> -n <虛擬機>`。
-4. 存檔期間可執行 `machine-check power status`。沒有任何失敗，且「非正常關機後通過」達到目標次數（預設 20）才是 PASS。若重讀後紀錄仍不完整，保留現場，不計為通過。
-5. 執行 `machine-check power remove` 清理。工具會核對本機資料夾、標記及開機工作的程式與參數，再移除本輪工作。同名工作無法確認時會停止。若外接紀錄碟離線，本機工作可先移除，資料仍會保留。接回原磁碟後再次執行相同指令完成清理。
+4. 存檔期間可執行 `machine-check power status`。沒有任何失敗，且「非正常關機後通過」達到目標次數（預設 20）才是 PASS。紀錄不完整或推算的開機時間倒退 60 秒以上時，工具會停止存檔，結果為未驗證。請保留現場，不要刪改紀錄。停止原因會顯示在結果裡。常見代碼如下表。
+5. 確認已留存結果後，執行 `machine-check power remove`。工具先核對本機資料夾、標記及開機工作的程式與參數，再移除本輪工作。同名工作無法確認時會停止。若外接紀錄碟離線，本機工作可先移除，資料仍會保留。接回原磁碟後再執行相同指令。清理中若遇到檔案占用，程式會短暫重試。若清理未完成，請保留 `removing.marker`，待檔案釋放後再執行同一指令。
+
+| 停止代碼 | 要核對的項目 |
+|---|---|
+| `UNVERIFIED saved-log`、`UNVERIFIED results-log` | 存檔或開機紀錄能否完整讀寫、順序是否正確 |
+| `UNVERIFIED boot-time`、`UNVERIFIED target`、`UNVERIFIED stop-record` | 開機時間、目標次數或停止標記 |
+| `FAIL open`、`FAIL count-mismatch` | 能否直接開啟及存檔次數是否吻合 |
+| `FAIL save`、`FAIL backup` | 存檔、換檔、檔案清單及備份是否完整 |
 
 每次開機先確認保險箱打得開、最後回報存好的內容在、沒有多餘的檔，才繼續存檔。失敗後停止存檔，保留現場。
 

@@ -27,6 +27,8 @@ pub enum Error {
     NewPasswordFirst,
     /// The password is not the one of any copy that was tried.
     WrongPassword,
+    /// At least one copy could not be read and another rejected the key.
+    MixedOpenFailure,
     WeakPassword(vault_core::master_password::WeakPassword),
     /// Save once and wait until that is in place, then try again.
     NotInPlace,

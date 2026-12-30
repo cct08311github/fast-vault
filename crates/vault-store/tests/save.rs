@@ -208,31 +208,55 @@ fn only_the_waiting_version_can_be_the_base_of_another_save() {
 }
 
 #[test]
+fn retention_during_transfer_still_checks_the_current_backup_and_cleans_the_second_folder() {
+    let d = disk();
+    let mut s = store(&d);
+    saved(&mut s, V1, 1, None);
+    let then = NOW - 900 * 86_400;
+    let old = s.backup(&K1, 0, then, b"retired").unwrap();
+    for i in 1..=24 {
+        s.backup(&K1, 0, then + i, b"old").unwrap();
+    }
+    d.before_read(move |p| p == old, |disk, p| disk.delete(p));
+    assert_eq!(s.sync_current_to_second(NOW), Ok(Some(Version::of(V1, 1))));
+    let copies = contents(&d, Path::new("/second/11111111"));
+    assert_eq!(copies.len(), 20);
+    assert!(copies.contains(&V1.to_vec()));
+    assert!(!copies.contains(&b"retired".to_vec()));
+}
+
+#[test]
 fn restoring_requires_readable_undo_copies_of_both_versions() {
     for missing in [V1, V2] {
-        let d = waiting();
-        let mut s = store(&d);
-        d.set_busy(&main_path(), false);
-        let old = s
-            .backups(&layout().backups())
-            .unwrap()
-            .into_iter()
-            .find(|b| d.get(&b.path).as_deref() == Some(missing))
-            .unwrap();
-        d.delete(&old.path);
-        d.set_read_only(&layout().backups(), true);
-        let req = request(V3, 3, Some((V2, 2)));
-        let before = s.state();
-        let report = s.save_for_restore(&req);
-        assert!(matches!(report.outcome, Outcome::Failed(_)));
-        assert!(report.warnings.backup_not_updated);
-        assert_eq!(s.state(), before);
-        assert_eq!(main_of(&d).unwrap(), V1);
-        assert_eq!(pending_of(&s, &d), [V2]);
-        d.set_read_only(&layout().backups(), false);
-        assert_eq!(s.save_for_restore(&req).outcome, Outcome::Saved);
-        for bytes in [V1, V2, V3] {
-            assert!(s.backed_up(&K1, &vault_store::hash(bytes)));
+        for problem in ["gone", "damaged", "busy"] {
+            let d = waiting();
+            let mut s = store(&d);
+            d.set_busy(&main_path(), false);
+            let old = s
+                .backups(&layout().backups())
+                .unwrap()
+                .into_iter()
+                .find(|b| d.get(&b.path).as_deref() == Some(missing))
+                .unwrap();
+            match problem {
+                "gone" => d.delete(&old.path),
+                "damaged" => d.put(&old.path, b"damaged"),
+                _ => d.set_closed(&old.path, true),
+            }
+            d.set_read_only(&layout().backups(), true);
+            let req = request(V3, 3, Some((V2, 2)));
+            let before = s.state();
+            let report = s.save_for_restore(&req);
+            assert!(matches!(report.outcome, Outcome::Failed(_)));
+            assert!(report.warnings.backup_not_updated);
+            assert_eq!(s.state(), before);
+            assert_eq!(main_of(&d).unwrap(), V1);
+            assert_eq!(pending_of(&s, &d), [V2]);
+            d.set_read_only(&layout().backups(), false);
+            assert_eq!(s.save_for_restore(&req).outcome, Outcome::Saved);
+            for bytes in [V1, V2, V3] {
+                assert!(s.backed_up(&K1, &vault_store::hash(bytes)));
+            }
         }
     }
 }
@@ -428,6 +452,29 @@ fn an_edit_during_retirement_is_never_removed() {
         assert!(s.backed_up(&K1, &vault_store::hash(V2)), "op {n}");
     }
     assert!(changed >= 5);
+}
+
+#[test]
+fn rollback_after_a_changed_main_file_outlasts_a_brief_lock() {
+    let d = conflict();
+    let mut s = store(&d);
+    d.before_read(
+        |p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("vault.pending-3-"))
+        },
+        |disk, p| {
+            disk.put(p, b"external");
+            disk.set_busy(p, true);
+            disk.release_after(1);
+        },
+    );
+    assert_eq!(
+        s.resolve(None, &[copy(V3, 3, K2), copy(V2, 2, K1)], VAULT, None, NOW),
+        Err(vault_store::Error::NotCovered)
+    );
+    assert_eq!(main_of(&d).unwrap(), b"external");
+    assert_eq!(pending_of(&s, &d), [V2]);
 }
 
 #[test]

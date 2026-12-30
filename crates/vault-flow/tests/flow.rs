@@ -104,13 +104,17 @@ fn a_view_or_stale_revision_cannot_start_a_save() {
 fn second_location_confirmation_must_match_the_current_vault() {
     let d = disk();
     let (mut desk, mut session, id) = start(&d);
-    let verified = desk.files().sync_current_to_second(NOW).unwrap();
+    let verified = desk.files().sync_current_to_second(NOW).unwrap().unwrap();
     desk.second_done(verified, NOW).unwrap();
     let changed = with_password(&session, &id, "x2");
     saved(&mut desk, &mut session, &changed);
     assert_eq!(desk.second_done(verified, NOW + 1), Err(Error::NotInPlace));
     assert_eq!(desk.second_ok(), Some(NOW));
-    let latest = desk.files().sync_current_to_second(NOW + 2).unwrap();
+    let latest = desk
+        .files()
+        .sync_current_to_second(NOW + 2)
+        .unwrap()
+        .unwrap();
     desk.second_done(latest, NOW + 2).unwrap();
     assert_eq!(desk.second_ok(), Some(NOW + 2));
 }
@@ -487,6 +491,32 @@ fn an_occupied_main_file_loses_nothing() {
     d.set_busy(&main_path(), false);
     let session = unlock(&mut desk, ONE);
     assert_eq!(password(&session, &id), "x4");
+}
+
+#[test]
+fn open_first_distinguishes_a_busy_newer_backup_from_a_rejected_key() {
+    let d = disk();
+    let (desk, _, _) = start(&d);
+    let copies = desk.backups().unwrap();
+    let good = &copies[0];
+    let mut busy = good.clone();
+    busy.path = good.path.with_file_name("temporary.kdbx");
+    d.put(&busy.path, &d.get(&good.path).unwrap());
+    d.set_closed(&busy.path, true);
+    let (at, opened) = desk.open_first([&busy, good], ONE, w!()).unwrap();
+    assert_eq!(at, 1);
+    assert_eq!(
+        opened.skipped_error,
+        Some(Error::Files(vault_store::Error::Disk(
+            vault_store::disk::DiskError::Busy
+        )))
+    );
+    for order in [[&busy, good], [good, &busy]] {
+        assert_eq!(
+            desk.open_first(order, TWO, w!()).err(),
+            Some(Error::MixedOpenFailure)
+        );
+    }
 }
 
 #[test]

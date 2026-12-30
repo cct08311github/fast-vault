@@ -173,7 +173,7 @@ pub enum Done {
     Drafts(Box<Session>, Result<Vec<OtherDraft>>),
     /// False while a draft is only in memory.
     DraftsWritten(bool),
-    Second(Option<Version>),
+    Second(std::result::Result<Option<Version>, vault_store::Error>),
     Settings(bool),
     /// Nothing if it could not be read or is too large.
     Read(Browse, PathBuf, Option<Zeroizing<Vec<u8>>>),

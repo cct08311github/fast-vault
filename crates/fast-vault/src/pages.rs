@@ -299,21 +299,42 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
     if let Some(Err(e)) = copies.first().map(|c| &c.head)
         && pick.is_none()
     {
-        parts.push(card(
-            CardKind::Error,
-            "正式檔打不開",
-            &words::describe(&vault_flow::Error::Vault(*e)),
-            "原檔會改名保留，不會刪除。",
-            vec![act(Act::Copies, "改用備份", B::Primary)],
+        if copies.iter().all(|c| c.head.is_err()) {
+            let main = copies.iter().any(|c| c.place == Place::Main);
+            parts.push(card(
+                CardKind::Error,
+                if main {
+                    "正式檔打不開"
+                } else {
+                    "待換上的檔案打不開"
+                },
+                &words::describe(&vault_flow::Error::Vault(*e)),
+                if main {
+                    "原檔會改名保留，不會刪除。"
+                } else {
+                    "請先確認備份內容。"
+                },
+                vec![act(Act::Copies, "改用備份", B::Primary)],
+            ));
+            return parts;
+        }
+        parts.push(dim(
+            "較新的副本讀不到。可以先解鎖其他副本，確認後才會使用。",
         ));
-        return parts;
     }
     if !app.state.settled {
         parts.push(dim("上次的內容已寫入，正在等待換上正式檔。"));
     }
-    if let Some(Ok(head)) = copies.get(pick.unwrap_or(0)).map(|c| &c.head) {
-        parts.extend(costly(&head.kdf));
-    }
+    let candidates = match pick {
+        Some(n) => copies.get(n..=n).unwrap_or_default(),
+        None => copies,
+    };
+    parts.extend(
+        candidates
+            .iter()
+            .filter_map(|c| c.head.as_ref().ok())
+            .find_map(|h| costly(&h.kdf)),
+    );
     parts.push(P::Input(Slot::Password));
     parts.push(P::Buttons(vec![
         act(Act::Unlock, "解鎖", B::Primary).disabled(app.busy.is_some()),
@@ -355,12 +376,20 @@ fn confirm(app: &App, c: &Candidate, copies: &[Copy]) -> Vec<Part> {
             .filter(|e| !e.in_bin)
             .count()
     )));
-    if c.at > 0 && c.opened.place != Place::Backup {
+    if let Some(error) = c.opened.skipped_error {
         parts.push(card(
             CardKind::Warning,
-            "有一份較新的內容用的是另一個主密碼",
-            "這個主密碼只打得開舊的這份。",
-            "想得起新的主密碼，請返回再輸入一次。用舊的這份時，較新的內容會移進備份。",
+            "有較新的副本讀不到",
+            &words::describe(&error),
+            "建議先返回，確認較新的檔案。改用這一份會看不到之後的修改。",
+            Vec::new(),
+        ));
+    } else if c.at > 0 && c.opened.place != Place::Backup {
+        parts.push(card(
+            CardKind::Warning,
+            "有較新的副本尚未開啟",
+            "較新的副本可能使用不同的主密碼，或檔案已損壞。",
+            "可以返回再試。用舊的這份時，較新的內容會移進備份。",
             Vec::new(),
         ));
     }

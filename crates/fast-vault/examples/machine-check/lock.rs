@@ -64,12 +64,13 @@ pub fn run(args: &Args, how: &str) -> Result<i32, String> {
                 // SAFETY: no arguments.
                 unsafe { LockWorkStation() }.map_err(win)?;
             }
-            let mut event = None;
+            let mut event = false;
             let locked = wait(15, || {
-                if session() == Some((true, true)) {
-                    event.get_or_insert_with(ticks);
-                }
-                app.edit().is_none()
+                crate::checks::screen_locked(
+                    &mut event,
+                    || session() == Some((true, true)),
+                    || app.edit().is_none(),
+                )
             });
             let took = after(from);
             report.fact(
@@ -77,7 +78,7 @@ pub fn run(args: &Args, how: &str) -> Result<i32, String> {
                 format!("{:?}", session().map(|s| s.1)),
             );
             report.check(
-                if event.is_none() && !args.sabotage || !answers(app.hwnd) {
+                if !event && !args.sabotage || !answers(app.hwnd) {
                     Outcome::Unverified
                 } else {
                     Outcome::of(locked && !args.sabotage)

@@ -292,6 +292,33 @@ fn unread_newer_content_and_a_swapped_vault_are_not_passed_over() {
 }
 
 #[test]
+fn an_older_copy_requires_confirmation_when_a_newer_one_cannot_be_read() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.lock();
+    let Screen::Gate { copies, .. } = &mut s.app.screen else {
+        panic!("locked")
+    };
+    let copies = std::sync::Arc::make_mut(copies);
+    let mut unreadable = copies[0].clone();
+    unreadable.place = vault_flow::Place::Pending;
+    unreadable.head = Err(vault_core::error::Error::HeaderDamaged);
+    copies.insert(0, unreadable);
+    let before = disk.get(&layout().main());
+    s.unlock(TWO);
+    s.sees("部分副本讀不到");
+    s.sees("主密碼可能不對");
+    s.unlock(ONE);
+    s.sees("有較新的副本讀不到");
+    s.sees("用這一份");
+    assert!(s.app.session.is_none());
+    s.click(Act::Back);
+    assert!(s.app.session.is_none());
+    assert_eq!(disk.get(&layout().main()), before);
+}
+
+#[test]
 fn a_readable_pending_file_can_be_chosen_when_the_backups_are_busy() {
     let disk = FakeDisk::new();
     let mut s = Stage::new(&disk);
@@ -384,7 +411,7 @@ fn second_copy_mismatch_and_switch_to_an_offline_folder() {
     let files = vault_store::Files::new(&disk, active.clone());
     let count = files.sync_second(s.now.secs).unwrap();
     assert_eq!(count, 1);
-    let lane = matches!(second(&disk, active, s.now.secs), Done::Second(Some(_)));
+    let lane = matches!(second(&disk, active, s.now.secs), Done::Second(Ok(Some(_))));
     let before = s.app.state.second_ok;
     s.now.secs += 8;
     s.add("sample", "test-user", "test-only-b");
@@ -399,6 +426,32 @@ fn second_copy_mismatch_and_switch_to_an_offline_folder() {
     s.settle();
     assert!(s.app.second_failed);
     assert!(s.app.state.second_ok.is_none());
+}
+
+#[test]
+fn a_transfer_while_the_main_file_is_waiting_does_not_report_a_bad_destination() {
+    use fast_vault::lanes::{Done, second};
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let other = PathBuf::from("/second");
+    disk.put(&other.join("marker"), b"test marker");
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, other.clone());
+    s.settle();
+    let before = s.app.state.second_ok;
+    assert!(before.is_some());
+    s.now.secs += 40;
+    disk.set_busy(&layout().main(), true);
+    s.add("waiting", "user", SECRET);
+    let mut active = layout();
+    active.second = Some(other);
+    let done = second(&disk, active, s.now.secs);
+    assert!(matches!(done, Done::Second(Ok(None))));
+    s.app.done(0, done);
+    assert!(!s.app.state.settled);
+    assert!(!s.app.second_failed);
+    assert_eq!(s.app.state.second_ok, before);
 }
 
 #[test]

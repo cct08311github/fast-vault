@@ -81,6 +81,8 @@ pub struct Opened {
     pub vault: Vault,
     pub notices: Notices,
     pub place: Place,
+    /// First read or format error when looking for an openable copy.
+    pub skipped_error: Option<Error>,
     /// Of the grants in the file, if some were cleaned away on opening. The
     /// record must fit the file until that has been saved.
     grants_in_file: Option<Hash>,
@@ -333,6 +335,7 @@ impl<'a> Desk<'a> {
         )?;
         Ok(Opened {
             revision: vault.revision(),
+            skipped_error: None,
             grants_in_file: known.and_then(|k| k.grants.filter(|_| notices.grants_cleaned)),
             vault,
             notices,
@@ -342,7 +345,7 @@ impl<'a> Desk<'a> {
     }
 
     /// Opens the first of `copies` the password fits and says which it was.
-    /// Past the first, tell the user that newer content has another password.
+    /// Past the first, ask before entering. A skipped copy might be unreadable.
     pub fn open_first<'c>(
         &self,
         copies: impl IntoIterator<Item = &'c Copy>,
@@ -350,14 +353,24 @@ impl<'a> Desk<'a> {
         world: &mut World,
     ) -> Result<(usize, Opened)> {
         let mut unreadable = None;
+        let mut rejected = false;
         for (n, copy) in copies.into_iter().enumerate() {
             match self.open(copy, password, world) {
-                Ok(opened) => return Ok((n, opened)),
-                Err(Error::Vault(VaultError::WrongKeyOrDamaged)) => {}
-                Err(e) => unreadable = Some(e),
+                Ok(mut opened) => {
+                    opened.skipped_error = unreadable;
+                    return Ok((n, opened));
+                }
+                Err(Error::Vault(VaultError::WrongKeyOrDamaged)) => rejected = true,
+                Err(e) => {
+                    unreadable.get_or_insert(e);
+                }
             }
         }
-        Err(unreadable.unwrap_or(Error::WrongPassword))
+        Err(match unreadable {
+            Some(_) if rejected => Error::MixedOpenFailure,
+            Some(e) => e,
+            None => Error::WrongPassword,
+        })
     }
 
     /// Makes an opened copy the current vault. The other copies in `seen`,

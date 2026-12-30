@@ -1068,8 +1068,17 @@ pub fn saved(root: &Path, before: Option<[u8; 32]>) -> bool {
 pub fn new_vault(exe: &Path) -> Result<Trial, String> {
     let root = claim_folder()?;
     let master = made_up("master");
-    let app = launch(exe)?;
-    drop_folder(root.clone())?;
+    let app = launch(exe)
+        .and_then(|app| {
+            drop_folder(root.clone())?;
+            Ok(app)
+        })
+        .map_err(|why| {
+            // No confirmed identity to hand to clean_up in this case.
+            format!(
+                "{why}。若已建立 %LOCALAPPDATA%\\FastVault，請先核對資料夾再重試，工具未自動清理。"
+            )
+        })?;
     pause(1500);
     made().clipboard = true;
     app.text(&master)?;

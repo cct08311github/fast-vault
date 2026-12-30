@@ -1,5 +1,5 @@
 # Every third-party component must come from crates.io, have a known licence and no known flaw.
-# Run by hand before each release: `cargo deny check`.
+# Run `cargo deny check` before each release with cargo-deny >= 0.21.0 (advisory allow lists).
 [graph]
 targets = ["x86_64-pc-windows-msvc"]
 [advisories]

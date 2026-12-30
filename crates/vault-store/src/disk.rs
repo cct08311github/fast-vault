@@ -34,8 +34,9 @@ pub trait Disk: Sync {
     /// Moves `from` over `to`; durable once it returns `Ok`.
     fn replace(&self, from: &Path, to: &Path) -> Result<(), DiskError>;
     /// Put a verified waiting file in place. `AlreadyExists` means one of
-    /// the copies no longer matches. A missing target may be filled but never
-    /// overwritten if it appears in the meantime. Platforms with file sharing
+    /// the copies no longer matches, including files over MAX_FILE. Even with
+    /// Some(expected), a missing target may be filled by a non-replacing
+    /// rename. A target appearing in the meantime must stay. Platforms with file sharing
     /// controls should keep the checked files open through the move.
     fn replace_checked(
         &self,
@@ -44,12 +45,16 @@ pub trait Disk: Sync {
         expected: Option<crate::Hash>,
         new: crate::Hash,
     ) -> Result<(), DiskError> {
-        if crate::hash(&self.read(from, crate::MAX_FILE)?) != new {
-            return Err(DiskError::AlreadyExists);
+        match self.read(from, crate::MAX_FILE) {
+            Ok(bytes) if crate::hash(&bytes) == new => {}
+            Ok(_) | Err(DiskError::NotFound | DiskError::TooLarge) => {
+                return Err(DiskError::AlreadyExists);
+            }
+            Err(e) => return Err(e),
         }
         match self.read(to, crate::MAX_FILE) {
             Ok(bytes) if Some(crate::hash(&bytes)) == expected => self.replace(from, to),
-            Ok(_) => Err(DiskError::AlreadyExists),
+            Ok(_) | Err(DiskError::TooLarge) => Err(DiskError::AlreadyExists),
             Err(DiskError::NotFound) => {
                 self.rename(from, to)?;
                 self.sync(to)
@@ -61,6 +66,8 @@ pub trait Disk: Sync {
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError>;
     /// Creates the folder and its parents; `Ok` if it already exists.
     fn create_dir(&self, path: &Path) -> Result<(), DiskError>;
+    /// Make a period inside a mounted location, never the location itself.
+    fn create_child(&self, path: &Path) -> Result<(), DiskError>;
     /// Pause before trying an occupied file again.
     fn wait(&self, millis: u64);
 }
@@ -99,6 +106,13 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 
 #[cfg(any(test, feature = "test-util"))]
 impl Disk for RealDisk {
+    fn create_child(&self, path: &Path) -> Result<(), DiskError> {
+        match std::fs::create_dir(path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+            result => result.map_err(Into::into),
+        }
+    }
+
     fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
         use std::io::Read;
         let file = std::fs::File::open(path)?;

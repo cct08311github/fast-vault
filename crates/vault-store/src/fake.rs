@@ -75,7 +75,14 @@ impl Change {
     }
 }
 
-#[derive(Clone, Default)]
+type ReadAction = Box<dyn FnOnce(&FakeDisk, &Path) + Send>;
+
+struct ReadEvent {
+    matches: Box<dyn Fn(&Path) -> bool + Send>,
+    run: ReadAction,
+}
+
+#[derive(Default)]
 struct Inner {
     nodes: Vec<Node>,
     names: BTreeMap<PathBuf, usize>,
@@ -87,6 +94,7 @@ struct Inner {
     crashed: bool,
     /// Another program's write, made before the given operation.
     meddle: Option<(u64, PathBuf, Vec<u8>)>,
+    before_read: Option<ReadEvent>,
     busy: BTreeSet<PathBuf>,
     closed: BTreeSet<PathBuf>,
     offline: Vec<PathBuf>,
@@ -284,6 +292,18 @@ impl FakeDisk {
         self.lock().meddle.is_some()
     }
 
+    /// Interleave another operation just before the next matching read.
+    pub fn before_read(
+        &self,
+        matches: impl Fn(&Path) -> bool + Send + 'static,
+        run: impl FnOnce(&FakeDisk, &Path) + Send + 'static,
+    ) {
+        self.lock().before_read = Some(ReadEvent {
+            matches: Box::new(matches),
+            run: Box::new(run),
+        });
+    }
+
     pub fn delete(&self, path: &Path) {
         let mut d = self.lock();
         d.names.remove(path);
@@ -365,13 +385,19 @@ impl FakeDisk {
         d.unoccupied(from)?;
         d.unoccupied(to)?;
         let cut = d.step()?;
-        let id = d.lookup(from)?;
+        let id = match d.lookup(from) {
+            Err(DiskError::NotFound) if check.is_some() => return Err(DiskError::AlreadyExists),
+            result => result?,
+        };
         if let Some((expected, new)) = check {
             if d.closed.contains(from) || d.closed.contains(to) {
                 return Err(DiskError::Busy);
             }
-            let digest = |id: usize| crate::hash(&d.nodes[id].current);
-            if digest(id) != new || d.lookup(to).is_ok_and(|i| Some(digest(i)) != expected) {
+            let matches = |id: usize, wanted| {
+                let bytes = &d.nodes[id].current;
+                bytes.len() as u64 <= crate::MAX_FILE && Some(crate::hash(bytes)) == wanted
+            };
+            if !matches(id, Some(new)) || d.lookup(to).is_ok_and(|i| !matches(i, expected)) {
                 return Err(DiskError::AlreadyExists);
             }
         }
@@ -392,6 +418,10 @@ impl FakeDisk {
 
 impl Disk for FakeDisk {
     fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
+        let event = self.lock().before_read.take_if(|e| (e.matches)(path));
+        if let Some(event) = event {
+            (event.run)(self, path);
+        }
         let d = self.lock();
         d.reachable(path)?;
         let id = d.lookup(path)?;
@@ -525,6 +555,11 @@ impl Disk for FakeDisk {
             d.dirs.insert(dir.into());
         }
         finish(cut)
+    }
+
+    fn create_child(&self, path: &Path) -> Result<(), DiskError> {
+        self.lock().parent_exists(path)?;
+        self.create_dir(path)
     }
 
     fn wait(&self, _millis: u64) {

@@ -26,6 +26,12 @@ pub struct Backup {
     pub kind: BackupKind,
 }
 
+enum Transfer {
+    Verified,
+    Different,
+    Retired,
+}
+
 fn kind(name: &str) -> Option<BackupKind> {
     if names::is_recovery(name) {
         return Some(BackupKind::Recovery);
@@ -319,18 +325,57 @@ impl Files<'_> {
         }
     }
 
-    fn sync_copy(&self, source: &Path, dir: &Path, copy: &Path) -> Result<bool, Error> {
-        let bytes = self.read_patiently(source, MAX_FILE)?;
-        match self.read_patiently(copy, MAX_FILE) {
-            Ok(there) => Ok(there == bytes),
-            Err(DiskError::TooLarge) => Ok(false),
-            Err(DiskError::NotFound) => {
-                self.disk.create_dir(dir)?;
-                self.write_verified(&partial(copy)?, copy, &bytes)?;
-                Ok(self.read_patiently(copy, MAX_FILE)? == bytes)
-            }
-            Err(e) => Err(e.into()),
+    /// Retention on the saving lane can run between listing and reading.
+    /// Check the same retention rule again, with the missing name included.
+    /// An unavailable period, a missing recovery or a recent file still fails.
+    fn retired(&self, source: &Path, now: i64) -> bool {
+        let Some(name) = source.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let Some(dir) = source.parent() else {
+            return false;
+        };
+        let Ok(items) = self.disk.list(dir) else {
+            return false;
+        };
+        if parse_backup(name).is_none() || items.iter().any(|i| i.name == name) {
+            return false;
         }
+        let mut names: Vec<_> = items
+            .into_iter()
+            .filter(|i| !i.is_dir)
+            .map(|i| i.name)
+            .collect();
+        names.push(name.to_owned());
+        expired(&names, now).iter().any(|n| n == name)
+    }
+
+    fn sync_copy(
+        &self,
+        source: &Path,
+        dir: &Path,
+        copy: &Path,
+        now: i64,
+    ) -> Result<Transfer, Error> {
+        let bytes = match self.read_patiently(source, MAX_FILE) {
+            Err(DiskError::NotFound) if self.retired(source, now) => return Ok(Transfer::Retired),
+            other => other?,
+        };
+        let matches = match self.read_patiently(copy, MAX_FILE) {
+            Ok(there) => there == bytes,
+            Err(DiskError::TooLarge) => false,
+            Err(DiskError::NotFound) => {
+                self.disk.create_child(dir)?;
+                self.write_verified(&partial(copy)?, copy, &bytes)?;
+                self.read_patiently(copy, MAX_FILE)? == bytes
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Ok(if matches {
+            Transfer::Verified
+        } else {
+            Transfer::Different
+        })
     }
 
     /// Copies what the second location lacks, reading each copy back, then
@@ -358,14 +403,24 @@ impl Files<'_> {
             };
             let dir = second.join(period);
             let copy = dir.join(name);
-            match self.sync_copy(&backup.path, &dir, &copy) {
-                Ok(true) => {}
-                Ok(false) => {
+            match self.sync_copy(&backup.path, &dir, &copy, now) {
+                Ok(Transfer::Verified) => {}
+                Ok(Transfer::Retired) => continue,
+                Ok(Transfer::Different) => {
                     differs += 1;
                     bad.insert(dir);
                     continue;
                 }
                 Err(e) => {
+                    if matches!(
+                        e,
+                        Error::Disk(DiskError::Other(std::io::ErrorKind::StorageFull))
+                    ) {
+                        return Err(e);
+                    }
+                    // A bad file need not delay its neighbours. An unavailable
+                    // destination would just repeat the same timeout for each.
+                    self.disk.list(second)?;
                     failure.get_or_insert(e);
                     bad.insert(dir);
                     continue;
@@ -389,19 +444,23 @@ impl Files<'_> {
     /// A complete transfer of older files is still useful when today's
     /// local backup failed. Only certify the version actually present after
     /// retention, and leave all reads of the second location on this lane.
-    pub fn sync_current_to_second(&self, now: i64) -> Option<Version> {
-        let second = self.layout.second.as_ref()?;
-        if self.sync_second(now).ok()? != 0 {
-            return None;
+    /// Ok(None) means the transfer worked but the main file is still waiting.
+    pub fn sync_current_to_second(&self, now: i64) -> Result<Option<Version>, Error> {
+        let second = self.layout.second.as_ref().ok_or(Error::Missing)?;
+        if self.sync_second(now)? != 0 {
+            return Err(Error::Verify);
         }
-        let state = self.state_on_disk().ok()??;
+        let state = self.state_on_disk()?.ok_or(Error::Missing)?;
         if state.pending.is_some() {
-            return None;
+            return Ok(None);
         }
-        let current = state.current?;
-        let dir = second.join(self.layout.period(&state.current_key_id?).file_name()?);
-        self.list(&dir)
-            .ok()?
+        let current = state.current.ok_or(Error::Missing)?;
+        let period = self
+            .layout
+            .period(&state.current_key_id.ok_or(Error::Missing)?);
+        let dir = second.join(period.file_name().ok_or(Error::Missing)?);
+        self.disk
+            .list(&dir)?
             .iter()
             .any(|item| {
                 !item.is_dir
@@ -410,6 +469,7 @@ impl Files<'_> {
                         .read(&dir.join(&item.name))
                         .is_ok_and(|b| hash(&b) == current.hash)
             })
-            .then_some(current)
+            .then_some(Some(current))
+            .ok_or(Error::Verify)
     }
 }

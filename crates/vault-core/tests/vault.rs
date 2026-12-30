@@ -35,6 +35,33 @@ fn create() -> Vault {
     Vault::create(&pw("one"), kdf(1), RAM, NOW, &mut SystemRandom).unwrap()
 }
 
+#[test]
+fn a_repeated_id_cannot_change_an_existing_record() {
+    struct Repeated(Id);
+    impl vault_core::random::Random for Repeated {
+        fn fill(&mut self, bytes: &mut [u8]) -> Result<(), Error> {
+            bytes.copy_from_slice(&self.0);
+            Ok(())
+        }
+    }
+    let mut v = create();
+    let group = v.groups()[0].id;
+    let id = v.add_entry(&group, &[], NOW, &mut SystemRandom).unwrap();
+    let mut clash = Repeated(id);
+    assert_eq!(
+        v.add_entry(&group, &[], NOW, &mut clash),
+        Err(Error::Random)
+    );
+    assert_eq!(
+        v.add_group(&group, "new", NOW, &mut clash),
+        Err(Error::Random)
+    );
+    assert_eq!(v.entries().len(), 1);
+    assert_eq!(v.entries()[0].id, id);
+    assert_eq!(v.groups().len(), 1);
+    assert_eq!(v.groups()[0].id, group);
+}
+
 fn prepare(vault: &Vault) -> Prepared {
     vault.prepare(NOW, &mut SystemRandom).unwrap()
 }

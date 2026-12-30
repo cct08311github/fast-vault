@@ -45,6 +45,21 @@ pub fn lock_delay(event: Option<u64>, locked: Option<u64>) -> Option<u64> {
     locked?.checked_sub(event?)
 }
 
+/// The lock notification can arrive between sampling Windows and the editor.
+/// Recheck the session once in that case, within the same observation.
+pub fn screen_locked(
+    seen: &mut bool,
+    mut session_locked: impl FnMut() -> bool,
+    editor_gone: impl FnOnce() -> bool,
+) -> bool {
+    *seen |= session_locked();
+    let locked = editor_gone();
+    if locked && !*seen {
+        *seen = session_locked();
+    }
+    locked
+}
+
 pub fn cold_start(mode: &str, prepared: u64, now: u64, uptime: u64) -> bool {
     mode == "run"
         && uptime <= 900_000
@@ -109,6 +124,19 @@ pub struct Boots {
     pub latest: Option<u64>,
 }
 
+impl Boots {
+    pub fn same_boot(&self, boot: u64) -> Option<bool> {
+        if boot == 0 {
+            return None;
+        }
+        match self.latest {
+            Some(prev) if prev.abs_diff(boot) < 60 => Some(true),
+            Some(prev) if prev > boot => None,
+            _ => Some(false),
+        }
+    }
+}
+
 pub fn boots(text: &str, last: u64) -> Result<Boots, String> {
     let mut summary = Boots::default();
     let mut count = 0;
@@ -146,10 +174,8 @@ pub fn boots(text: &str, last: u64) -> Result<Boots, String> {
             return Err(invalid.into());
         }
         count = saved;
-        let repeated = summary.latest.is_some_and(|prev| prev.abs_diff(boot) < 60);
-        if repeated != (cut == "same-boot")
-            || (!repeated && summary.latest.is_some_and(|prev| prev > boot))
-        {
+        let repeated = summary.same_boot(boot).ok_or(invalid)?;
+        if repeated != (cut == "same-boot") {
             return Err(invalid.into());
         }
         match cut {
@@ -231,6 +257,24 @@ mod tests {
     }
 
     #[test]
+    fn screen_lock_can_arrive_between_the_two_samples() {
+        for locked in [true, false] {
+            let mut windows = [false, locked].into_iter();
+            let mut seen = false;
+            assert!(screen_locked(
+                &mut seen,
+                || windows.next().unwrap(),
+                || true
+            ));
+            assert_eq!(seen, locked);
+        }
+        let mut seen = false;
+        assert!(!screen_locked(&mut seen, || true, || false));
+        assert!(screen_locked(&mut seen, || false, || true));
+        assert!(seen);
+    }
+
+    #[test]
     fn evidence_must_follow_event() {
         let at = 9_000_000_000;
         assert_eq!(lock_delay(Some(at), Some(at - 1)), None);
@@ -251,10 +295,37 @@ mod tests {
         for bad in ["", "0", "-1", "20x"] {
             assert!(positive(bad).is_err());
         }
-        for bad in ["", "0\n1", "0\n1\n1\n", "0\n3\n", "0\n\n", "1\n"] {
+        for bad in [
+            "",
+            "0\n1",
+            "0\n1\n2",
+            "0\n1\n\0\n",
+            "0\n1\n1\n",
+            "0\n3\n",
+            "0\n\n",
+            "1\n",
+        ] {
             assert!(last_saved(bad).is_err());
         }
         assert_eq!(last_saved("0\n1\n3\n").unwrap(), 3);
+    }
+
+    #[test]
+    fn clock_rollback_is_rejected_before_logging_a_boot() {
+        let first = "boot=1000 cut=no PASS count=1 backups=1\n";
+        let history = boots(first, 1).unwrap();
+        assert_eq!(history.same_boot(0), None);
+        assert_eq!(history.same_boot(800), None);
+        assert_eq!(history.same_boot(940), None);
+        assert_eq!(history.same_boot(941), Some(true));
+        assert_eq!(history.same_boot(1060), Some(false));
+        assert!(
+            boots(
+                &format!("{first}boot=800 cut=yes PASS count=2 backups=1\n"),
+                2
+            )
+            .is_err()
+        );
     }
 
     #[test]

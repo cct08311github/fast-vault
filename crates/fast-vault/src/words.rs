@@ -44,6 +44,7 @@ pub fn describe(e: &Error) -> String {
         Error::SaveInProgress => "上一次儲存還沒完成，請稍候。".into(),
         Error::NewPasswordFirst => "請先設定新的主密碼。".into(),
         Error::WrongPassword => "主密碼不對，或這份檔案已損壞。".into(),
+        Error::MixedOpenFailure => "部分副本讀不到。其他副本的主密碼可能不對，或檔案已損壞。請先確認檔案可以讀取，再試一次。".into(),
         Error::WeakPassword(w) => weak(*w).into(),
         Error::NotInPlace => "最近的內容還沒換上正式檔，請等「已儲存」之後再試。".into(),
         Error::Unread => "有一份較新的內容現在讀不出來，可能正被防毒或其他程式使用。請稍候再試；先開舊的那份，之後會多出兩份不同的內容要選。".into(),
@@ -87,7 +88,7 @@ fn unexpected(e: &Error) -> Option<(&'static str, Cause)> {
             FileError::Missing => files("Missing"),
             FileError::NotRecorded => files("NotRecorded"),
         },
-        Error::Unread => files("Unread"),
+        Error::Unread | Error::MixedOpenFailure => files("Unread"),
         Error::SaveInProgress
         | Error::NewPasswordFirst
         | Error::WrongPassword

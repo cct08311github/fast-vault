@@ -113,6 +113,69 @@ fn second_location_catches_up_including_recovery_files() {
 }
 
 #[test]
+fn a_vanished_recent_backup_or_recovery_is_still_an_error() {
+    for recovery in [true, false] {
+        let d = disk();
+        let s = store(&d);
+        let path = if recovery {
+            s.write_recovery(&K1, NOW, b"recovery").unwrap()
+        } else {
+            s.backup(&K1, 1, NOW, b"latest").unwrap()
+        };
+        d.before_read(move |p| p == path, |disk, p| disk.delete(p));
+        assert_eq!(
+            s.sync_second(NOW),
+            Err(Error::Disk(vault_store::disk::DiskError::NotFound))
+        );
+    }
+}
+
+#[test]
+fn an_outage_or_full_drive_stops_the_current_transfer() {
+    for full in [true, false] {
+        let d = disk();
+        let s = store(&d);
+        let first = s.backup(&K1, 1, NOW - 2, b"one").unwrap();
+        let middle = s.backup(&K1, 2, NOW - 1, b"two").unwrap();
+        let last = s.backup(&K1, 3, NOW, b"three").unwrap();
+        let destination = Path::new("/second/11111111");
+        let first_copy = destination.join(first.file_name().unwrap());
+        let second_copy = destination.join(middle.file_name().unwrap());
+        d.before_read(
+            move |p| p == second_copy,
+            move |disk, _| {
+                if full {
+                    disk.set_full(true);
+                } else {
+                    disk.set_offline(Path::new("/second"), true);
+                }
+                disk.before_read(move |p| p == last, |_, _| panic!("continued after outage"));
+            },
+        );
+        assert!(s.sync_second(NOW).is_err());
+        assert_eq!(d.get(&first_copy).unwrap(), b"one");
+    }
+}
+
+#[test]
+fn a_busy_recovery_is_kept_and_only_one_replacement_is_written() {
+    for unreadable in [true, false] {
+        let d = disk();
+        let s = store(&d);
+        let path = s.write_recovery(&K1, NOW, b"recovery").unwrap();
+        assert_eq!(s.sync_second(NOW), Ok(0));
+        d.put(&path, b"damaged");
+        d.set_closed(&path, unreadable);
+        d.set_busy(&path, !unreadable);
+        for i in 1..=3 {
+            assert!(s.has_recovery(&K1, &vault_store::hash(b"recovery"), NOW + i));
+            assert_eq!(d.get(&path).unwrap(), b"damaged");
+            assert_eq!(contents(&d, &s.layout.period(&K1)).len(), 2);
+        }
+    }
+}
+
+#[test]
 fn an_unreadable_backup_does_not_stop_the_other_copies() {
     let d = disk();
     let s = store(&d);

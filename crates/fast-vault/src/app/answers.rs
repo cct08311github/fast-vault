@@ -40,10 +40,15 @@ impl App {
                 if std::mem::take(&mut self.second).1 {
                     self.update_second();
                 } else if self.layout.second.is_some() {
-                    self.second_failed = verified.is_none();
-                    if let Some(version) = verified {
-                        self.file(FileJob::SecondDone(version));
-                        self.check_code();
+                    match verified {
+                        Ok(Some(version)) => {
+                            self.second_failed = false;
+                            self.file(FileJob::SecondDone(version));
+                            self.check_code();
+                        }
+                        // The pending swap will trigger a fresh verification.
+                        Ok(None) => {}
+                        Err(_) => self.second_failed = true,
                     }
                 }
             }
