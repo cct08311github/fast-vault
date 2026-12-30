@@ -37,9 +37,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.ref }}-${{ github.event.label.name }}-${{ inputs.run }}
-  # Nothing on main is cancelled, so that a release under way is not cut off half
-  # done. A run by hand has `run` in its group, apart from the runs after a push.
+  group: check-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}-${{ github.event.label.name }}-${{ inputs.run }}
+  # On main every commit has a group of its own and nothing is cancelled, so that
+  # no release is dropped or cut off half done. A run by hand has `run` in its
+  # group, apart from the run after the push.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -414,7 +415,16 @@ jobs:
         id: files
         shell: bash
         run: |
-          gh run download "$GITHUB_RUN_ID" --name "FastVault-release-main-$GITHUB_SHA" --dir release
+          # A re-run can leave the files of an earlier attempt under the same name: take the newest of all pages.
+          found=$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.name == "FastVault-release-main-" + env.GITHUB_SHA and (.expired | not)) | "\(.created_at) \(.id)"')
+          id=$(sort <<< "$found" | tail -n 1 | awk '{ print $2 }')
+          if [ -z "$id" ]; then
+            echo "::error::This run has no files named FastVault-release-main-$GITHUB_SHA."
+            exit 1
+          fi
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > artifact.zip
+          unzip -q artifact.zip -d release
           cd release
           version=$(cat version.txt)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
