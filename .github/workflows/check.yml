@@ -70,10 +70,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $metadata = cargo metadata --locked --no-deps --format-version 1
+          # Four parts, the first three those of Cargo.toml.
+          $version = python tools/version.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $version = (($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'fast-vault').version
-          if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+\z') { throw "not a version: $version" }
           # Read without dropping a byte order mark, which the release would not accept either.
           $title = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes("$PWD/tools/release-notes.md")).Split("`n")[0]
           if ($title.EndsWith("`r")) { $title = $title.Substring(0, $title.Length - 1) }
@@ -85,6 +84,8 @@ jobs:
       # What goes into the zip has to name all that is linked into the program.
       - if: env.RELEASE == 'true'
         run: python tools/test_licenses.py
+      - if: env.RELEASE == 'true'
+        run: python tools/test_version.py
       - if: env.RELEASE == 'true'
         run: python tools/licenses.py --check
       - if: env.RELEASE == 'true'
@@ -180,10 +181,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Get-Item target/release/fast-vault.exe).VersionInfo.FileVersion
-          $metadata = cargo metadata --locked --no-deps --format-version 1
+          $wanted = python tools/version.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $wanted = (($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'fast-vault').version
-          if ($version -cne $wanted) { throw "the program says version $version, Cargo.toml $wanted" }
+          if ($version -cne $wanted) { throw "the program says version $version, .cargo/config.toml $wanted" }
           $out = (New-Item -ItemType Directory target/release-files).FullName
           $stage = (New-Item -ItemType Directory target/stage/FastVault).FullName
           Copy-Item target/release/fast-vault.exe "$stage/FastVault.exe"
@@ -427,7 +427,7 @@ jobs:
           unzip -q artifact.zip -d release
           cd release
           version=$(cat version.txt)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$version" =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){3}$ ]]
           title=$(head -n 1 release-notes.md | tr -d '\r')
           if [ "$title" = '## 尚未發佈' ]; then
             echo "Version $version is not to be released yet."

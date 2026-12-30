@@ -207,10 +207,10 @@ CSV，或自己整理的 CSV（Excel 檔請先另存成 CSV）。
 13. 核對下載的檔案
 ------------------
 下載 zip 和同名的 .sha256 檔。在下載資料夾開啟 PowerShell，輸入
-  Get-FileHash FastVault-1.0.0-win-x64.zip -Algorithm SHA256
+  Get-FileHash FastVault-1.0.0.0-win-x64.zip -Algorithm SHA256
 顯示的值要和 .sha256 檔裡的值相同（大小寫不分）。不同就不要執行。
 有安裝 GitHub CLI 的話，還可以確認檔案是由這個專案的建置流程做出來的：
-  gh attestation verify FastVault-1.0.0-win-x64.zip --repo cct08311github/fast-vault
+  gh attestation verify FastVault-1.0.0.0-win-x64.zip --repo cct08311github/fast-vault
 
 
 授權

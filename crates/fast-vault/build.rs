@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=fast-vault.manifest");
     println!("cargo:rerun-if-changed=fast-vault.ico");
     println!("cargo:rerun-if-env-changed=FASTVAULT_COMMIT");
+    println!("cargo:rerun-if-env-changed=FAST_VERSION");
     println!("cargo:rustc-env=FASTVAULT_BUILD={}", build());
     if var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -86,7 +87,7 @@ fn icon(res: &mut Vec<u8>, ico: &[u8]) {
 /// The version, with the commit it was built from where the build is told of
 /// one: every trial has the same version.
 fn build() -> String {
-    let version = var("CARGO_PKG_VERSION").unwrap();
+    let version = var("FAST_VERSION").unwrap();
     let commit = var_os("FASTVAULT_COMMIT").unwrap_or_default();
     if commit.is_empty() {
         return version;
@@ -102,10 +103,21 @@ fn build() -> String {
 
 /// What the properties of the file show.
 fn version() -> Vec<u8> {
-    let version = var("CARGO_PKG_VERSION").unwrap();
-    let part = |name: &str| var(format!("CARGO_PKG_VERSION_{name}")).unwrap();
-    let part = |name: &str| part(name).parse::<u32>().unwrap();
-    let (high, low) = (part("MAJOR") << 16 | part("MINOR"), part("PATCH") << 16);
+    let version = var("FAST_VERSION").unwrap();
+    // The fixed part of the resource has 16 bits for each of the four parts.
+    let parts: Vec<u32> = version
+        .split('.')
+        .map(|n| {
+            u32::from(
+                n.parse::<u16>()
+                    .expect("a part of the version is above 65535"),
+            )
+        })
+        .collect();
+    let [major, minor, patch, fix] = parts[..] else {
+        panic!("FAST_VERSION has not four parts: {version}");
+    };
+    let (high, low) = (major << 16 | minor, patch << 16 | fix);
     let fixed = [
         0xfeef_04bd,
         0x1_0000,

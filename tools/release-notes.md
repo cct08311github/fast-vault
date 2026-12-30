@@ -4,7 +4,7 @@ Windows (x64) 用的離線密碼保險箱，採用公開的 KDBX 4 格式。不�
 
 ## 怎麼用
 
-下載 `FastVault-1.0.0-win-x64.zip`，整個解壓縮後執行 `FastVault\FastVault.exe`。詳細步驟見裡面的 `使用說明.txt`。
+下載 `FastVault-1.0.0.0-win-x64.zip`，整個解壓縮後執行 `FastVault\FastVault.exe`。詳細步驟見裡面的 `使用說明.txt`。
 
 建立保險箱後請務必把復原碼抄下或列印，並設定第二個備份位置。忘記主密碼又沒有復原碼和復原檔，就打不開。
 
@@ -13,11 +13,11 @@ Windows (x64) 用的離線密碼保險箱，採用公開的 KDBX 4 格式。不�
 ## 核對下載
 
 ```powershell
-Get-FileHash FastVault-1.0.0-win-x64.zip -Algorithm SHA256   # 和 .sha256 檔的值相同
-gh attestation verify FastVault-1.0.0-win-x64.zip --repo cct08311github/fast-vault
+Get-FileHash FastVault-1.0.0.0-win-x64.zip -Algorithm SHA256   # 和 .sha256 檔的值相同
+gh attestation verify FastVault-1.0.0.0-win-x64.zip --repo cct08311github/fast-vault
 ```
 
-`FastVault-1.0.0-symbols.zip` 只在分析錯誤日誌時需要。
+`FastVault-1.0.0.0-symbols.zip` 只在分析錯誤日誌時需要。
 
 ## 已知限制
 

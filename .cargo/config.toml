@@ -1,3 +1,7 @@
+# The version of the program; its first three parts are the version in Cargo.toml.
+[env]
+FAST_VERSION = { value = "1.0.0.0", force = true }
+
 # The released program must start on a computer without the Visual C++
 # redistributable, so the C runtime is linked into it (tools/imports.py checks).
 [target.x86_64-pc-windows-msvc]
