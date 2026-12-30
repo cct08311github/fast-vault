@@ -40,6 +40,7 @@ pub fn note_own(e: &VaultError) {
 pub fn describe(e: &Error) -> String {
     match e {
         Error::Vault(e) => vault(e).into(),
+        Error::Files(e @ (FileError::SecondDiffers(_) | FileError::SecondIncomplete { .. })) => second(*e),
         Error::Files(e) => file(e).into(),
         Error::SaveInProgress => "上一次儲存還沒完成，請稍候。".into(),
         Error::NewPasswordFirst => "請先設定新的主密碼。".into(),
@@ -47,7 +48,7 @@ pub fn describe(e: &Error) -> String {
         Error::MixedOpenFailure => "部分副本讀不到。其他副本的主密碼可能不對，或檔案已損壞。請先確認檔案可以讀取，再試一次。".into(),
         Error::WeakPassword(w) => weak(*w).into(),
         Error::NotInPlace => "最近的內容還沒換上正式檔，請等「已儲存」之後再試。".into(),
-        Error::Unread => "有一份較新的內容現在讀不出來，可能正被防毒或其他程式使用。請稍候再試；先開舊的那份，之後會多出兩份不同的內容要選。".into(),
+        Error::Unread => "有一份副本或存檔紀錄暫時讀不到，可能正被其他程式使用。請稍後再試。若要先開可讀的副本，請先確認版本。其他副本會保留，之後可再選擇。".into(),
         Error::RecoveryCode => "復原碼有誤，請照紙上再輸入一次。".into(),
     }
 }
@@ -86,6 +87,7 @@ fn unexpected(e: &Error) -> Option<(&'static str, Cause)> {
             FileError::TooLarge | FileError::Disk(DiskError::TooLarge) => files("TooLarge"),
             FileError::Verify => files("Verify"),
             FileError::SecondDiffers(_) => files("SecondDiffers"),
+            FileError::SecondIncomplete { .. } => files("SecondIncomplete"),
             FileError::NotCovered => files("NotCovered"),
             FileError::Missing => files("Missing"),
             FileError::NotRecorded => files("NotRecorded"),
@@ -135,6 +137,24 @@ fn vault(e: &VaultError) -> &'static str {
     }
 }
 
+pub fn second(error: FileError) -> String {
+    match error {
+        FileError::SecondDiffers(n) => {
+            format!("第二個備份位置有 {n} 個同名檔案內容不同，已保留兩邊的檔案")
+        }
+        FileError::SecondIncomplete { differs, disk } => {
+            let cause = disk.map_or("請確認連線和檔案。", |d| file(&FileError::Disk(d)));
+            format!(
+                "第二個備份位置未完整同步，至少有 {differs} 個同名檔案內容不同，已保留兩邊的檔案。{cause}"
+            )
+        }
+        FileError::Disk(DiskError::Redirected) => {
+            "第二個備份位置不支援連結或掛載資料夾，請選擇實際資料夾".into()
+        }
+        _ => "第二個備份位置未完整同步，請確認連線和檔案".into(),
+    }
+}
+
 fn file(e: &FileError) -> &'static str {
     match e {
         FileError::Disk(DiskError::NotFound) => "找不到檔案或資料夾。",
@@ -148,7 +168,6 @@ fn file(e: &FileError) -> &'static str {
         }
         FileError::Disk(_) => "磁碟讀寫失敗，請確認空間足夠、權限正常。",
         FileError::Verify => "寫入後讀回的內容不一樣，這顆磁碟可能有問題。",
-        FileError::SecondDiffers(_) => "第二個備份位置有同名檔案內容不同，已保留兩邊的檔案。",
         FileError::Random => "系統的亂數產生器沒有回應，請重新開機後再試。",
         _ => "檔案在這段時間內改變了，請再試一次。",
     }

@@ -423,10 +423,8 @@ impl Disk for WinDisk {
     }
 
     fn remove_checked(&self, path: &Path, version: Version) -> Result<(), DiskError> {
-        if let Some((file, _)) = Self::checked_main(path, Some(version))? {
-            retire_held(&file).map_err(|e| told(e))?;
-        }
-        Ok(())
+        let (file, _) = Self::checked_main(path, Some(version))?.ok_or(DiskError::NotFound)?;
+        retire_held(&file).map_err(|e| told(e))
     }
 
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError> {
@@ -525,6 +523,7 @@ mod tests {
         );
         disk.replace_checked(&new, &main, Some(old), hash(b"new"))
             .unwrap();
+        assert_eq!(disk.remove_checked(&new, old), Err(DiskError::NotFound));
         assert_eq!(disk.list(&layout.root).unwrap().len(), 1);
         assert_eq!(disk.read(&main, 8).unwrap(), b"new");
     }

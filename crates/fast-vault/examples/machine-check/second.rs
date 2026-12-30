@@ -14,7 +14,7 @@ use windows::core::HSTRING;
 
 use crate::checks::{Files, Listing, matched_copies};
 use crate::driver::*;
-use crate::observations;
+use crate::observations::{self, SecondSave};
 use crate::report::{Outcome, Report};
 
 const MARKER: &str = "machine-check.marker";
@@ -250,6 +250,25 @@ pub fn run(args: &Args) -> Result<i32, String> {
     report.finish(&args.out()?)
 }
 
+fn check_save(trial: &Trial, report: &mut Report, stage: SecondSave) -> bool {
+    let entry = Entry::made_up();
+    let saved = trial
+        .add(&entry)
+        .and_then(|()| trial.stored())
+        .map(|entries| {
+            entries
+                .iter()
+                .any(|e| e.0 == entry.title && e.1 == entry.password)
+        });
+    let (verdict, name, detail) = stage.check(saved, trial.app.exited());
+    report.check(
+        verdict.map_or(Outcome::Unverified, Outcome::of),
+        name,
+        detail,
+    );
+    verdict == Some(true)
+}
+
 fn steps(
     args: &Args,
     report: &mut Report,
@@ -260,7 +279,9 @@ fn steps(
     trial
         .app
         .key(windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE)?;
-    trial.add(&Entry::made_up())?;
+    if !check_save(trial, report, SecondSave::BeforeDetach) {
+        return Ok(None);
+    }
     let Some(before) = second.synced(local, args.sabotage)? else {
         report.check(
             Outcome::Fail,
@@ -282,22 +303,7 @@ fn steps(
     {
         return Err("無法確認第二位置已離線".into());
     }
-    let entry = Entry::made_up();
-    let saved = trial
-        .add(&entry)
-        .and_then(|()| trial.stored())
-        .map(|entries| {
-            entries
-                .iter()
-                .any(|e| e.0 == entry.title && e.1 == entry.password)
-        });
-    let (verdict, detail) = observations::offline_save(saved, trial.app.exited());
-    report.check(
-        verdict.map_or(Outcome::Unverified, Outcome::of),
-        "第二位置不在時照常存檔",
-        detail,
-    );
-    if verdict != Some(true) {
+    if !check_save(trial, report, SecondSave::Offline) {
         return Ok(None);
     }
 
@@ -322,7 +328,9 @@ fn steps(
     if behind == 0 {
         return Err("沒有可核對的離線備份".into());
     }
-    trial.add(&Entry::made_up())?;
+    if !check_save(trial, report, SecondSave::AfterAttach) {
+        return Ok(None);
+    }
     let Some(expected) = second.synced(local, false)? else {
         report.check(
             Outcome::Fail,

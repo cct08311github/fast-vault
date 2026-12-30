@@ -57,7 +57,7 @@ pub fn parts(app: &App) -> Vec<Part> {
         (Screen::Looking, _) => vec![title("FastVault"), dim("正在讀取保險箱…")],
         (Screen::Stuck(e), _) => vec![
             title(match e {
-                Error::Unread => "較新的內容讀不到",
+                Error::Unread => "部分存檔資料讀不到",
                 _ => "保險箱的資料夾讀不到",
             }),
             text(match e {
@@ -73,7 +73,7 @@ pub fn parts(app: &App) -> Vec<Part> {
             P::Buttons(match e {
                 Error::Unread => vec![
                     act(Act::Look, "再試一次", B::Primary),
-                    act(Act::LookPast, "先開舊的那份", B::Normal),
+                    act(Act::LookPast, "先開可讀的副本", B::Normal),
                 ],
                 _ => vec![act(Act::Look, "再試一次", B::Primary)],
             }),
@@ -1101,10 +1101,8 @@ fn settings(app: &App) -> Vec<Part> {
         None => "沒有設定".into(),
     };
     parts.push(value("第二個備份位置", place, buttons));
-    if let Some(error @ vault_store::Error::Disk(vault_store::disk::DiskError::Redirected)) =
-        app.second_error
-    {
-        parts.push(text(words::describe(&Error::Files(error))));
+    if let Some(error) = app.second_error {
+        parts.push(text(words::second(error)));
     }
     let last = app.state.second_ok.map(|t| words::minute(app.now.local(t)));
     let last = match (&s.second, last) {
@@ -1166,16 +1164,7 @@ pub fn alerts(app: &App) -> Vec<(Alert, String)> {
     );
     let second = app.settings.second.is_some();
     if second && let Some(error) = app.second_error {
-        let warning = match error {
-            vault_store::Error::SecondDiffers(n) => {
-                format!("第二個備份位置有 {n} 個同名檔案內容不同，已保留兩邊的檔案")
-            }
-            vault_store::Error::Disk(vault_store::disk::DiskError::Redirected) => {
-                "第二個備份位置不支援連結或掛載資料夾，請選擇實際資料夾".into()
-            }
-            _ => "第二個備份位置未完整同步，請確認連線和檔案".into(),
-        };
-        add(true, Alert::SecondOld, &warning);
+        add(true, Alert::SecondOld, &words::second(error));
     }
     add(!second, Alert::NoSecond, "備份都在同一顆硬碟");
     add(

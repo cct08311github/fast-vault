@@ -276,6 +276,40 @@ fn the_recovery_code_leads_to_a_new_password() {
 }
 
 #[test]
+fn a_busy_staged_original_does_not_label_the_installed_copy_as_older() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let main = layout().main();
+    let initial = disk.get(&main).unwrap();
+    disk.set_busy(&main, true);
+    s.add("current entry", "u", SECRET);
+    disk.set_busy(&main, false);
+    drop(s);
+    let start = vault_store::Store::new(&disk, layout()).startup().unwrap();
+    let revision = start.state.unwrap().current.unwrap().revision;
+    let previous = layout()
+        .root
+        .join(vault_store::names::previous_name(revision).unwrap());
+    let waiting = &start.pending[0].path;
+    let newest = disk.get(waiting).unwrap();
+    disk.put(&previous, &initial);
+    disk.put(&main, &newest);
+    disk.delete(waiting);
+    disk.set_closed(&previous, true);
+    let mut s = Stage::new(&disk);
+    s.sees("部分存檔資料讀不到");
+    s.sees("先開可讀的副本");
+    assert!(!s.words().contains("較新的內容"));
+    assert!(!s.words().contains("先開舊的"));
+    disk.set_closed(&previous, false);
+    s.click(Act::Look);
+    s.unlock(ONE);
+    s.sees("current entry");
+    assert_eq!(disk.get(&main).unwrap(), newest);
+}
+
+#[test]
 fn unread_newer_content_and_a_swapped_vault_are_not_passed_over() {
     let disk = FakeDisk::new();
     let mut s = Stage::new(&disk);
@@ -290,9 +324,9 @@ fn unread_newer_content_and_a_swapped_vault_are_not_passed_over() {
     let waiting = waiting.next().unwrap();
     disk.set_closed(&waiting, true);
     let mut s = Stage::new(&disk);
-    s.sees("較新的內容讀不到");
+    s.sees("部分存檔資料讀不到");
     s.click(Act::Look);
-    s.sees("較新的內容讀不到");
+    s.sees("部分存檔資料讀不到");
     disk.set_closed(&waiting, false);
     s.click(Act::Look);
     s.unlock(ONE);
@@ -567,7 +601,10 @@ fn second_copy_mismatch_and_switch_to_an_offline_folder() {
     let files = vault_store::Files::new(&disk, active.clone());
     let count = files.sync_second(s.now.secs).unwrap();
     assert_eq!(count, 1);
-    let lane = matches!(second(&disk, active, s.now.secs), Done::Second(Ok(Some(_))));
+    let lane = matches!(
+        second(&disk, active.clone(), s.now.secs),
+        Done::Second(Ok(Some(_)))
+    );
     let before = s.app.state.second_ok;
     s.now.secs += 8;
     s.add("sample", "test-user", "test-only-b");
@@ -580,6 +617,16 @@ fn second_copy_mismatch_and_switch_to_an_offline_folder() {
     );
     s.sees("同名檔案內容不同");
     assert_eq!(after, before);
+    let main = layout().main();
+    let current = disk.get(&main).unwrap();
+    disk.put(&main, b"stale record");
+    let done = second(&disk, active, s.now.secs);
+    disk.put(&main, &current);
+    s.app.done(0, done);
+    s.place();
+    s.sees("未完整同步");
+    s.sees("至少有 1 個同名檔案內容不同");
+    assert_eq!(s.app.state.second_ok, before);
     s.act(Act::PickSecond);
     let offline = PathBuf::from("/offline");
     disk.set_offline(&offline, true);
@@ -1834,7 +1881,7 @@ fn a_draft_not_yet_written_is_told_on_every_page_of_the_gate() {
     s.app.screen = Screen::Stuck(vault_flow::Error::Unread);
     s.app.open();
     s.sees("有一筆草稿還沒寫入磁碟");
-    s.sees("較新的內容讀不到");
+    s.sees("部分存檔資料讀不到");
 }
 
 /// The box of this kind, and whether the field is marked to be hidden.

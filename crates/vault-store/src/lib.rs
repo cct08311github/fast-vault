@@ -41,6 +41,11 @@ pub enum Error {
     Verify,
     /// Existing files in the second location differed and were left intact.
     SecondDiffers(u32),
+    /// The transfer also failed, so the known difference count is a lower bound.
+    SecondIncomplete {
+        differs: u32,
+        disk: Option<DiskError>,
+    },
     /// A copy on disk was neither chosen nor listed as unchosen.
     NotCovered,
     /// The named copy or location does not exist.
@@ -161,18 +166,23 @@ impl<'a> Files<'a> {
                 return Err(Error::Verify);
             }
             self.patiently(|| self.disk.rename(tmp, path))?;
-            match self.disk.sync(path) {
-                // Somebody is looking at the finished file. The content was
-                // synced before, and Windows writes a move through.
-                Err(DiskError::Busy) => Ok(()),
-                synced => Ok(synced.inspect_err(|_| {
-                    let _ = self.disk.remove(path);
-                })?),
-            }
+            Ok(())
         })();
-        if written.is_err() {
+        if let Err(error) = written {
             let _ = self.disk.remove(tmp);
+            return Err(error);
         }
-        written
+        // The temporary name is no longer ours. A failed final sync can
+        // only roll back the exact bytes just installed, even for copies
+        // without a revision number.
+        match self.disk.sync(path) {
+            // Somebody is looking at the finished file. The content was
+            // synced before, and Windows writes a move through.
+            Ok(()) | Err(DiskError::Busy) => Ok(()),
+            Err(error) => {
+                let _ = self.disk.remove_checked(path, state::Version::of(bytes, 0));
+                Err(error.into())
+            }
+        }
     }
 }

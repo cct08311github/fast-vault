@@ -363,7 +363,7 @@ fn differing_copies_protect_only_their_own_period_without_certifying_the_transfe
         };
         let other = earlier.join(original.file_name().unwrap());
         d.put(&other, b"keep this copy");
-        s.backup(&K2, 2, NOW + 1, b"also keep").unwrap();
+        let another = s.backup(&K2, 2, NOW + 1, b"also keep").unwrap();
         for (key, dir) in [(&K1, current), (&K2, earlier)] {
             for i in 0..24 {
                 let old = s.backup(key, 0, NOW - 900 * 86_400 + i, b"old").unwrap();
@@ -373,9 +373,26 @@ fn differing_copies_protect_only_their_own_period_without_certifying_the_transfe
         }
         // A stale record must not allow cleanup even of a matching period.
         d.put(&main_path(), V2);
-        assert!(s.sync_current_to_second(NOW + 2).is_err());
+        assert_eq!(
+            s.sync_current_to_second(NOW + 2),
+            Err(vault_store::Error::SecondIncomplete {
+                differs: 1,
+                disk: None
+            })
+        );
         assert_eq!(contents(&d, current).len(), 25);
         d.put(&main_path(), V1);
+        d.set_closed(&another, true);
+        assert_eq!(
+            s.sync_current_to_second(NOW + 2),
+            Err(vault_store::Error::SecondIncomplete {
+                differs: 1,
+                disk: Some(DiskError::Busy)
+            })
+        );
+        assert_eq!(contents(&d, current).len(), 25);
+        assert_eq!(s.state().unwrap().second_ok, Some(NOW));
+        d.set_closed(&another, false);
         assert_eq!(
             s.sync_current_to_second(NOW + 3),
             Err(vault_store::Error::SecondDiffers(1))
@@ -736,6 +753,116 @@ fn neither_recorded_nor_swapped_means_not_saved() {
         assert_eq!(d.files(), files);
         assert!(!s.state_unsaved());
     }
+}
+
+#[test]
+fn an_unrecorded_save_never_takes_back_a_different_file() {
+    let d = with_v1();
+    let mut s = store(&d);
+    let state = s.state();
+    d.set_read_only(&layout().state(), true);
+    d.before_read(
+        |p| p.extension().is_some_and(|e| e == "partial"),
+        |disk, _| {
+            let pending = disk
+                .files()
+                .into_iter()
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .starts_with("vault.pending-")
+                })
+                .unwrap();
+            disk.put(&pending, V3);
+        },
+    );
+    let report = save(&mut s, V2, 2, Some((V1, 1)));
+    assert_eq!(report.outcome, Outcome::ChangedElsewhere);
+    assert_eq!(main_of(&d).unwrap(), V1);
+    assert_eq!(pending_of(&s, &d), [V3]);
+    assert!(backups(&d).contains(&V2.to_vec()));
+    assert_eq!(s.state(), state);
+}
+
+#[test]
+fn a_failed_final_sync_does_not_remove_a_changed_copy() {
+    let d = disk();
+    let s = store(&d);
+    d.before_read(
+        |p| p.extension().is_some_and(|e| e == "partial"),
+        |disk, path| {
+            // Rename the verified temporary, then fail at the final sync.
+            let destination = path.with_extension("").with_extension("");
+            disk.set_fail_sync(true);
+            disk.put_at(1, &destination, V3);
+        },
+    );
+    assert!(s.backup(&K1, 2, NOW, V2).is_err());
+    assert!(!d.put_pending());
+    assert_eq!(backups(&d), [V3]);
+}
+
+#[test]
+fn an_unrecorded_save_keeps_a_changed_backup_during_rollback() {
+    let d = with_v1();
+    let mut s = store(&d);
+    d.set_read_only(&layout().state(), true);
+    d.set_busy(&main_path(), true);
+    d.before_read(
+        |p| p.extension().is_some_and(|e| e == "partial"),
+        |disk, path| {
+            // The next two operations finish the backup. The main file is
+            // busy, so taking back the waiting file is the next write.
+            let copy = path.with_extension("").with_extension("");
+            disk.put_at(2, &copy, V3);
+        },
+    );
+    let report = save(&mut s, V2, 2, Some((V1, 1)));
+    assert_eq!(
+        report.outcome,
+        Outcome::Failed(vault_store::Error::NotRecorded)
+    );
+    assert!(!d.put_pending());
+    assert_eq!(main_of(&d).unwrap(), V1);
+    assert!(pending_of(&s, &d).is_empty());
+    assert!(backups(&d).contains(&V1.to_vec()));
+    assert!(backups(&d).contains(&V3.to_vec()));
+}
+
+#[test]
+fn an_unrecorded_save_that_already_moved_keeps_its_record_and_backup() {
+    let d = with_v1();
+    let mut s = store(&d);
+    d.set_read_only(&layout().state(), true);
+    d.before_read(
+        |p| p.extension().is_some_and(|e| e == "partial"),
+        |disk, _| {
+            let pending = disk
+                .files()
+                .into_iter()
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .starts_with("vault.pending-")
+                })
+                .unwrap();
+            disk.put(&main_path(), V2);
+            disk.delete(&pending);
+        },
+    );
+    let report = save(&mut s, V2, 2, Some((V1, 1)));
+    assert_eq!(report.outcome, Outcome::RecordsMismatch);
+    assert!(s.state_unsaved());
+    assert_eq!(s.state().unwrap().pending, Some(Version::of(V2, 2)));
+    assert!(backups(&d).contains(&V2.to_vec()));
+    d.set_read_only(&layout().state(), false);
+    assert_eq!(s.retry_swap().unwrap().0, Swap::Done);
+    assert_eq!(main_of(&d).unwrap(), V2);
+    assert!(!s.state_unsaved());
 }
 
 #[test]

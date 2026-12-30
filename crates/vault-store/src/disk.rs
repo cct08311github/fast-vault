@@ -66,7 +66,9 @@ pub trait Disk: Sync {
         }
     }
     fn remove(&self, path: &Path) -> Result<(), DiskError>;
-    /// Only retire the version that was explicitly replaced.
+    /// Only retire the expected content. Return NotFound when the name is
+    /// gone: a waiting file may have moved into place already. Platforms
+    /// with file sharing controls keep the checked file open until removal.
     fn remove_checked(&self, path: &Path, version: Version) -> Result<(), DiskError> {
         if crate::hash(&self.read(path, crate::MAX_FILE)?) != version.hash {
             return Err(DiskError::AlreadyExists);

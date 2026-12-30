@@ -32,6 +32,7 @@ enum Transfer {
     Retired,
 }
 
+#[derive(Default)]
 struct Transferred {
     differs: u32,
     // A different recovery file protects its whole period too.
@@ -412,12 +413,15 @@ impl Files<'_> {
 
     /// Copy without deleting anything. The newest available source may be
     /// older than the main file if its local backup failed.
-    fn transfer_second(&self, second: &Path, now: i64) -> Result<Transferred, Error> {
+    fn transfer_second(
+        &self,
+        second: &Path,
+        now: i64,
+        transferred: &mut Transferred,
+    ) -> Result<(), Error> {
         // Never create the location itself: an unplugged drive must not turn
         // into a folder on the local disk.
         self.disk.list(second)?;
-        let mut differs = 0u32;
-        let mut keep_all = BTreeSet::new();
         let mut failure = None;
         // Newest verified copy of each folder.
         let mut newest = BTreeMap::new();
@@ -434,8 +438,8 @@ impl Files<'_> {
                 Ok(Transfer::Verified) => {}
                 Ok(Transfer::Retired) => continue,
                 Ok(Transfer::Different) => {
-                    differs = differs.saturating_add(1);
-                    keep_all.insert(dir);
+                    transferred.differs = transferred.differs.saturating_add(1);
+                    transferred.keep_all.insert(dir);
                     continue;
                 }
                 Err(e) => {
@@ -465,15 +469,11 @@ impl Files<'_> {
         if let Some(e) = failure {
             return Err(e);
         }
-        let newest = newest
+        transferred.newest = newest
             .into_iter()
             .map(|(dir, (_, path))| (dir, path))
             .collect();
-        Ok(Transferred {
-            differs,
-            keep_all,
-            newest,
-        })
+        Ok(())
     }
 
     /// Transfer standalone backups, returning how many existing copies differ.
@@ -482,7 +482,8 @@ impl Files<'_> {
         let Some(second) = &self.layout.second else {
             return Ok(0);
         };
-        let transferred = self.transfer_second(second, now)?;
+        let mut transferred = Transferred::default();
+        self.transfer_second(second, now, &mut transferred)?;
         if matches!(self.read(&self.layout.state()), Err(DiskError::NotFound))
             && matches!(self.read(&self.layout.main()), Err(DiskError::NotFound))
         {
@@ -496,14 +497,32 @@ impl Files<'_> {
     /// retention, and leave all reads of the second location on this lane.
     /// Ok(None) means the transfer worked but the main file is still waiting.
     pub fn sync_current_to_second(&self, now: i64) -> Result<Option<VerifiedSecond>, Error> {
+        let mut transferred = Transferred::default();
+        let result = self.verify_current_second(now, &mut transferred);
+        match (result, transferred.differs) {
+            (result, 0) => result,
+            (Ok(_), n) => Err(Error::SecondDiffers(n)),
+            (Err(error), differs) => Err(Error::SecondIncomplete {
+                differs,
+                disk: match error {
+                    Error::Disk(e) => Some(e),
+                    _ => None,
+                },
+            }),
+        }
+    }
+
+    fn verify_current_second(
+        &self,
+        now: i64,
+        transferred: &mut Transferred,
+    ) -> Result<Option<VerifiedSecond>, Error> {
         let second = self.layout.second.as_ref().ok_or(Error::Missing)?;
         let location = self.second_location().ok_or(Error::Missing)?;
-        let mut transferred = self.transfer_second(second, now)?;
-        let difference =
-            (transferred.differs != 0).then_some(Error::SecondDiffers(transferred.differs));
+        self.transfer_second(second, now, transferred)?;
         let state = self.state_on_disk()?.ok_or(Error::Missing)?;
         if state.pending.is_some() {
-            return difference.map_or(Ok(None), Err);
+            return Ok(None);
         }
         let current = state.current.ok_or(Error::Missing)?;
         let period = self
@@ -521,7 +540,7 @@ impl Files<'_> {
                         .read(&dir.join(&item.name))
                         .is_ok_and(|b| hash(&b) == current.hash)
             })
-            .ok_or(difference.unwrap_or(Error::Verify))?;
+            .ok_or(Error::Verify)?;
         // The state write can fail along with the backup. An old state
         // and its matching copy must not authorize retention either.
         if hash(&self.read_patiently(&self.layout.main(), MAX_FILE)?) != current.hash {
@@ -532,9 +551,6 @@ impl Files<'_> {
         transferred.retain(self, now);
         if hash(&self.read(&protected)?) != current.hash {
             return Err(Error::Verify);
-        }
-        if let Some(error) = difference {
-            return Err(error);
         }
         Ok(Some(VerifiedSecond {
             version: current,

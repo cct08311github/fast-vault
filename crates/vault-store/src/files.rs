@@ -440,11 +440,12 @@ impl Store<'_> {
             }
             // Neither recorded nor in place: take it back. A file that is
             // gone was moved after all, so its content must stay recorded.
-            let taken_back = self.patiently(|| self.disk.remove(&path));
+            let taken_back = self.patiently(|| self.disk.remove_checked(&path, new));
             if taken_back != Err(DiskError::NotFound) {
-                // While the file is still there, so is its backup.
+                // Keep the backup if the waiting file changed or is still
+                // in use. The backup itself may have changed as well.
                 if let (Ok(()), Ok(backup)) = (taken_back, &verified) {
-                    let _ = self.disk.remove(backup);
+                    let _ = self.patiently(|| self.disk.remove_checked(backup, new));
                 }
                 // A main file changed meanwhile is the more useful report.
                 return match outcome {

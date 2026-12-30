@@ -63,13 +63,34 @@ pub fn saved_file(read: std::io::Result<Vec<u8>>) -> Result<Locked, SaveProblem>
     Locked::parse(&bytes).map_err(|_| SaveProblem::Failed("保險箱檔格式錯誤或已損壞"))
 }
 
-pub fn offline_save(saved: Result<bool, SaveProblem>, exited: bool) -> (Option<bool>, String) {
-    match saved {
-        Err(SaveProblem::Failed(why)) => (Some(false), why.into()),
-        Ok(false) => (Some(false), "正式檔沒有新增的內容".into()),
-        _ if exited => (Some(false), "存檔期間 FastVault 意外結束".into()),
-        Err(SaveProblem::Unverified(why)) => (None, why),
-        Ok(true) => (Some(true), String::new()),
+pub enum SecondSave {
+    BeforeDetach,
+    Offline,
+    AfterAttach,
+}
+
+impl SecondSave {
+    pub fn check(
+        &self,
+        saved: Result<bool, SaveProblem>,
+        exited: bool,
+    ) -> (Option<bool>, &'static str, String) {
+        let name = match self {
+            Self::BeforeDetach => "第二位置離線前存檔",
+            Self::Offline => "第二位置不在時照常存檔",
+            Self::AfterAttach => "第二位置接回後存檔",
+        };
+        let (verdict, mut detail) = match saved {
+            Err(SaveProblem::Failed(why)) => (Some(false), why.into()),
+            Ok(false) => (Some(false), "正式檔沒有新增的內容".into()),
+            _ if exited => (Some(false), "存檔期間 FastVault 意外結束".into()),
+            Err(SaveProblem::Unverified(why)) => (None, why),
+            Ok(true) => (Some(true), String::new()),
+        };
+        if verdict != Some(true) && matches!(self, Self::Offline) {
+            detail.push_str("。工具尚未接回第二位置，請確認並手動接回");
+        }
+        (verdict, name, detail)
     }
 }
 
@@ -135,18 +156,34 @@ mod tests {
     }
 
     #[test]
-    fn offline_save_distinguishes_failures_from_incomplete_observations() {
-        let unreadable = || Err(SaveProblem::from("read failed".to_owned()));
-        assert_eq!(offline_save(unreadable(), false).0, None);
-        assert_eq!(offline_save(unreadable(), true).0, Some(false));
-        let failure = Err(SaveProblem::Failed("cannot open"));
-        assert_eq!(
-            offline_save(failure, true),
-            (Some(false), "cannot open".into())
-        );
-        assert_eq!(offline_save(Ok(false), false).0, Some(false));
-        assert_eq!(offline_save(Ok(true), true).0, Some(false));
-        assert_eq!(offline_save(Ok(true), false).0, Some(true));
+    fn each_second_location_save_keeps_its_verdict_and_original_error() {
+        use SecondSave::*;
+        for stage in [BeforeDetach, Offline, AfterAttach] {
+            let before = Some([1; 32]);
+            let unchanged = || saved(before, before).map(|()| true);
+            let unreadable = || Err(SaveProblem::from("read failed".to_owned()));
+            let (verdict, title, detail) = stage.check(Ok(true), false);
+            assert_eq!(verdict, Some(true));
+            assert!(!title.is_empty());
+            assert!(detail.is_empty());
+            for exited in [false, true] {
+                let (verdict, _, detail) = stage.check(unchanged(), exited);
+                assert_eq!(verdict, Some(false));
+                assert!(detail.starts_with("項目沒有存檔"));
+                assert_eq!(detail.contains("未接回"), matches!(stage, Offline));
+                let (verdict, _, detail) =
+                    stage.check(Err(SaveProblem::Failed("cannot open")), exited);
+                assert_eq!(verdict, Some(false));
+                assert!(detail.starts_with("cannot open"));
+                assert_eq!(stage.check(Ok(false), exited).0, Some(false));
+            }
+            let (verdict, _, detail) = stage.check(unreadable(), false);
+            assert_eq!(verdict, None);
+            assert!(detail.starts_with("read failed"));
+            assert_eq!(detail.contains("未接回"), matches!(stage, Offline));
+            assert_eq!(stage.check(unreadable(), true).0, Some(false));
+            assert_eq!(stage.check(Ok(true), true).0, Some(false));
+        }
     }
 
     #[test]
@@ -159,5 +196,7 @@ mod tests {
         assert_eq!(after_close(check(), Ok(())), check());
         assert_eq!(after_close(Ok(()), close()), close());
         assert_eq!(after_close(Ok(7), Ok(())), Ok(7));
+        assert_eq!(after_close(Ok(None::<u8>), Ok(())), Ok(None));
+        assert!(after_close(Ok(Some(7)), close()).is_err());
     }
 }
