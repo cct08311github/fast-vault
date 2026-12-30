@@ -21,6 +21,7 @@ Codex 直接讀這份檔案；Claude Code 經由 `CLAUDE.md` 讀同一份。只�
 
 ## 這個儲存庫要注意的事
 
+- **合併到 `main` 時，若 `tools/release-notes.md` 的第一行寫了還沒發佈的版本號，會自動發佈。** 平常保持 `## 尚未發佈`。改成版本號前要先完成全版審查並取得使用者同意，步驟見 [docs/release.md](docs/release.md)。
 - 同一輪的修改收齊、本機與 Wine 都通過後才貼標籤；只改文件或檢查設定時不貼；連續兩次失敗就先在本機查原因。Wine 通過不能代替 Windows。發佈的那個提交一定要通過 `check-release`。
 - **設計第 9 節（供應密碼給 FastRemote）不可動工，要重新設計並再評審。**
 - 密碼學運算用現成套件，不自創。`keepass` 套件只當測試對照。
