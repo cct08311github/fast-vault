@@ -72,8 +72,14 @@ pub fn layout() -> Layout {
 
 impl<'a> Stage<'a> {
     pub fn new(disk: &'a FakeDisk) -> Self {
+        Self::with_settings(disk, Settings::default())
+    }
+
+    pub fn with_settings(disk: &'a FakeDisk, settings: Settings) -> Self {
+        let mut paths = layout();
+        paths.second.clone_from(&settings.second);
         let mut stage = Self {
-            app: App::new(Settings::default(), layout(), MEMORY),
+            app: App::new(settings, paths.clone(), MEMORY),
             view: View::default(),
             now: Now {
                 ms: 1_000_000,
@@ -82,8 +88,8 @@ impl<'a> Stage<'a> {
                 zone: 8 * 3600,
                 exposed: false,
             },
-            files: FileLane::new(disk, layout(), MEMORY),
-            drafts: DraftLane::new(Store::new(disk, layout()).files(), MEMORY),
+            files: FileLane::new(disk, paths.clone(), MEMORY),
+            drafts: DraftLane::new(Store::new(disk, paths).files(), MEMORY),
             disk,
             answers: VecDeque::new(),
             wants: Vec::new(),
@@ -99,7 +105,7 @@ impl<'a> Stage<'a> {
                 Job::File(job) => self.files.run(job, self.now.secs),
                 Job::Draft(job) => self.drafts.run(job, self.now.secs),
                 Job::Second(layout) => Some(second(self.disk, layout, self.now.secs)),
-                Job::Outside(job) => Some(outside(job)),
+                Job::Outside(job) => Some(outside(self.disk, job)),
             };
             self.answers.extend(done.map(|d| (epoch, d)));
         }

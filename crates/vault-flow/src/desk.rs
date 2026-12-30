@@ -24,6 +24,8 @@ pub enum Place {
     Main,
     /// Written in full but not yet in place.
     Pending,
+    /// The main file held aside during an interrupted swap.
+    Previous,
     Backup,
 }
 
@@ -175,7 +177,12 @@ impl<'a> Desk<'a> {
         let mut pending = Vec::new();
         for p in &start.pending {
             if p.hash.is_some() {
-                pending.push(self.copy(p.path.clone(), Place::Pending, Some(p.revision), None)?);
+                let place = if p.is_previous() {
+                    Place::Previous
+                } else {
+                    Place::Pending
+                };
+                pending.push(self.copy(p.path.clone(), place, Some(p.revision), None)?);
             }
         }
         let main = match start.main {
@@ -187,7 +194,11 @@ impl<'a> Desk<'a> {
         Ok(match start.action {
             Action::Open | Action::FinishRecord => Look::Ready(main.into_iter().collect()),
             Action::Swap | Action::ConfirmPassword => {
-                Look::Ready(pending.into_iter().chain(main).collect())
+                let mut copies: Vec<_> = pending.into_iter().chain(main).collect();
+                if let Some(saved) = start.state.as_ref().and_then(|s| s.pending) {
+                    copies.sort_by_key(|c| c.hash != saved.hash);
+                }
+                Look::Ready(copies)
             }
             Action::Ask => Look::Choose(main.into_iter().chain(pending).collect()),
             Action::ChooseReplacement => {
@@ -264,13 +275,18 @@ impl<'a> Desk<'a> {
 
     /// All readable backups, newest first, from both locations.
     pub fn backups(&self) -> Result<Vec<Copy>> {
+        self.backups_with_warning().map(|(found, _)| found)
+    }
+
+    /// The restore page must say when another location or file was unreadable.
+    pub fn backups_with_warning(&self) -> Result<(Vec<Copy>, Option<Error>)> {
         let (found, unreadable) = self.list_backups();
         if found.is_empty()
             && let Some(e) = unreadable
         {
             return Err(e);
         }
-        Ok(found)
+        Ok((found, unreadable))
     }
 
     fn list_backups(&self) -> (Vec<Copy>, Option<Error>) {

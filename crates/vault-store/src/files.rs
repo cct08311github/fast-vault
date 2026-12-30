@@ -94,6 +94,21 @@ pub struct Pending {
     pub hash: Option<Hash>,
 }
 
+impl Pending {
+    /// The name identifies a staged original, not proof of its contents.
+    pub fn is_previous(&self) -> bool {
+        self.path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with(names::PREVIOUS))
+    }
+
+    fn previous(&self, original: Option<Version>) -> bool {
+        self.is_previous()
+            && original.is_some_and(|v| self.revision == v.revision && self.hash == Some(v.hash))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Open the main file.
@@ -158,7 +173,13 @@ fn classify(main: MainFile, state: Option<&State>, pending: &mut Vec<Pending>) -
     let recorded = state.and_then(|s| s.pending).map(|v| v.hash);
     let current = state.and_then(|s| s.current).map(|v| v.hash);
     drop_replaced(main_hash, state, pending);
+    // Between the two moves the original has its own name. Only a complete
+    // record and a matching saved file can authorize finishing that swap.
+    let interrupted = recorded.is_some() && (main == MainFile::Missing || main_hash == recorded);
     let others = pending.iter().any(|p| {
+        if interrupted && p.previous(state.and_then(|s| s.current)) {
+            return false;
+        }
         p.hash
             .is_none_or(|h| Some(h) != main_hash && Some(h) != recorded)
     });
@@ -225,7 +246,14 @@ impl Store<'_> {
         let unproven = state
             .as_ref()
             .is_some_and(|s| s.changes_password() && s.pending.map(|v| v.hash) != self.confirmed);
-        if action == Action::Swap && unproven {
+        // A restart can also interrupt a password change after installing
+        // the new file but before retiring the old one. Keep both choices
+        // until the user has opened one of them.
+        let retires_old = action == Action::FinishRecord
+            && pending
+                .iter()
+                .any(|p| p.previous(state.as_ref().and_then(|s| s.current)));
+        if (action == Action::Swap || retires_old) && unproven {
             action = Action::ConfirmPassword;
         }
         Ok(Startup {
@@ -387,7 +415,7 @@ impl Store<'_> {
         let noted = self.write_state(&state).is_ok();
         if noted {
             self.confirmed = Some(new.hash);
-            self.drop_superseded(&mut state);
+            self.drop_superseded(&mut state, None);
             // What is on disk names more replaced files, which does no harm.
             self.hold(state.clone(), true);
         }
@@ -397,7 +425,7 @@ impl Store<'_> {
         warnings.backup_not_updated |= verified.is_err();
 
         // 7. Put it in place.
-        let outcome = match self.swap(&path, new.hash, original.map(|v| v.hash)) {
+        let outcome = match self.swap(&path, new.hash, original) {
             Swapped::Done => Outcome::Saved,
             Swapped::Waiting => Outcome::SavedPendingSwap,
             Swapped::Refused => {
@@ -441,7 +469,7 @@ impl Store<'_> {
 
     /// Moves `pending` over the main file, provided that is still `original`
     /// or absent.
-    fn swap(&self, pending: &Path, new: Hash, original: Option<Hash>) -> Swapped {
+    fn swap(&self, pending: &Path, new: Hash, original: Option<Version>) -> Swapped {
         let main = self.layout.main();
         for attempt in 0..=RETRIES {
             if attempt > 0 {
@@ -471,18 +499,18 @@ impl Store<'_> {
     /// Records that the waiting content `new` is the main file. False if that
     /// is only held in memory.
     fn finish(&mut self, mut state: State, new: Version) -> bool {
-        state.current = Some(new);
+        let previous = state.current.replace(new);
         state.current_key_id = state.pending_key_id.take();
         state.pending = None;
         // A second copy of what is now the main file is of no use either.
         state.superseded.push(new.hash);
-        self.drop_superseded(&mut state);
+        self.drop_superseded(&mut state, previous);
         self.commit(state)
     }
 
     /// Removes the waiting files that were replaced, and remembers those that
     /// are still there.
-    fn drop_superseded(&self, state: &mut State) {
+    fn drop_superseded(&self, state: &mut State, previous: Option<Version>) {
         let Ok(pending) = self.pending_files() else {
             return;
         };
@@ -494,8 +522,17 @@ impl Store<'_> {
             false => Vec::new(),
         };
         for p in &pending {
-            if let Some(h) = p.hash.filter(replaced)
-                && self.disk.remove(&p.path).is_err()
+            if let Some(h) = p.hash.filter(|h| replaced(h) || p.previous(previous))
+                && self
+                    .disk
+                    .remove_checked(
+                        &p.path,
+                        Version {
+                            hash: h,
+                            revision: p.revision,
+                        },
+                    )
+                    .is_err()
                 && !left.contains(&h)
             {
                 left.push(h);
@@ -535,11 +572,18 @@ impl Store<'_> {
             if self.disk.sync(&self.layout.main()).is_err() {
                 return Ok((Swap::Waiting, warnings));
             }
+            // Startup inspected the main file before scanning its siblings.
+            // Do not retire the staged original on a stale observation.
+            match self.main_file() {
+                MainFile::Present(h) if h == new.hash => {}
+                MainFile::Busy => return Ok((Swap::Waiting, warnings)),
+                _ => return Ok((Swap::NeedsChoice, warnings)),
+            }
         } else {
             let Some(file) = start.pending.iter().find(|p| p.hash == Some(new.hash)) else {
                 return Ok((Swap::NeedsChoice, warnings));
             };
-            match self.swap(&file.path, new.hash, state.current.map(|v| v.hash)) {
+            match self.swap(&file.path, new.hash, state.current) {
                 Swapped::Done => {}
                 Swapped::Waiting => return Ok((Swap::Waiting, warnings)),
                 Swapped::Refused => {
@@ -701,7 +745,7 @@ impl Store<'_> {
             .collect();
         self.confirmed = chosen_hash;
         warnings.state_not_written = !self.commit(state.clone());
-        self.drop_superseded(&mut state);
+        self.drop_superseded(&mut state, None);
         let written = !self.state_unsaved();
         self.hold(state.clone(), written);
         let Some(new) = waiting else {
@@ -711,7 +755,7 @@ impl Store<'_> {
             return Ok((Swap::Done, warnings));
         };
         let file = find(new.hash).ok_or(Error::Missing)?;
-        let swap = match self.swap(&file.path, new.hash, main_hash) {
+        let swap = match self.swap(&file.path, new.hash, state.current) {
             Swapped::Done => {
                 warnings.state_not_written = !self.finish(state, new);
                 Swap::Done

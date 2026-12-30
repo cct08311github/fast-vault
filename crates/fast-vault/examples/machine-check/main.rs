@@ -12,6 +12,8 @@ mod driver;
 mod lock;
 #[cfg(windows)]
 mod memory;
+#[cfg(any(windows, test))]
+mod observations;
 #[cfg(windows)]
 mod power;
 #[cfg(windows)]

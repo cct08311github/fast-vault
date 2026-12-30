@@ -19,7 +19,10 @@ use vault_store::files::Outcome as Saved;
 use vault_store::names::{Layout, parse_backup, parse_recovery};
 use vault_win::disk::WinDisk;
 
-use crate::checks::{SKIPPED, boots, last_saved, live_log, positive, records, test_task};
+use crate::checks::{
+    RELEASE_CUTS, SKIPPED, Segments, boot_logs, live_log, observed_failure, positive, records,
+    saved_logs, segments, test_task,
+};
 use crate::driver::*;
 use crate::report::{Outcome, Report, UNVERIFIED};
 use windows::Win32::UI::Shell::FOLDERID_ProgramFiles;
@@ -29,7 +32,6 @@ const PASSWORD: &str = "power-check made up 7Qx2";
 const TASK: &str = "FastVaultPowerCheck";
 const MARKER: &str = "power.marker";
 const REMOVING: &str = "removing.marker";
-const RELEASE_CUTS: u64 = 100;
 const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 
 fn now() -> u64 {
@@ -42,9 +44,18 @@ fn kind(e: std::io::Error) -> String {
 
 /// On the disk when this returns, as far as the disk tells the truth.
 fn append(path: &Path, line: &str) -> Result<(), String> {
+    write_record(path, line, true)
+}
+
+fn append_log(path: &Path, line: &str) -> Result<(), String> {
+    write_record(path, line, false)
+}
+
+fn write_record(path: &Path, line: &str, create: bool) -> Result<(), String> {
     let mut file = std::fs::OpenOptions::new()
-        .create(true)
+        .create(create)
         .append(true)
+        .share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0)
         .custom_flags(
             FILE_FLAG_WRITE_THROUGH
                 | windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0,
@@ -65,13 +76,41 @@ fn read_log(path: &Path) -> Result<String, String> {
 }
 
 fn status_log(path: &Path) -> Result<String, String> {
-    live_log(
-        || {
-            String::from_utf8(read_appending(path, 64 << 20)?)
-                .map_err(|_| "無法讀取完整紀錄".into())
-        },
-        || pause(100),
-    )
+    let read = || {
+        String::from_utf8(read_appending(path, 64 << 20)?)
+            .map_err(|_| "無法讀取完整紀錄".to_string())
+    };
+    let first = read()?;
+    if !first.ends_with('\n') && observed_failure(&[&first]) {
+        return Ok(first);
+    }
+    let mut initial = Some(first);
+    live_log(|| initial.take().map_or_else(read, Ok), || pause(100))
+}
+
+fn read_segments(path: &Path, live: bool) -> Result<Segments, String> {
+    let parent = path.parent().ok_or("無法核對紀錄位置")?;
+    let held = hold_dir(parent)?;
+    segments(path, directory_id(&held)?, &names(parent)?, |p, active| {
+        if live && active {
+            status_log(p)
+        } else {
+            read_log(p)
+        }
+    })
+}
+
+/// Only called after both histories and the boot time have been checked.
+/// A cut just after creating the empty file is safe to replay.
+fn resume(log: &Segments) -> Result<&Path, String> {
+    if let Some(next) = &log.next {
+        std::fs::File::create_new(next)
+            .and_then(|f| f.sync_all())
+            .map_err(kind)?;
+        Ok(next)
+    } else {
+        Ok(log.paths.last().ok_or("缺少紀錄")?)
+    }
 }
 
 struct Places {
@@ -142,11 +181,12 @@ impl Places {
         }
         // The remote count is not available yet. Validate the local
         // sequence before appending and check the count on reconnection.
-        let results = self.results();
-        if boots(&read_log(&results)?, u64::MAX)?.failures > 0 {
+        let results = read_segments(&self.results(), false)?;
+        if observed_failure(&results.parts) {
             return Err("已有檢查失敗，請保留現場".into());
         }
-        append(&results, SKIPPED)?;
+        boot_logs(&results.parts, None)?;
+        append_log(results.paths.last().ok_or("缺少開機紀錄")?, SKIPPED)?;
         Err("未能確認原紀錄磁碟，本次開機未執行存檔檢查".into())
     }
 
@@ -160,10 +200,6 @@ impl Places {
 
     fn results(&self) -> PathBuf {
         self.dir.join("results.log")
-    }
-
-    fn last_saved(&self) -> Result<u64, String> {
-        last_saved(&read_log(&self.acks())?)
     }
 
     fn target(&self) -> Result<u64, String> {
@@ -294,12 +330,11 @@ fn names(folder: &Path) -> Result<Vec<String>, String> {
 
 /// After a save that went through nothing is left over, and every backup opens.
 fn tidy(root: &Path) -> Result<usize, String> {
-    let extra: Vec<String> = names(root)?
+    let extra = names(root)?
         .into_iter()
-        .filter(|n| !["vault.kdbx", "state", "backups"].contains(&n.as_str()))
-        .collect();
-    if !extra.is_empty() {
-        return Err(format!("多出的檔：{}", extra.join("、")));
+        .any(|n| !["vault.kdbx", "state", "backups"].contains(&n.as_str()));
+    if extra {
+        return Err("測試資料夾有多出的檔案".into());
     }
     if !root.join("vault.kdbx").is_file() || !root.join("state").is_file() {
         return Err("少了正式檔或 state".into());
@@ -313,9 +348,9 @@ fn tidy(root: &Path) -> Result<usize, String> {
                 continue;
             }
             if parse_backup(&name).is_none() {
-                return Err(format!("備份資料夾有多出的檔：{name}"));
+                return Err("備份資料夾有多出的檔案".into());
             }
-            stored(&folder.join(&name), PASSWORD).map_err(|e| format!("有一份備份{e}"))?;
+            stored(&folder.join(&name), PASSWORD).map_err(|_| "有一份備份打不開")?;
             copy_of_main |= checked_hash(&folder.join(&name))? == main;
             count += 1;
         }
@@ -353,6 +388,11 @@ fn was_cut() -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stop {
     Fail(&'static str),
+    Mismatch {
+        actual: u64,
+        reported: u64,
+        sabotage: bool,
+    },
     Unknown(&'static str),
 }
 
@@ -368,9 +408,18 @@ impl Stop {
     const TARGET: Self = Self::Unknown("UNVERIFIED target");
     const MARK: Self = Self::Unknown("UNVERIFIED stop-record");
 
-    fn record(self) -> &'static str {
+    fn record(self) -> String {
         match self {
-            Self::Fail(s) | Self::Unknown(s) => s,
+            Self::Fail(s) | Self::Unknown(s) => s.to_owned(),
+            Self::Mismatch {
+                actual,
+                reported,
+                sabotage,
+            } => {
+                format!(
+                    "FAIL count-mismatch actual={actual} reported={reported} sabotage={sabotage}"
+                )
+            }
         }
     }
 
@@ -378,6 +427,22 @@ impl Stop {
         let Ok(text) = read_plain(path, 128) else {
             return Self::MARK;
         };
+        if let Ok(row) = std::str::from_utf8(&text)
+            && let ["FAIL", "count-mismatch", a, r, s] =
+                row.trim_end().split(' ').collect::<Vec<_>>().as_slice()
+            && let Some(actual) = a.strip_prefix("actual=").and_then(|n| n.parse().ok())
+            && let Some(reported) = r.strip_prefix("reported=").and_then(|n| n.parse().ok())
+            && let Some(sabotage) = s.strip_prefix("sabotage=").and_then(|n| n.parse().ok())
+        {
+            let error = Self::Mismatch {
+                actual,
+                reported,
+                sabotage,
+            };
+            if row == format!("{}\n", error.record()) {
+                return error;
+            }
+        }
         [
             Self::PRIOR,
             Self::OPEN,
@@ -394,10 +459,35 @@ impl Stop {
         .unwrap_or(Self::MARK)
     }
 
+    /// A restart can interrupt the stop marker after the failure was
+    /// already written. The loop and status must agree in that case.
+    fn persisted(places: &Places) -> Result<Option<Self>, String> {
+        let path = places.dir.join("stopped");
+        if !path.try_exists().map_err(kind)? {
+            return Ok(None);
+        }
+        let stop = Self::load(&path);
+        if matches!(stop, Self::Unknown(_))
+            && let Ok(results) = read_segments(&places.results(), false)
+            && observed_failure(&results.parts)
+        {
+            return Ok(Some(Self::PRIOR));
+        }
+        Ok(Some(stop))
+    }
+
+    fn report(self, report: &mut Report) {
+        let outcome = match self {
+            Self::Unknown(_) => Outcome::Unverified,
+            _ => Outcome::Fail,
+        };
+        report.check(outcome, "斷電測試已停止", self.record());
+    }
+
     fn exit(self) -> i32 {
         println!("{}，保留現場核對", self.record());
         match self {
-            Self::Fail(_) => 1,
+            Self::Fail(_) | Self::Mismatch { .. } => 1,
             Self::Unknown(_) => UNVERIFIED,
         }
     }
@@ -406,13 +496,17 @@ impl Stop {
 fn verify_and_save(args: &Args, places: &Places) -> Result<(), Stop> {
     places.target().map_err(|_| Stop::TARGET)?;
     let boot = now().checked_sub(ticks() / 1000).ok_or(Stop::CLOCK)?;
-    let results = places.results();
-    let last = places.last_saved().map_err(|_| Stop::ACK)?;
-    let history = read_log(&results)
-        .and_then(|s| boots(&s, last))
-        .map_err(|_| Stop::RESULTS)?;
-    if history.failures > 0 {
+    let results_log = read_segments(&places.results(), false).map_err(|_| Stop::RESULTS)?;
+    if observed_failure(&results_log.parts) {
         return Err(Stop::PRIOR);
+    }
+    let ack_log = read_segments(&places.acks(), false).map_err(|_| Stop::ACK)?;
+    let saved = saved_logs(&ack_log.parts).map_err(|_| Stop::ACK)?;
+    let history = boot_logs(&results_log.parts, Some(&saved)).map_err(|_| Stop::RESULTS)?;
+    if saved.interrupted() && history.total == 0
+        || ack_log.next.is_some() && results_log.next.is_some()
+    {
+        return Err(Stop::ACK);
     }
     let seen = history.same_boot(boot).ok_or(Stop::CLOCK)?;
     let cut = match seen {
@@ -425,18 +519,21 @@ fn verify_and_save(args: &Args, places: &Places) -> Result<(), Stop> {
             was_cut()
         }
     };
-    let said = last
-        .checked_add(if args.sabotage { 2 } else { 0 })
-        .ok_or(Stop::ACK)?;
-    let note = |count: u64| append(&places.acks(), &count.to_string()).map_err(|_| Stop::ACK);
+    let results = resume(&results_log).map_err(|_| Stop::RESULTS)?;
     let root = places.vault();
     let disk = WinDisk::new(root.clone());
     let mut desk = Desk::new(Store::new(&disk, layout(&root)));
     let mut step = || -> Result<(), Stop> {
         let (mut session, count) = open(&mut desk).map_err(|_| Stop::OPEN)?;
-        // The very last save may have finished without being noted.
-        if count != said && Some(count) != said.checked_add(1) {
-            return Err(Stop::COUNT);
+        let catch_up = saved.catch_up(count, args.sabotage).ok_or(Stop::Mismatch {
+            actual: count,
+            reported: saved.last,
+            sabotage: args.sabotage,
+        })?;
+        let acks = resume(&ack_log).map_err(|_| Stop::ACK)?;
+        let note = |n: u64| append_log(acks, &n.to_string()).map_err(|_| Stop::ACK);
+        if catch_up {
+            note(count)?;
         }
         let vault = next(&session, count).map_err(|_| Stop::SAVE)?;
         let done = wait(60, || {
@@ -448,8 +545,8 @@ fn verify_and_save(args: &Args, places: &Places) -> Result<(), Stop> {
         let mut count = count + 1;
         note(count)?;
         let backups = tidy(&root).map_err(|_| Stop::BACKUP)?;
-        append(
-            &results,
+        append_log(
+            results,
             &format!("boot={boot} cut={cut} PASS count={count} backups={backups}"),
         )
         .map_err(|_| Stop::RESULTS)?;
@@ -478,9 +575,9 @@ fn verify_and_save(args: &Args, places: &Places) -> Result<(), Stop> {
         Ok(())
     };
     let done = step();
-    if let Err(Stop::Fail(_)) = done {
+    if let Err(Stop::Fail(_) | Stop::Mismatch { .. }) = done {
         // A log write error must never downgrade an observed failure.
-        let _ = append(&results, &format!("boot={boot} cut={cut} FAIL"));
+        let _ = append_log(results, &format!("boot={boot} cut={cut} FAIL"));
     }
     done
 }
@@ -659,6 +756,28 @@ fn remove_item(mut remove: impl FnMut() -> std::io::Result<()>) -> Result<(), St
     last
 }
 
+/// Remove the youngest segment first, so a retry can still verify every
+/// remaining link. A missing base file is normal during a resumed cleanup.
+fn cleanup_paths(base: PathBuf) -> Result<Vec<PathBuf>, String> {
+    if !base.try_exists().map_err(kind)? {
+        let parent = base.parent().ok_or("無法核對紀錄位置")?;
+        let name = base
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("無法核對紀錄名稱")?;
+        let prefix = format!("{name}.resume-");
+        if names(parent)?
+            .iter()
+            .any(|n| n.to_ascii_lowercase().starts_with(&prefix))
+        {
+            return Err("缺少續測前的紀錄，保留現場".into());
+        }
+        return Ok(Vec::new());
+    }
+    let log = read_segments(&base, false)?;
+    Ok(log.paths.into_iter().rev().collect())
+}
+
 /// Called only after checking that the task is gone. Keep proof of both
 /// directory identities until the last operation, even on a second run.
 fn clean_files(places: &Places, local: std::fs::File, resuming: bool) -> Result<(), String> {
@@ -685,20 +804,22 @@ fn clean_files(places: &Places, local: std::fs::File, resuming: bool) -> Result<
     } else {
         None
     };
-    let mut files = vec![
-        "machine-check.exe",
-        "installed",
-        "target",
-        "stopped",
-        "results.log",
-    ];
+    let mut files = ["machine-check.exe", "installed", "target", "stopped"]
+        .map(|name| dir.join(name))
+        .to_vec();
+    files.extend(cleanup_paths(places.results())?);
+    let mut acknowledgements = if !external || ack_dir.is_some() {
+        cleanup_paths(places.acks())?
+    } else {
+        Vec::new()
+    };
     if !external {
-        files.push("saved.log");
+        files.append(&mut acknowledgements);
     }
     let marker = if resuming { REMOVING } else { MARKER };
     if names(dir)?
         .iter()
-        .any(|n| n != marker && n != "vault" && !files.contains(&n.as_str()))
+        .any(|n| n != marker && n != "vault" && !files.contains(&dir.join(n)))
     {
         return Err("測試資料夾有其他檔案，保留現場".into());
     }
@@ -707,15 +828,17 @@ fn clean_files(places: &Places, local: std::fs::File, resuming: bool) -> Result<
             .rename(&dir.join(MARKER), &removing)
             .map_err(|_| "無法保留清理標記")?;
     }
-    for name in files {
-        remove_item(|| std::fs::remove_file(dir.join(name)))?;
+    for file in files {
+        remove_item(|| std::fs::remove_file(&file))?;
     }
     if places.vault().try_exists().map_err(kind)? {
         hold_dir(&places.vault())?;
         remove_item(|| std::fs::remove_dir_all(places.vault()))?;
     }
     if let Some(ack_dir) = ack_dir {
-        remove_item(|| std::fs::remove_file(places.acks()))?;
+        for file in acknowledgements {
+            remove_item(|| std::fs::remove_file(&file))?;
+        }
         drop(ack_dir);
         std::fs::remove_dir(&places.acks).map_err(kind)?;
     }
@@ -762,25 +885,32 @@ fn remove(args: &Args) -> Result<(), String> {
 }
 
 fn status(args: &Args) -> Result<i32, String> {
+    let local = hold_dir(&Places::dir(args)?)?;
     let places = Places::local(args, MARKER)?;
     let mut report = Report::new("power");
-    let stopped = places.dir.join("stopped");
-    if stopped.try_exists().map_err(kind)? {
-        let stop = Stop::load(&stopped);
-        let outcome = match stop {
-            Stop::Fail(_) => Outcome::Fail,
-            Stop::Unknown(_) => Outcome::Unverified,
-        };
-        report.check(outcome, "斷電測試已停止", stop.record());
+    let location = if places.dir == places.acks {
+        "同目錄"
+    } else if directory_id(&local)?.0 == places.ack_id.0 {
+        "同磁碟區"
+    } else {
+        "不同磁碟區"
+    };
+    report.fact("成功紀錄與測試資料夾的安裝位置", location);
+    if let Some(stop) = Stop::persisted(&places)? {
+        stop.report(&mut report);
         return report.finish(&args.out()?);
     }
-    // A stop reason is local, including when the other disk went away.
-    // Only the normal check needs the original acknowledgement folder.
-    let text = status_log(&places.results())?;
+    // A successful boot is logged after its save. Read in reverse order so
+    // a boot that just finished cannot outrun the count being checked.
+    let results = read_segments(&places.results(), true)?;
+    if observed_failure(&results.parts) {
+        report.check(Outcome::Fail, "開機檢查曾失敗", Stop::PRIOR.record());
+        return report.finish(&args.out()?);
+    }
     let skipped = "紀錄磁碟未就緒而略過的開機檢查";
     let _acks = match places.check_acks() {
         Err(e) => {
-            let missed = boots(&text, u64::MAX)?.missed;
+            let missed = boot_logs(&results.parts, None)?.missed;
             if missed == 0 {
                 return Err(e);
             }
@@ -790,32 +920,37 @@ fn status(args: &Args) -> Result<i32, String> {
         }
         Ok(dir) => dir,
     };
-    // A successful boot is logged after its save. Read in reverse order so
-    // a boot that just finished cannot outrun the count being checked.
-    let last = last_saved(&status_log(&places.acks())?)?;
-    let history = boots(&text, last)?;
+    let saved = saved_logs(&read_segments(&places.acks(), true)?.parts)?;
+    let history = boot_logs(&results.parts, Some(&saved))?;
     report.fact(skipped, history.missed);
+    report.fact("保留原檔後續測的次數", history.recovered);
     let target = places.target()?;
     let cuts = history.cuts;
-    let fails = history.failures;
     report.fact("開機後檢查次數", history.total);
     report.fact("其中 Windows 記為非正常關機且通過", cuts);
     report.fact("非正常關機與否不明", history.unknown);
-    report.fact("最後回報存好的次數", last);
+    report.fact("最後回報存好的次數", saved.last);
+    report.check(Outcome::Pass, "沒有任何一次檢查失敗", "0 次失敗");
+    if target < RELEASE_CUTS {
+        report.fact("試跑進度（不代表正式驗收）", format!("{cuts}／{target}"));
+    }
+    if history.pending {
+        report.check(Outcome::Unverified, "開機檢查基準", "尚待建立或重建");
+    }
+    let required = target.max(RELEASE_CUTS);
     report.check(
-        Outcome::of(fails == 0),
-        "沒有任何一次檢查失敗",
-        format!("{fails} 次失敗"),
-    );
-    report.check(
-        if cuts >= target {
+        if history.passed(target) {
             Outcome::Pass
         } else {
             Outcome::Unverified
         },
-        "斷電次數達到目標",
-        format!("{cuts}／{target}"),
+        "正式驗收斷電次數達到目標",
+        format!("{cuts}／{required}"),
     );
+    // A failure may have been recorded while the two logs were being read.
+    if let Some(stop) = Stop::persisted(&places)? {
+        stop.report(&mut report);
+    }
     report.finish(&args.out()?)
 }
 
@@ -874,16 +1009,16 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
             Ok(0)
         }
         "loop" => {
+            let _local = hold_dir(&Places::dir(args)?)?;
             let places = Places::local(args, MARKER)?;
-            let stopped = places.dir.join("stopped");
-            if stopped.try_exists().map_err(kind)? {
-                return Ok(Stop::load(&stopped).exit());
+            if let Some(stop) = Stop::persisted(&places)? {
+                return Ok(stop.exit());
             }
             let _acks = places.startup_acks(60)?;
             match verify_and_save(args, &places) {
                 Ok(()) => Ok(0),
                 Err(why) => {
-                    if append(&stopped, why.record()).is_err() {
+                    if append(&places.dir.join("stopped"), &why.record()).is_err() {
                         println!("無法寫入停止記錄，請保留現場核對");
                     }
                     Ok(why.exit())
@@ -929,6 +1064,35 @@ fn setup_preserves_a_bad_log_location_and_can_retry_after_it_is_corrected() {
     assert_eq!(places.target().unwrap(), 100);
     assert_eq!(read_log(&places.results()).unwrap(), "");
     assert!(places.startup_acks(0).is_ok());
+    // Simulate a cut after creating the continuation but before its first
+    // write, then another one in the next row. No task or vault is needed.
+    let old = "0\n1\n2";
+    std::fs::write(places.acks(), old).unwrap();
+    let logs = || read_segments(&places.acks(), false).unwrap();
+    let initial = logs();
+    let first = resume(&initial).unwrap();
+    assert!(resume(&initial).is_err());
+    let again = logs();
+    assert_eq!(resume(&again).unwrap(), first);
+    assert_eq!(
+        saved_logs(&again.parts).unwrap().catch_up(2, false),
+        Some(true)
+    );
+    std::fs::write(first, "2\n3").unwrap();
+    let interrupted = logs();
+    let second = resume(&interrupted).unwrap();
+    append_log(second, "3").unwrap();
+    assert_eq!(logs().parts, [old, "2\n3", "3\n"]);
+    assert_eq!(
+        cleanup_paths(places.acks()).unwrap(),
+        [second, first, &places.acks()]
+    );
+    let unknown = places.acks.join("saved.log.resume-unknown");
+    std::fs::write(&unknown, "not a continuation").unwrap();
+    assert!(clean_files(&places, hold_dir(&local).unwrap(), false).is_err());
+    assert_eq!(read_log(&places.acks()).unwrap(), old);
+    assert_eq!(read_log(&unknown).unwrap(), "not a continuation");
+    std::fs::remove_file(unknown).unwrap();
     clean_files(&places, hold_dir(&local).unwrap(), false).unwrap();
     assert!(!local.exists());
     assert!(log.is_dir());
@@ -981,12 +1145,12 @@ fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
     assert_eq!(status(&args).unwrap(), UNVERIFIED);
     for (reason, code) in [(Stop::ACK, UNVERIFIED), (Stop::COUNT, 1)] {
         let stopped = dir.join("stopped");
-        append(&stopped, reason.record()).unwrap();
+        append(&stopped, &reason.record()).unwrap();
         assert_eq!(status(&args).unwrap(), code);
         assert!(std::fs::read_dir(&out).unwrap().any(|item| {
             read_log(&item.unwrap().path())
                 .unwrap()
-                .contains(reason.record())
+                .contains(&reason.record())
         }));
         std::fs::remove_file(stopped).unwrap();
     }
@@ -1091,6 +1255,16 @@ fn incomplete_evidence_stops_before_opening_and_never_reports_a_vault_failure() 
     for reason in [
         Stop::PRIOR,
         Stop::COUNT,
+        Stop::Mismatch {
+            actual: u64::MAX,
+            reported: u64::MAX - 1,
+            sabotage: true,
+        },
+        Stop::Mismatch {
+            actual: 8,
+            reported: 10,
+            sabotage: false,
+        },
         Stop::SAVE,
         Stop::OPEN,
         Stop::BACKUP,
@@ -1102,6 +1276,16 @@ fn incomplete_evidence_stops_before_opening_and_never_reports_a_vault_failure() 
     std::fs::write(&stopped, "FAIL unexpected\n").unwrap();
     assert_eq!(Stop::load(&stopped), Stop::MARK);
     assert_eq!(status(&args).unwrap(), UNVERIFIED);
+    let old = "boot=100 cut=no PASS count=1 backups=1\nSKIP ack";
+    std::fs::write(places.results(), old).unwrap();
+    let log = read_segments(&places.results(), false).unwrap();
+    let continuation = resume(&log).unwrap();
+    append_log(continuation, "boot=300 cut=yes FAIL").unwrap();
+    assert_eq!(Stop::persisted(&places).unwrap(), Some(Stop::PRIOR));
+    assert_eq!(status(&args).unwrap(), 1);
+    assert_eq!(verify_and_save(&args, &places), Err(Stop::PRIOR));
+    assert_eq!(read_log(&places.results()).unwrap(), old);
+    assert!(!places.vault().exists());
     let unrelated = dir.join("keep");
     std::fs::write(&unrelated, b"not ours").unwrap();
     assert!(clean_files(&places, hold_dir(&dir).unwrap(), false).is_err());

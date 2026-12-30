@@ -3,17 +3,21 @@
 use super::*;
 
 impl App {
-    pub(super) fn backups(&mut self, copies: vault_flow::Result<Vec<Copy>>) {
+    pub(super) fn backups(&mut self, copies: vault_flow::Result<(Vec<Copy>, Option<Error>)>) {
         self.busy = None;
-        if let Ok(copies) = &copies {
+        if let Ok((copies, error)) = &copies {
+            self.state.backup_error = *error;
+            if let Some(error) = error {
+                words::note(error);
+            }
             answers::note_unreadable(copies);
         }
         match copies {
-            Ok(copies) if matches!(self.screen, Screen::Main) => {
+            Ok((copies, _)) if matches!(self.screen, Screen::Main) => {
                 self.page = Page::Backups(Some(Arc::new(copies)));
                 self.refresh();
             }
-            Ok(mut backups) => {
+            Ok((mut backups, _)) => {
                 // Those on disk have to stay named, so that the choice can
                 // move them into the backups.
                 let Screen::Gate { copies, .. } = &self.screen else {
@@ -98,7 +102,8 @@ impl App {
         }
         self.asked = None;
         if what == Browse::Second {
-            self.set_second(Some(path));
+            self.busy = Some("正在確認備份位置…");
+            self.tell(Job::Outside(OutsideJob::CheckSecond(path)));
         } else {
             self.busy = Some("正在讀取檔案…");
             self.tell(Job::Outside(OutsideJob::Read(what, path)));
@@ -225,7 +230,7 @@ impl App {
         self.settings.second.clone_from(&second);
         self.layout.second.clone_from(&second);
         self.keep_settings();
-        self.second_failed = false;
+        self.second_error = None;
         self.tell(Job::File(FileJob::SecondLocation(
             second,
             self.state.second_generation,

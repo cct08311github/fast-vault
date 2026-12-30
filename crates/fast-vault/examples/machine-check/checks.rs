@@ -110,24 +110,138 @@ pub fn live_log(
     Ok(text)
 }
 
-pub fn last_saved(text: &str) -> Result<u64, String> {
-    let rows = records(text)?;
-    let Some((&"0", rest)) = rows.split_first() else {
-        return Err("缺少初次存檔紀錄".into());
-    };
-    rest.iter().try_fold(0, |last, row| {
-        let next = positive(row)?;
-        // The last save before the cut might not have been acknowledged.
-        match next.checked_sub(last) {
-            Some(1 | 2) => Ok(next),
-            _ => Err("存檔紀錄順序不符".into()),
+/// Every continuation is a new file in the same identified folder. Its
+/// name commits to the entire predecessor, including the interrupted row.
+pub struct Segments {
+    pub paths: Vec<PathBuf>,
+    pub parts: Vec<String>,
+    pub next: Option<PathBuf>,
+}
+
+pub fn segments(
+    path: &Path,
+    id: (u32, u64),
+    names: &[String],
+    mut read: impl FnMut(&Path, bool) -> Result<String, String>,
+) -> Result<Segments, String> {
+    use sha2::{Digest, Sha256};
+    let invalid = "無法核對續測紀錄";
+    let base = path.file_name().and_then(|s| s.to_str()).ok_or(invalid)?;
+    let prefix = format!("{base}.resume-");
+    let mut remaining: std::collections::BTreeSet<_> = names
+        .iter()
+        .filter(|name| name.to_ascii_lowercase().starts_with(&prefix))
+        .collect();
+    let mut paths = Vec::new();
+    let mut parts = Vec::new();
+    let mut left = 64_usize << 20;
+    let mut name = base.to_owned();
+    let next = loop {
+        let current = path.with_file_name(&name);
+        let text = read(&current, remaining.is_empty())?;
+        left = left.checked_sub(text.len()).ok_or(invalid)?;
+        paths.push(current);
+        let torn = !text.is_empty() && !text.ends_with('\n');
+        if torn {
+            let digest = Sha256::new()
+                .chain_update(id.0.to_le_bytes())
+                .chain_update(id.1.to_le_bytes())
+                .chain_update(name.as_bytes())
+                .chain_update([0])
+                .chain_update(text.as_bytes())
+                .finalize();
+            name.clone_from(&prefix);
+            for byte in digest {
+                use std::fmt::Write;
+                write!(&mut name, "{byte:02x}").map_err(|_| invalid)?;
+            }
         }
-    })
+        parts.push(text);
+        if !torn || !remaining.remove(&name) {
+            break torn.then(|| path.with_file_name(name));
+        }
+    };
+    if !remaining.is_empty() {
+        return Err(invalid.into());
+    }
+    Ok(Segments { paths, parts, next })
+}
+
+#[derive(Default)]
+pub struct SavedLog {
+    pub last: u64,
+    // The old loop could skip a single acknowledgement after a cut.
+    missing: Vec<u64>,
+    interrupted: Vec<u64>,
+    unreported: bool,
+}
+
+impl SavedLog {
+    pub fn interrupted(&self) -> bool {
+        !self.interrupted.is_empty()
+    }
+
+    /// An interrupted acknowledgement is evidence that the save returned.
+    /// Never start a second save until the first has been acknowledged.
+    pub fn catch_up(&self, actual: u64, sabotage: bool) -> Option<bool> {
+        match actual.checked_sub(self.last) {
+            Some(0) if !sabotage && !self.unreported => Some(false),
+            Some(1) if !sabotage => Some(true),
+            _ => None,
+        }
+    }
+}
+
+pub fn saved_logs(parts: &[impl AsRef<str>]) -> Result<SavedLog, String> {
+    let invalid = "存檔紀錄順序不符";
+    let mut saved = SavedLog::default();
+    for (i, part) in parts.iter().enumerate() {
+        let mut text = part.as_ref();
+        if i == 0 {
+            text = text.strip_prefix("0\n").ok_or("缺少初次存檔紀錄")?;
+        }
+        if i + 1 < parts.len() && (text.is_empty() || text.ends_with('\n')) {
+            return Err(invalid.into());
+        }
+        for line in text.split_inclusive('\n') {
+            let Some(row) = line.strip_suffix('\n') else {
+                let next = saved.last.checked_add(1).ok_or(invalid)?;
+                if !next.to_string().starts_with(line) {
+                    return Err(invalid.into());
+                }
+                saved.interrupted.push(saved.last);
+                saved.unreported = true;
+                continue;
+            };
+            let next = positive(row)?;
+            if row.starts_with(['+', '0']) {
+                return Err(invalid.into());
+            }
+            match next.checked_sub(saved.last) {
+                Some(1) => (),
+                Some(2) if !saved.unreported => saved.missing.push(next - 1),
+                _ => return Err(invalid.into()),
+            }
+            saved.last = next;
+            saved.unreported = false;
+        }
+    }
+    if parts.is_empty() {
+        return Err(invalid.into());
+    }
+    Ok(saved)
+}
+
+#[cfg(test)]
+fn last_saved(text: &str) -> Result<u64, String> {
+    records(text)?;
+    Ok(saved_logs(&[text])?.last)
 }
 
 /// Keep missed observations in order with successful checks. A separate
 /// total cannot show which boots actually ran the saving loop.
 pub const SKIPPED: &str = "SKIP ack-dir";
+pub const RELEASE_CUTS: u64 = 100;
 
 #[derive(Default)]
 pub struct Boots {
@@ -135,11 +249,16 @@ pub struct Boots {
     pub missed: usize,
     pub cuts: u64,
     pub unknown: usize,
-    pub failures: usize,
     pub latest: Option<u64>,
+    pub recovered: usize,
+    pub pending: bool,
 }
 
 impl Boots {
+    pub fn passed(&self, target: u64) -> bool {
+        !self.pending && self.cuts >= target.max(RELEASE_CUTS)
+    }
+
     pub fn same_boot(&self, boot: u64) -> Option<bool> {
         if boot == 0 {
             return None;
@@ -152,65 +271,122 @@ impl Boots {
     }
 }
 
-pub fn boots(text: &str, last: u64) -> Result<Boots, String> {
+/// A definite failure has priority even if another record is damaged.
+pub fn observed_failure(parts: &[impl AsRef<str>]) -> bool {
+    parts.iter().any(|part| {
+        part.as_ref()
+            .lines()
+            .any(|line| line.split_whitespace().nth(2) == Some("FAIL"))
+    })
+}
+
+/// Reconstruct the baseline from both logs. A cut in either log invalidates
+/// the next observation, never earlier complete results. With the log disk
+/// absent we may only check ordering, not confirm counts or resume a log.
+pub fn boot_logs(parts: &[impl AsRef<str>], saves: Option<&SavedLog>) -> Result<Boots, String> {
+    let invalid = "開機檢查紀錄不完整或順序不符";
     let mut summary = Boots::default();
     let mut count = 0;
     let mut baseline = false;
-    let invalid = "開機檢查紀錄不完整或順序不符";
-    for line in records(text)? {
-        if line == SKIPPED {
-            summary.missed += 1;
-            baseline = false;
-            continue;
+    let mut missing = saves.into_iter().flat_map(|s| &s.missing).peekable();
+    let mut interrupted = saves.into_iter().flat_map(|s| &s.interrupted).peekable();
+    for (i, part) in parts.iter().enumerate() {
+        let text = part.as_ref();
+        let active = i + 1 == parts.len();
+        if !active && (text.is_empty() || text.ends_with('\n')) {
+            return Err(invalid.into());
         }
-        let mut fields = line.split_whitespace();
-        let mut field = |prefix: &str| {
-            fields
-                .next()
-                .and_then(|s| s.strip_prefix(prefix))
-                .ok_or(invalid)
-        };
-        let boot = positive(field("boot=")?)?;
-        let cut = field("cut=")?;
-        summary.total += 1;
-        match fields.next() {
-            Some("FAIL") => {
-                summary.failures += 1;
+        for line in text.split_inclusive('\n') {
+            let torn = !line.ends_with('\n');
+            let row = line.strip_suffix('\n').unwrap_or(line);
+            if torn {
+                if count == 0 || (active && saves.is_none()) {
+                    return Err(invalid.into());
+                }
+                summary.recovered += 1;
+                baseline = false;
+                if SKIPPED.starts_with(row) {
+                    continue;
+                }
+            } else if row == SKIPPED {
+                summary.missed += 1;
+                baseline = false;
                 continue;
             }
-            Some("PASS") => (),
-            _ => return Err(invalid.into()),
+            let (boot, rest) = row
+                .strip_prefix("boot=")
+                .and_then(|s| s.split_once(" cut="))
+                .ok_or(invalid)?;
+            let boot = positive(boot)?;
+            let (cut, rest) = rest.split_once(" PASS count=").ok_or(invalid)?;
+            let (saved, backups) = rest.split_once(" backups=").ok_or(invalid)?;
+            let saved = positive(saved)?;
+            let repeated = summary.same_boot(boot).ok_or(invalid)?;
+            if repeated != (cut == "same-boot")
+                || !matches!(cut, "yes" | "no" | "same-boot" | "unknown")
+            {
+                return Err(invalid.into());
+            }
+            if !repeated {
+                summary.latest = Some(boot);
+            }
+            if (!torn || !backups.is_empty()) && positive(backups)?.to_string() != backups
+                || row != format!("boot={boot} cut={cut} PASS count={saved} backups={backups}")
+                || saved <= count
+                || saves.is_some_and(|s| saved > s.last || torn && active && saved != s.last)
+            {
+                return Err(invalid.into());
+            }
+            // The old loop's only legitimate gap was just before a boot
+            // check. An unexplained hole in the middle is not recoverable.
+            if let Some(&missed) = missing.next_if(|&&n| n <= saved)
+                && saved - missed != 1
+            {
+                return Err(invalid.into());
+            }
+            count = saved;
+            while let Some(&after) = interrupted.next_if(|&&after| after < saved) {
+                // The interrupted save was acknowledged before the next
+                // boot's own save. It cannot be that boot's PASS count.
+                if saved - after == 1 {
+                    return Err(invalid.into());
+                }
+                summary.recovered += 1;
+                baseline = false;
+            }
+            if torn {
+                continue;
+            }
+            summary.total += 1;
+            match cut {
+                "yes" if baseline => summary.cuts += 1,
+                "unknown" => summary.unknown += 1,
+                _ => (),
+            }
+            baseline = true;
         }
-        let saved = fields
-            .next()
-            .and_then(|s| s.strip_prefix("count="))
-            .ok_or(invalid)?;
-        let backups = fields
-            .next()
-            .and_then(|s| s.strip_prefix("backups="))
-            .ok_or(invalid)?;
-        positive(backups)?;
-        let saved = positive(saved)?;
-        if saved <= count || saved > last || fields.next().is_some() {
-            return Err(invalid.into());
-        }
-        count = saved;
-        let repeated = summary.same_boot(boot).ok_or(invalid)?;
-        if repeated != (cut == "same-boot") {
-            return Err(invalid.into());
-        }
-        match cut {
-            "yes" if baseline => summary.cuts += 1,
-            "unknown" => summary.unknown += 1,
-            "yes" | "no" | "same-boot" => (),
-            _ => return Err(invalid.into()),
-        }
-        if !repeated {
-            summary.latest = Some(boot);
-        }
-        baseline = true;
     }
+    if missing.next().is_some() {
+        return Err(invalid.into());
+    }
+    for _ in interrupted {
+        summary.recovered += 1;
+        baseline = false;
+    }
+    summary.pending = !baseline;
     Ok(summary)
+}
+
+#[cfg(test)]
+fn boots(text: &str, last: u64) -> Result<Boots, String> {
+    records(text)?;
+    boot_logs(
+        &[text],
+        Some(&SavedLog {
+            last,
+            ..SavedLog::default()
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -350,6 +526,176 @@ mod tests {
     }
 
     #[test]
+    fn each_continuation_is_bound_to_its_folder_and_every_preceding_byte() {
+        let base = Path::new("saved.log");
+        let load = |id, names: &[String], original: &str| {
+            segments(base, id, names, |path, active| {
+                Ok(if path == base {
+                    original
+                } else if active {
+                    ""
+                } else {
+                    "2\n3"
+                }
+                .to_owned())
+            })
+        };
+        let id = (1, 2);
+        let original = "0\n1\n2";
+        let next = load(id, &[], original).unwrap().next.unwrap();
+        let first = next.to_str().unwrap().to_owned();
+        let one = vec![first.clone()];
+        let resumed = load(id, &one, original).unwrap();
+        assert_eq!(resumed.paths, [base, &next]);
+        assert!(resumed.next.is_none());
+        assert_eq!(
+            saved_logs(&resumed.parts).unwrap().catch_up(2, false),
+            Some(true)
+        );
+        assert!(load((1, 3), &one, original).is_err());
+        assert!(load(id, &one, "0\n1\n3").is_err());
+        assert!(load(id, &one, "0\n1\n2\n").is_err());
+        assert!(
+            load(
+                id,
+                &[first.clone(), "saved.log.resume-unknown".into()],
+                original
+            )
+            .is_err()
+        );
+        let second = segments(base, id, &one, |path, _| {
+            Ok(if path == base { original } else { "2\n3" }.to_owned())
+        })
+        .unwrap()
+        .next
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+        assert!(load(id, std::slice::from_ref(&second), original).is_err());
+        let again = load(id, &[first, second], original).unwrap();
+        assert_eq!(again.parts, [original, "2\n3", ""]);
+        assert_eq!(
+            saved_logs(&again.parts).unwrap().catch_up(3, false),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_verified_but_unreported_save_is_recorded_before_the_next_save() {
+        let first = saved_logs(&["0\n1\n"]).unwrap();
+        assert_eq!(first.catch_up(1, false), Some(false));
+        assert_eq!(first.catch_up(2, false), Some(true));
+        assert_eq!(first.catch_up(0, false), None);
+        assert_eq!(first.catch_up(3, false), None);
+        assert_eq!(first.catch_up(1, true), None);
+        assert_eq!(first.catch_up(3, true), None);
+        let second = saved_logs(&["0\n1\n2\n"]).unwrap();
+        assert_eq!(second.catch_up(3, false), Some(true));
+        for parts in [
+            vec!["0\n1\n2"],
+            vec!["0\n1\n2", ""],
+            vec!["0\n1\n2", "2", ""],
+        ] {
+            let cut = saved_logs(&parts).unwrap();
+            assert_eq!(cut.catch_up(1, false), None);
+            assert_eq!(cut.catch_up(2, false), Some(true));
+            assert_eq!(cut.catch_up(3, false), None);
+        }
+        for parts in [
+            vec!["0\n1\n3"],
+            vec!["0\n1\n2x"],
+            vec!["0\n1\n2", "3\n"],
+            vec!["0\n1\n", "2\n"],
+            vec!["0\n\n1\n2"],
+        ] {
+            assert!(saved_logs(&parts).is_err());
+        }
+    }
+
+    #[test]
+    fn a_recovered_log_preserves_previous_cuts_and_requires_another_baseline() {
+        let two =
+            "boot=100 cut=no PASS count=1 backups=1\nboot=300 cut=yes PASS count=2 backups=1\n";
+        let baseline = "boot=700 cut=yes PASS count=4 backups=2\n";
+        let after = "boot=900 cut=yes PASS count=5 backups=2\n";
+        let saved = saved_logs(&["0\n1\n2\n3\n4\n5\n"]).unwrap();
+        for tail in ["SKIP ack", "boot=500 cut=yes PASS count=3 backups=1"] {
+            let damaged = format!("{two}{tail}");
+            let pending = boot_logs(&[damaged.as_str(), ""], Some(&saved)).unwrap();
+            assert!(pending.pending);
+            assert_eq!(pending.cuts, 1);
+            let next = format!("{baseline}{after}");
+            let history = boot_logs(&[damaged.as_str(), &next], Some(&saved)).unwrap();
+            assert_eq!(history.total, 4);
+            assert_eq!(history.cuts, 2);
+            assert!(!history.pending);
+        }
+        let repaired = saved_logs(&["0\n1\n2\n3", "3\n4\n5\n"]).unwrap();
+        assert!(repaired.interrupted());
+        let pending = boot_logs(&[two], Some(&repaired)).unwrap();
+        assert!(pending.pending);
+        let history = boot_logs(&[format!("{two}{baseline}{after}")], Some(&repaired)).unwrap();
+        assert_eq!(history.cuts, 2);
+        assert!(!history.pending);
+    }
+
+    #[test]
+    fn an_ambiguous_or_invalid_tail_never_erases_a_possible_failure() {
+        let first = "boot=100 cut=no PASS count=1 backups=1\n";
+        let saved = saved_logs(&["0\n1\n2\n"]).unwrap();
+        for tail in [
+            "b",
+            "boot=300 cut=yes ",
+            "boot=300 cut=yes F",
+            "boot=300 cut=yes FAI",
+            "boot=300 cut=yes PASS count=3 backups=1",
+            "boot=300 cut=yes PASS count=1 backups=1",
+            "boot=110 cut=yes PASS count=2 backups=1",
+            "boot=300 cut=yes PASS count=2 backups=x",
+            "SKIP ack-dir\ninvalid\nSKIP ack",
+            "SKIP ack-x",
+            "SKIP ack\n",
+        ] {
+            assert!(
+                boot_logs(&[format!("{first}{tail}")], Some(&saved)).is_err(),
+                "{tail}"
+            );
+        }
+        for tail in ["FAIL", "FAIL\n", "FAIL\nSKIP ack", "FAIL\nbad\n"] {
+            let log = format!("{first}boot=300 cut=yes {tail}");
+            assert!(observed_failure(&[log]));
+        }
+        assert!(boot_logs(&[first, ""], Some(&saved)).is_err());
+        let gap = saved_logs(&["0\n1\n3\n4\n"]).unwrap();
+        assert!(boot_logs(&[first], Some(&gap)).is_err());
+        for n in [2, 3, 4] {
+            let log = format!("{first}boot=300 cut=yes PASS count={n} backups=1\n");
+            assert_eq!(boot_logs(&[log], Some(&gap)).is_ok(), n == 3);
+        }
+    }
+
+    #[test]
+    fn even_a_trial_needs_one_hundred_cuts_and_a_current_baseline_to_pass() {
+        let mut log = String::new();
+        for n in 1..=101 {
+            log.push_str(&format!(
+                "boot={} cut=yes PASS count={n} backups=1\n",
+                n * 100
+            ));
+            let history = boots(&log, n).unwrap();
+            assert_eq!(history.passed(1), n == 101);
+            assert_eq!(history.passed(100), n == 101);
+            assert!(!history.passed(101));
+        }
+        log.push_str("SKIP ack-dir\n");
+        assert!(!boots(&log, 101).unwrap().passed(1));
+        log.push_str("boot=10300 cut=yes PASS count=102 backups=1\n");
+        assert!(boots(&log, 102).unwrap().passed(100));
+        assert_eq!(boots(&log, 102).unwrap().cuts, 100);
+    }
+
+    #[test]
     fn clock_rollback_is_rejected_before_logging_a_boot() {
         let first = "boot=1000 cut=no PASS count=1 backups=1\n";
         let history = boots(first, 1).unwrap();
@@ -402,11 +748,8 @@ mod tests {
         assert!(boots(second.trim_end(), 2).is_err());
         assert!(boots(&second.replace("300", "110"), 2).is_err());
         assert!(boots(&format!("{second}boot=400 cut=yes PASS\n"), 3).is_err());
-        assert_eq!(
-            boots(&format!("{second}boot=400 cut=yes FAIL\n"), 2)
-                .unwrap()
-                .failures,
-            1
-        );
+        let failed = format!("{second}boot=400 cut=yes FAIL\n");
+        assert!(observed_failure(&[&failed]));
+        assert!(boots(&failed, 2).is_err());
     }
 }

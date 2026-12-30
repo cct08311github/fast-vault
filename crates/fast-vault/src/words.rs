@@ -80,10 +80,12 @@ fn unexpected(e: &Error) -> Option<(&'static str, Cause)> {
             FileError::Disk(DiskError::Other(_)) => None,
             FileError::Disk(DiskError::NotFound) => files("NotFound"),
             FileError::Disk(DiskError::AlreadyExists) => files("AlreadyExists"),
+            FileError::Disk(DiskError::Redirected) => files("Redirected"),
             FileError::Disk(DiskError::Busy) => files("Busy"),
             FileError::Random => files("Random"),
             FileError::TooLarge | FileError::Disk(DiskError::TooLarge) => files("TooLarge"),
             FileError::Verify => files("Verify"),
+            FileError::SecondDiffers(_) => files("SecondDiffers"),
             FileError::NotCovered => files("NotCovered"),
             FileError::Missing => files("Missing"),
             FileError::NotRecorded => files("NotRecorded"),
@@ -136,12 +138,17 @@ fn vault(e: &VaultError) -> &'static str {
 fn file(e: &FileError) -> &'static str {
     match e {
         FileError::Disk(DiskError::NotFound) => "找不到檔案或資料夾。",
+        FileError::Disk(DiskError::AlreadyExists) => "已有同名檔案或資料夾，請確認位置。",
+        FileError::Disk(DiskError::Redirected) => {
+            "不支援轉接點、掛載資料夾或資料夾連結，請選擇實際資料夾。"
+        }
         FileError::Disk(DiskError::Busy) => "檔案正被其他程式使用，請稍後再試。",
         FileError::TooLarge | FileError::Disk(DiskError::TooLarge) => {
             "檔案超過 64 MB，無法讀取或寫入。"
         }
         FileError::Disk(_) => "磁碟讀寫失敗，請確認空間足夠、權限正常。",
         FileError::Verify => "寫入後讀回的內容不一樣，這顆磁碟可能有問題。",
+        FileError::SecondDiffers(_) => "第二個備份位置有同名檔案內容不同，已保留兩邊的檔案。",
         FileError::Random => "系統的亂數產生器沒有回應，請重新開機後再試。",
         _ => "檔案在這段時間內改變了，請再試一次。",
     }

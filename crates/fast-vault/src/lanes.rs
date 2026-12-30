@@ -18,7 +18,7 @@ use vault_flow::{
     World,
 };
 use vault_store::backup::Removed;
-use vault_store::disk::Disk;
+use vault_store::disk::{Disk, DiskError};
 use vault_store::files::Report;
 use vault_store::names::Layout;
 use vault_store::state::VerifiedSecond;
@@ -115,6 +115,7 @@ pub enum DraftJob {
 /// Files the user picked, which may be on a drive that takes for ever.
 pub enum OutsideJob {
     Read(Browse, PathBuf),
+    CheckSecond(PathBuf),
     Write(PathBuf, Lent<Zeroizing<Vec<u8>>>),
 }
 
@@ -167,13 +168,14 @@ pub enum Done {
     NewPassword(Result<(Box<Vault>, Zeroizing<String>)>),
     NewCode(Result<Stored>),
     Code(bool),
-    Backups(Result<Vec<Copy>>),
+    Backups(Result<(Vec<Copy>, Option<Error>)>),
     Other(Result<Box<Vault>>),
     Forgot(Result<Removed>),
     Drafts(Box<Session>, Result<Vec<OtherDraft>>),
     /// False while a draft is only in memory.
     DraftsWritten(bool),
     Second(std::result::Result<Option<VerifiedSecond>, vault_store::Error>),
+    CheckedSecond(std::result::Result<PathBuf, DiskError>),
     Settings(bool),
     /// Nothing if it could not be read or is too large.
     Read(Browse, PathBuf, Option<Zeroizing<Vec<u8>>>),
@@ -286,7 +288,9 @@ impl<'a> FileLane<'a> {
                     true => self.desk.set_damaged_aside(now).map(|_| ()),
                     false => Ok(()),
                 };
-                Done::Backups(ready.and_then(|()| self.desk.backups()))
+                let listed = ready.and_then(|()| self.desk.backups_with_warning());
+                self.state.backup_error = listed.as_ref().ok().and_then(|(_, error)| *error);
+                Done::Backups(listed)
             }
             FileJob::OpenOther { from, with } => {
                 let file = match from {
@@ -425,8 +429,16 @@ pub fn second(disk: &dyn Disk, layout: Layout, now: i64) -> Done {
     Done::Second(Files::new(disk, layout).sync_current_to_second(now))
 }
 
-pub fn outside(job: OutsideJob) -> Done {
+pub fn outside(disk: &dyn Disk, job: OutsideJob) -> Done {
     match job {
+        OutsideJob::CheckSecond(path) => {
+            // A drive can be offline when selected. Every sync still checks
+            // the directory again before reading or creating any children.
+            Done::CheckedSecond(match disk.check_location(&path) {
+                Err(e @ (DiskError::Redirected | DiskError::AlreadyExists)) => Err(e),
+                _ => Ok(path),
+            })
+        }
         OutsideJob::Read(what, path) => {
             let read = || {
                 let file = File::open(&path).ok()?;

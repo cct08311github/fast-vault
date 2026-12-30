@@ -14,6 +14,7 @@ use windows::core::HSTRING;
 
 use crate::checks::{Files, Listing, matched_copies};
 use crate::driver::*;
+use crate::observations;
 use crate::report::{Outcome, Report};
 
 const MARKER: &str = "machine-check.marker";
@@ -233,8 +234,8 @@ pub fn run(args: &Args) -> Result<i32, String> {
         let trial = trial.restart(&exe, &settings)?;
         let local = trial.root.join("backups");
         let expected = steps(args, &mut report, &trial, &second, &local);
-        trial.app.close()?;
-        if let Some(expected) = expected? {
+        let closed = trial.app.close();
+        if let Some(expected) = observations::after_close(expected, closed)? {
             second.clean(&local, &expected)?;
         }
         Ok(())
@@ -282,12 +283,23 @@ fn steps(
         return Err("無法確認第二位置已離線".into());
     }
     let entry = Entry::made_up();
-    trial.add(&entry)?;
     let saved = trial
-        .stored()?
-        .iter()
-        .any(|e| e.0 == entry.title && e.1 == entry.password);
-    report.check(Outcome::of(saved), "第二位置不在時照常存檔", "");
+        .add(&entry)
+        .and_then(|()| trial.stored())
+        .map(|entries| {
+            entries
+                .iter()
+                .any(|e| e.0 == entry.title && e.1 == entry.password)
+        });
+    let (verdict, detail) = observations::offline_save(saved, trial.app.exited());
+    report.check(
+        verdict.map_or(Outcome::Unverified, Outcome::of),
+        "第二位置不在時照常存檔",
+        detail,
+    );
+    if verdict != Some(true) {
+        return Ok(None);
+    }
 
     change(args.get("attach"), "請把第二位置接回原處")?;
     if !wait(30, || fs::read_dir(base).is_ok()) {

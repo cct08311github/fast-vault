@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use vault_core::kdbx::Locked;
 use vault_core::kdf::CompositeKey;
 use vault_core::random::{Random, SystemRandom};
 use vault_core::vault::Vault;
@@ -32,6 +31,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PWSTR, w};
+
+use crate::observations::{self, SaveProblem};
 
 const CF_UNICODETEXT: u32 = 13;
 const MARKER: &str = "machine-check.marker";
@@ -909,6 +910,11 @@ impl Vaulted {
         self.key(VK_DOWN)
     }
 
+    pub fn exited(&self) -> bool {
+        // SAFETY: our own process handle, still held until close.
+        unsafe { WaitForSingleObject(self.process, 0) == WAIT_OBJECT_0 }
+    }
+
     pub fn close(self) -> Result<(), String> {
         // SAFETY: no pointers are passed.
         unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(win)?;
@@ -1065,11 +1071,15 @@ fn has_recovery(root: &Path) -> bool {
 }
 
 /// Waits until the vault file is another one than `before`.
-pub fn saved(root: &Path, before: Option<[u8; 32]>) -> bool {
+fn saved(root: &Path, before: Option<[u8; 32]>) -> Result<(), SaveProblem> {
     let main = root.join("vault.kdbx");
-    let changed = wait(60, || file_hash(&main).is_some_and(|h| Some(h) != before));
+    let mut after = None;
+    wait(60, || {
+        after = file_hash(&main);
+        after.is_some() && after != before
+    });
     pause(2000);
-    changed
+    observations::saved(before, after)
 }
 
 /// Makes a vault through the window of the program, with a recovery code.
@@ -1111,8 +1121,11 @@ pub fn new_vault(exe: &Path) -> Result<Trial, String> {
     app.key(VK_TAB)?;
     app.text(&code[code.len() - 9..])?;
     app.key(VK_RETURN)?;
-    if !saved(&root, before) {
-        return Err("復原碼沒有生效".into());
+    if let Err(error) = saved(&root, before) {
+        return Err(match error {
+            SaveProblem::Failed(_) => "復原碼沒有生效".into(),
+            SaveProblem::Unverified(why) => why,
+        });
     }
     Ok(Trial {
         root,
@@ -1123,22 +1136,19 @@ pub fn new_vault(exe: &Path) -> Result<Trial, String> {
 }
 
 impl Trial {
-    pub fn add(&self, entry: &Entry) -> Result<(), String> {
+    pub fn add(&self, entry: &Entry) -> Result<(), SaveProblem> {
         let before = file_hash(&self.root.join("vault.kdbx"));
         self.app.ctrl('N')?;
         self.app.text(&entry.title)?;
         if self.app.edit_text().as_deref() != Some(&entry.title) {
-            return Err("名稱欄沒有收到文字".into());
+            return Err(SaveProblem::Unverified("名稱欄沒有收到文字".into()));
         }
         self.app.key(VK_TAB)?;
         self.app.text(&entry.user)?;
         self.app.key(VK_TAB)?;
         self.app.text(&entry.password)?;
         self.app.ctrl('S')?;
-        match saved(&self.root, before) {
-            true => Ok(()),
-            false => Err("項目沒有存檔".into()),
-        }
+        saved(&self.root, before)
     }
 
     /// Writes the settings the program reads at its start, and starts it anew.
@@ -1162,14 +1172,17 @@ impl Trial {
     }
 
     /// The entries the vault file holds, read by ourselves: title and password.
-    pub fn stored(&self) -> Result<Vec<(String, String)>, String> {
-        stored(&self.root.join("vault.kdbx"), &self.master)
+    pub fn stored(&self) -> Result<Vec<(String, String)>, SaveProblem> {
+        read_entries(&self.root.join("vault.kdbx"), &self.master)
     }
 }
 
 pub fn stored(path: &Path, master: &str) -> Result<Vec<(String, String)>, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.kind().to_string())?;
-    let file = Locked::parse(&bytes).map_err(|_| "保險箱檔讀不了")?;
+    read_entries(path, master).map_err(String::from)
+}
+
+fn read_entries(path: &Path, master: &str) -> Result<Vec<(String, String)>, SaveProblem> {
+    let file = observations::saved_file(std::fs::read(path))?;
     let (vault, _) = Vault::unlock(
         &file,
         &CompositeKey::from_password(master),
@@ -1178,7 +1191,10 @@ pub fn stored(path: &Path, master: &str) -> Result<Vec<(String, String)>, String
         0,
         &mut SystemRandom,
     )
-    .map_err(|_| "保險箱檔打不開")?;
+    .map_err(|error| match error {
+        vault_core::error::Error::Random => SaveProblem::Unverified("系統亂數無法使用".into()),
+        _ => SaveProblem::Failed("保險箱檔打不開"),
+    })?;
     let entries = vault.entries().into_iter().map(|e| {
         let password = vault.field(&e.id, "Password").unwrap_or_default();
         (e.title.to_string(), password.to_string())
@@ -1189,16 +1205,20 @@ pub fn stored(path: &Path, master: &str) -> Result<Vec<(String, String)>, String
 /// Lines of the log that tell of an error, and whether the log runs at all.
 /// Read after the program has ended, or while it runs: it locks only `running`.
 pub fn log_of(root: &Path) -> (bool, Vec<String>) {
+    read_log(root).unwrap_or_else(|why| (false, vec![why]))
+}
+
+pub fn read_log(root: &Path) -> Result<(bool, Vec<String>), String> {
     let logs = root.join("Logs");
     let text = match std::fs::read_to_string(logs.join("errors.log")) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(_) => return (false, vec!["無法讀取錯誤日誌".into()]),
+        Err(_) => return Err("無法讀取錯誤日誌".into()),
     };
     let errors = text.lines().filter(|l| l.contains(" kind="));
     // Only fixed words and numbers are in these lines.
     let errors = errors.map(|l| l[l.find(" kind=").unwrap_or(0)..].trim().to_owned());
-    (logs.join("running").exists(), errors.collect())
+    Ok((logs.join("running").exists(), errors.collect()))
 }
 
 pub const EXCLUDED_FROM_CAPTURE: u32 = 0x11;

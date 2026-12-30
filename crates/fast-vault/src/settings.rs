@@ -39,18 +39,37 @@ impl Settings {
     /// If there is a file we cannot read, keep the vault accessible
     /// without replacing its settings with defaults.
     pub fn load(disk: &dyn Disk, root: &Path) -> Self {
-        let error = match disk.read(&root.join(FILE), 64 << 10) {
-            Ok(bytes) => match std::str::from_utf8(&bytes) {
-                Ok(text) => return Self::read(text),
-                Err(_) => DiskError::Other(std::io::ErrorKind::InvalidData),
-            },
-            Err(DiskError::NotFound) => return Self::default(),
-            Err(e) => e,
+        let path = root.join(FILE);
+        let mut retries = 0;
+        let bytes = loop {
+            match disk.read(&path, 64 << 10) {
+                Ok(bytes) => break bytes,
+                Err(DiskError::NotFound) if retries == 0 => return Self::default(),
+                Err(DiskError::Busy) if retries < 3 => {
+                    disk.wait(100);
+                    retries += 1;
+                }
+                Err(error) => {
+                    return Self {
+                        load_error: Some(error),
+                        ..Self::default()
+                    };
+                }
+            }
         };
-        Self {
-            load_error: Some(error),
-            ..Self::default()
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            return Self::read(text);
         }
+        // Recover intact numeric lines only. Never guess the encoding of a
+        // backup destination or use a path from a partially readable file.
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        let lines = bytes
+            .split(|b| *b == b'\n')
+            .filter_map(|line| std::str::from_utf8(line.strip_suffix(b"\r").unwrap_or(line)).ok());
+        Self::parse(
+            lines,
+            Some(DiskError::Other(std::io::ErrorKind::InvalidData)),
+        )
     }
 
     pub fn temporary(&self) -> bool {
@@ -60,9 +79,11 @@ impl Settings {
     pub(crate) fn load_advice(&self) -> &'static str {
         match self.load_error {
             Some(DiskError::TooLarge | DiskError::Other(std::io::ErrorKind::InvalidData)) => {
-                "本次使用預設值，不會覆寫原檔。請關閉程式，另存並移走保險箱旁的 settings.txt，再開啟程式，重新設定鎖定時間和第二備份位置。"
+                "啟動時未啟用第二備份。無法確認的時間設定使用預設值，不會覆寫原檔。請關閉程式，另存並移走保險箱旁的 settings.txt，再開啟程式重新設定。"
             }
-            _ => "本次使用預設值，變更不會寫回設定檔。請確認檔案可讀後重新開啟 FastVault。",
+            _ => {
+                "啟動時未啟用第二備份。本次使用預設值，變更不會寫回設定檔。請確認檔案可讀後重新開啟 FastVault。"
+            }
         }
     }
 
@@ -82,16 +103,22 @@ impl Settings {
     }
 
     pub fn read(text: &str) -> Self {
-        let mut s = Self::default();
         // An editor may have put its mark in front.
-        let text = text.trim_start_matches('\u{feff}');
-        for (name, value) in text.lines().filter_map(|l| l.split_once('=')) {
+        Self::parse(text.trim_start_matches('\u{feff}').lines(), None)
+    }
+
+    fn parse<'a>(lines: impl Iterator<Item = &'a str>, load_error: Option<DiskError>) -> Self {
+        let mut s = Self {
+            load_error,
+            ..Self::default()
+        };
+        for (name, value) in lines.filter_map(|l| l.split_once('=')) {
             let known = |all: &[u64]| value.parse().ok().filter(|v| all.contains(v));
             match name {
                 "idle" => s.idle = known(&IDLE).unwrap_or(s.idle),
                 "unused" => s.unused = known(&UNUSED).unwrap_or(s.unused),
                 "clip" => s.clip = known(&CLIP).unwrap_or(s.clip),
-                "second" => {
+                "second" if !s.temporary() => {
                     let path = PathBuf::from(value);
                     s.second = path.is_absolute().then_some(path);
                 }
@@ -170,6 +197,39 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_settings_file_can_be_read_on_retry() {
+        let (disk, root) = (vault_store::fake::FakeDisk::new(), Path::new("/r"));
+        let saved = Settings {
+            idle: 1,
+            second: Some(std::env::temp_dir().join("second")),
+            ..Settings::default()
+        };
+        saved.store(&disk, root).unwrap();
+        disk.set_closed(&root.join(FILE), true);
+        disk.release_after(2);
+        assert_eq!(Settings::load(&disk, root), saved);
+    }
+
+    #[test]
+    fn damaged_encoding_keeps_only_intact_numeric_settings() {
+        let (disk, root) = (vault_store::fake::FakeDisk::new(), Path::new("/r"));
+        let file = root.join(FILE);
+        let path = std::env::temp_dir().join("second");
+        let mut bytes = b"\xef\xbb\xbfidle=1\r\nsecond=broken\xff\nunused=5\nclip=10\r\n".to_vec();
+        bytes.extend_from_slice(format!("second={}\n", path.display()).as_bytes());
+        bytes.extend_from_slice(b"idle=3\xff\nunused=0\nclip=999\n");
+        disk.put(&file, &bytes);
+        let mut loaded = Settings::load(&disk, root);
+        assert_eq!((loaded.idle, loaded.unused, loaded.clip), (1, 5, 10));
+        assert_eq!(loaded.second, None);
+        assert!(loaded.temporary());
+        assert!(loaded.load_advice().contains("未啟用第二備份"));
+        loaded.step_clip(true);
+        assert!(loaded.store(&disk, root).is_err());
+        assert_eq!(disk.get(&file).unwrap(), bytes);
+    }
+
+    #[test]
     fn a_transient_error_never_overwrites_the_settings() {
         let (disk, root) = (vault_store::fake::FakeDisk::new(), Path::new("/r"));
         let file = root.join(FILE);
@@ -182,6 +242,7 @@ mod tests {
         disk.set_closed(&file, true);
         let mut loaded = Settings::load(&disk, root);
         assert!(loaded.temporary());
+        assert!(loaded.load_advice().contains("未啟用第二備份"));
         disk.set_closed(&file, false);
         loaded.step_clip(true);
         assert_eq!(loaded.store(&disk, root), Err(DiskError::Busy));

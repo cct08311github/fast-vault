@@ -509,6 +509,41 @@ fn restoring_without_writable_undo_backups_keeps_the_page_and_original_file() {
 }
 
 #[test]
+fn restore_lists_readable_backups_and_reports_a_missing_location_until_reconnected() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let other = PathBuf::from("/second");
+    disk.put(&other.join("marker"), b"test marker");
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, other.clone());
+    s.settle();
+    disk.set_offline(&other, true);
+    s.act(Act::Copies);
+    s.sees("部分備份讀不到");
+    assert!(matches!(&s.app.page, Page::Backups(Some(copies)) if !copies.is_empty()));
+    s.click(Act::Later);
+    disk.set_offline(&other, false);
+    s.act(Act::Copies);
+    assert!(!s.words().contains("部分備份讀不到"));
+    let settings = s.app.settings.clone();
+    drop(s);
+    disk.set_offline(&other, true);
+    disk.delete(&layout().main());
+    for path in disk.files() {
+        if path.starts_with(layout().backups()) {
+            disk.delete(&path);
+        }
+    }
+    let mut s = Stage::with_settings(&disk, settings);
+    s.sees("重新連接第二個備份位置");
+    assert!(matches!(s.app.screen, Screen::Stuck(_)));
+    disk.set_offline(&other, false);
+    s.click(Act::Look);
+    s.sees("請選擇要打開哪一份");
+}
+
+#[test]
 fn second_copy_mismatch_and_switch_to_an_offline_folder() {
     use fast_vault::lanes::{Done, second};
     let disk = FakeDisk::new();
@@ -538,14 +573,19 @@ fn second_copy_mismatch_and_switch_to_an_offline_folder() {
     s.add("sample", "test-user", "test-only-b");
     let after = s.app.state.second_ok;
     assert_eq!(disk.get(&copy).unwrap(), b"different synthetic copy");
-    assert!(!lane && s.app.second_failed);
+    assert!(!lane);
+    assert_eq!(
+        s.app.second_error,
+        Some(vault_store::Error::SecondDiffers(1))
+    );
+    s.sees("同名檔案內容不同");
     assert_eq!(after, before);
     s.act(Act::PickSecond);
     let offline = PathBuf::from("/offline");
     disk.set_offline(&offline, true);
     s.app.picked(Browse::Second, offline);
     s.settle();
-    assert!(s.app.second_failed);
+    assert!(s.app.second_error.is_some());
     assert!(s.app.state.second_ok.is_none());
 }
 
@@ -571,7 +611,7 @@ fn a_transfer_while_the_main_file_is_waiting_does_not_report_a_bad_destination()
     assert!(matches!(done, Done::Second(Ok(None))));
     s.app.done(0, done);
     assert!(!s.app.state.settled);
-    assert!(!s.app.second_failed);
+    assert!(s.app.second_error.is_none());
     assert_eq!(s.app.state.second_ok, before);
 }
 
@@ -593,15 +633,46 @@ fn copying_only_older_backups_does_not_advance_the_success_time() {
     disk.set_read_only(&layout().backups(), true);
     s.add("latest", "user", SECRET);
     assert!(s.app.state.backup_missing);
-    assert!(s.app.second_failed);
+    assert!(s.app.second_error.is_some());
     assert_eq!(s.app.state.second_ok, before);
 
     disk.set_read_only(&layout().backups(), false);
     s.now.secs += 60;
     s.add("next", "user", SECRET);
     assert!(!s.app.state.backup_missing);
-    assert!(!s.app.second_failed);
+    assert!(s.app.second_error.is_none());
     assert_eq!(s.app.state.second_ok, Some(s.now.secs));
+}
+
+#[test]
+fn a_redirected_destination_is_explained_without_discarding_the_previous_selection() {
+    use fast_vault::lanes::Done;
+    use vault_store::disk::DiskError;
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    let good = PathBuf::from("/working");
+    disk.put(&good.join("marker"), b"test marker");
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, good.clone());
+    s.settle();
+    let confirmed = s.app.state.second_ok;
+    assert!(confirmed.is_some());
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, "/redirect".into());
+    let (epoch, _) = s.app.take_jobs().pop().unwrap();
+    s.app
+        .done(epoch, Done::CheckedSecond(Err(DiskError::Redirected)));
+    s.place();
+    s.sees("請選擇實際資料夾");
+    assert_eq!(s.app.settings.second.as_ref(), Some(&good));
+    assert_eq!(s.app.state.second_ok, confirmed);
+    let mut s = Stage::with_settings(&disk, s.app.settings.clone());
+    s.unlock(ONE);
+    s.app
+        .done(0, Done::Second(Err(DiskError::Redirected.into())));
+    s.place();
+    s.sees("請選擇實際資料夾");
 }
 
 #[test]
@@ -617,6 +688,10 @@ fn a_late_backup_time_is_never_shown_for_a_different_destination() {
     s.act(Act::PickSecond);
     s.app.picked(Browse::Second, first);
     s.work();
+    let (epoch, selected) = s.answers.pop_front().unwrap();
+    assert!(matches!(selected, Done::CheckedSecond(Ok(_))));
+    s.app.done(epoch, selected);
+    s.work();
     while let Some((epoch, answer)) = s.answers.pop_front() {
         s.app.done(epoch, answer);
     }
@@ -628,18 +703,28 @@ fn a_late_backup_time_is_never_shown_for_a_different_destination() {
     disk.set_offline(&other, true);
     s.app.act(Act::PickSecond);
     s.app.picked(Browse::Second, other.clone());
+    s.work();
+    // Deliver this choice ahead of other replies, including the held time.
+    let at = s
+        .answers
+        .iter()
+        .position(|(_, done)| matches!(done, Done::CheckedSecond(_)))
+        .unwrap();
+    let (request, selected) = s.answers.remove(at).unwrap();
+    assert!(matches!(selected, Done::CheckedSecond(Ok(_))));
+    s.app.done(request, selected);
     assert_eq!(s.app.settings.second.as_ref(), Some(&other));
     s.app.done(epoch, recorded);
     assert_eq!(s.app.state.second_ok, None);
     s.settle();
-    assert!(s.app.second_failed);
+    assert!(s.app.second_error.is_some());
     assert_eq!(s.app.state.second_ok, None);
 
     disk.set_offline(&other, false);
     disk.put(&other.join("marker"), b"test marker");
     s.now.secs += 60;
     s.add("next", "user", SECRET);
-    assert!(!s.app.second_failed);
+    assert!(s.app.second_error.is_none());
     assert_eq!(s.app.state.second_ok, Some(s.now.secs));
 }
 
@@ -1232,6 +1317,15 @@ fn nothing_picked_before_a_lock_counts_after_it() {
     assert!(s.app.layout.second.is_none());
     s.act(Act::PickSecond);
     s.app.picked(Browse::Second, "/usb".into());
+    s.work();
+    assert!(s.app.layout.second.is_none());
+    s.app.lock();
+    s.settle();
+    assert!(s.app.layout.second.is_none());
+    s.unlock(ONE);
+    s.act(Act::PickSecond);
+    s.app.picked(Browse::Second, "/usb".into());
+    s.settle();
     assert!(s.app.layout.second.is_some());
 }
 
@@ -1690,6 +1784,37 @@ fn times_from_files_may_be_anything() {
     ] {
         assert_eq!(fast_vault::words::minute(now.local(secs)), words);
     }
+}
+
+#[test]
+fn an_unreadable_main_copy_is_explained_by_its_own_header() {
+    use vault_core::error::Error;
+    use vault_flow::desk::Place;
+
+    let disk = FakeDisk::new();
+    disk.put(&layout().main(), b"damaged");
+    let mut s = Stage::new(&disk);
+    let Screen::Gate {
+        copies,
+        choose: false,
+        pick: None,
+        ..
+    } = &mut s.app.screen
+    else {
+        panic!("expected the automatic gate");
+    };
+    let copies = std::sync::Arc::make_mut(copies);
+    assert_eq!(copies[0].place, Place::Main);
+    copies[0].head = Err(Error::HeaderDamaged);
+    let mut pending = copies[0].clone();
+    pending.place = Place::Pending;
+    pending.head = Err(Error::TooLarge);
+    copies.insert(0, pending);
+    s.app.open();
+    s.place();
+    s.sees("正式檔打不開");
+    s.sees("檔案已損壞");
+    assert!(!s.words().contains("內容太大"));
 }
 
 #[test]

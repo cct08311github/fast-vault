@@ -4,20 +4,25 @@
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::time::Duration;
 
 use vault_store::disk::{DirItem, Disk, DiskError};
+use vault_store::state::Version;
+use vault_store::{Hash, MAX_FILE, hash};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_LOCK_VIOLATION,
-    ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, GENERIC_READ, GENERIC_WRITE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
+    FileRenameInfo, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    SetFileInformationByHandle,
 };
 
 use crate::rights::Descriptor;
@@ -134,6 +139,48 @@ fn move_file(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
     ok(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags | MOVEFILE_WRITE_THROUGH) })
 }
 
+// Move exactly the file that was read, without releasing its sharing lock.
+// Neither staging the old version nor putting it back may replace a file.
+fn move_held(file: &File, to: &Path) -> io::Result<()> {
+    let name = wide(std::path::absolute(to)?);
+    if name.len() > 32768 || name[..name.len() - 1].contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let bytes = size_of::<FILE_RENAME_INFO>() + size_of_val(name.as_slice());
+    const { assert!(align_of::<usize>() >= align_of::<FILE_RENAME_INFO>()) };
+    let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: the zeroed, aligned buffer holds the header and the entire
+    // UTF-16 name including its terminator. Zero leaves ReplaceIfExists false
+    // and RootDirectory null. Both the buffer and handle outlive the call.
+    unsafe {
+        (*info).FileNameLength = ((name.len() - 1) * size_of::<u16>()) as u32;
+        let start = (&raw mut (*info).FileName).cast::<u16>();
+        std::ptr::copy_nonoverlapping(name.as_ptr(), start, name.len());
+        ok(SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            info.cast(),
+            bytes as u32,
+        ))
+    }
+}
+
+// Never delete a path that could have acquired another file in the meantime.
+fn retire_held(file: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle is still open with DELETE access, and the buffer
+    // matches FileDispositionInfo in both type and size.
+    ok(unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
+        )
+    })
+}
+
 impl WinDisk {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
@@ -175,13 +222,18 @@ impl WinDisk {
         ok(unsafe { CreateDirectoryW(name.as_ptr(), &attributes) })
     }
 
-    fn make_dir(&self, path: &Path) -> io::Result<()> {
+    fn make_dir(&self, path: &Path) -> Result<(), DiskError> {
         if !self.is_ours(path) {
-            return fs::create_dir_all(path);
+            match Self::check_directory(path, false) {
+                Err(DiskError::NotFound) => {}
+                result => return result,
+            }
+            fs::create_dir_all(path).map_err(|e| told(e))?;
+            return Self::check_directory(path, false);
         }
         if let Some(parent) = path.parent() {
             if path == self.root {
-                fs::create_dir_all(parent)?;
+                fs::create_dir_all(parent).map_err(|e| told(e))?;
             } else {
                 self.make_dir(parent)?;
             }
@@ -189,23 +241,27 @@ impl WinDisk {
         Self::make_child(path, true)
     }
 
-    fn check_directory(path: &Path, private: bool) -> io::Result<()> {
-        let info = fs::symlink_metadata(path)?;
+    fn check_directory(path: &Path, private: bool) -> Result<(), DiskError> {
+        let info = fs::symlink_metadata(path).map_err(|e| told(e))?;
+        // A junction or directory symlink must never stand in for a period
+        // or for the root that the user selected.
+        if info.is_symlink() {
+            return Err(DiskError::Redirected);
+        }
         if private {
-            no_link(&info)?;
+            no_link(&info).map_err(|e| told(e))?;
         }
         // Non-redirecting cloud placeholders can still be directories.
-        // A junction or directory symlink must never stand in for a period.
         if !info.is_dir() {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(DiskError::AlreadyExists);
         }
         Ok(())
     }
 
-    fn make_child(path: &Path, private: bool) -> io::Result<()> {
+    fn make_child(path: &Path, private: bool) -> Result<(), DiskError> {
         if !private {
             match Self::check_directory(path, false) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(DiskError::NotFound) => {}
                 result => return result,
             }
         }
@@ -216,69 +272,119 @@ impl WinDisk {
         };
         match made {
             Err(e) if is(&e, &[ERROR_ALREADY_EXISTS]) => Self::check_directory(path, private),
-            made => made,
+            made => made.map_err(|e| told(e)),
         }
     }
 }
 
 impl WinDisk {
-    fn read_held(&self, path: &Path, max: u64) -> Result<(File, Vec<u8>), DiskError> {
-        let (file, about) = open(path, false, self.is_ours(path)).map_err(|e| told(e))?;
+    fn contents(file: &File, about: &Metadata, max: u64) -> Result<Vec<u8>, DiskError> {
         if about.len() > max {
             return Err(DiskError::TooLarge);
         }
         let mut bytes = Vec::with_capacity(usize::try_from(about.len()).unwrap_or(0));
-        (&file)
-            .take(max.saturating_add(1))
+        file.take(max.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|e| told(e))?;
         if bytes.len() as u64 > max {
             return Err(DiskError::TooLarge);
         }
-        Ok((file, bytes))
+        Ok(bytes)
+    }
+
+    fn checked_main(
+        path: &Path,
+        expected: Option<Version>,
+    ) -> Result<Option<(File, Version)>, DiskError> {
+        let opened = OpenOptions::new()
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path);
+        let file = match opened {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other.map_err(|e| told(e))?,
+        };
+        let about = file.metadata().map_err(|e| told(e))?;
+        no_link(&about).map_err(|e| told(e))?;
+        let expected = expected.ok_or(DiskError::AlreadyExists)?;
+        Self::check(&file, &about, expected.hash)?;
+        if about.permissions().readonly() {
+            return Err(DiskError::Other(io::ErrorKind::PermissionDenied));
+        }
+        Ok(Some((file, expected)))
+    }
+
+    fn check(file: &File, about: &Metadata, wanted: Hash) -> Result<(), DiskError> {
+        match Self::contents(file, about, MAX_FILE) {
+            Ok(bytes) if hash(&bytes) == wanted => Ok(()),
+            Ok(_) | Err(DiskError::TooLarge) => Err(DiskError::AlreadyExists),
+            Err(e) => Err(e),
+        }
+    }
+
+    // Both moves are non-replacing. If somebody takes the main name between
+    // them, that file stays and both of our versions remain visible at startup.
+    fn install_checked(
+        &self,
+        from: &Path,
+        to: &Path,
+        expected: Option<Version>,
+        new: Hash,
+        before_move: impl FnOnce() -> Result<(), DiskError>,
+    ) -> Result<(), DiskError> {
+        let (source, about) = open(from, false, true).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => DiskError::AlreadyExists,
+            _ => told(e),
+        })?;
+        Self::check(&source, &about, new)?;
+        let install = || {
+            before_move()?;
+            move_file(from, to, 0).map_err(|e| told_of_move(e, &[from, to]))
+        };
+        let Some((target, version)) = Self::checked_main(to, expected)? else {
+            return install();
+        };
+        let name = vault_store::names::previous_name(version.revision)
+            .map_err(|_| DiskError::Other(io::ErrorKind::Other))?;
+        let aside = to.with_file_name(name);
+        move_held(&target, &aside).map_err(|e| told_of_move(e, &[to, &aside]))?;
+        if let Err(error) = install() {
+            if move_held(&target, to).is_err() {
+                // A failed rollback is a choice, never a reason to force a move.
+                return Err(DiskError::AlreadyExists);
+            }
+            return Err(error);
+        }
+        // A successful rename moved the name. Verify it before retiring the
+        // checked original. A change or an inconclusive read leaves both.
+        if !self
+            .read(to, MAX_FILE)
+            .is_ok_and(|bytes| hash(&bytes) == new)
+        {
+            return Err(DiskError::AlreadyExists);
+        }
+        retire_held(&target).map_err(|e| {
+            let _ = told(e);
+            DiskError::AlreadyExists
+        })
     }
 }
 
 impl Disk for WinDisk {
     fn read(&self, path: &Path, max: u64) -> Result<Vec<u8>, DiskError> {
-        self.read_held(path, max).map(|(_, bytes)| bytes)
+        let (file, about) = open(path, false, self.is_ours(path)).map_err(|e| told(e))?;
+        Self::contents(&file, &about, max)
     }
 
     fn replace_checked(
         &self,
         from: &Path,
         to: &Path,
-        expected: Option<vault_store::Hash>,
-        new: vault_store::Hash,
+        expected: Option<Version>,
+        new: Hash,
     ) -> Result<(), DiskError> {
-        // Keep the source read-only through the move. MoveFileExW can
-        // refuse to replace an open destination, even with shared delete.
-        // Check that file last and release it immediately before the move.
-        // This is not an atomic comparison against an outside rename.
-        let checked = |path: &Path, wanted: Option<vault_store::Hash>| {
-            let (file, bytes) =
-                self.read_held(path, vault_store::MAX_FILE)
-                    .map_err(|e| match e {
-                        DiskError::TooLarge => DiskError::AlreadyExists,
-                        _ => e,
-                    })?;
-            if Some(vault_store::hash(&bytes)) != wanted {
-                return Err(DiskError::AlreadyExists);
-            }
-            Ok(file)
-        };
-        let _source = checked(from, Some(new)).map_err(|e| match e {
-            DiskError::NotFound => DiskError::AlreadyExists,
-            _ => e,
-        })?;
-        match checked(to, expected) {
-            Ok(target) => {
-                drop(target);
-                self.replace(from, to)
-            }
-            Err(DiskError::NotFound) => self.rename(from, to),
-            Err(e) => Err(e),
-        }
+        self.install_checked(from, to, expected, new, || Ok(()))
     }
 
     fn create_new(&self, path: &Path, bytes: &[u8]) -> Result<(), DiskError> {
@@ -316,8 +422,15 @@ impl Disk for WinDisk {
         fs::remove_file(path).map_err(|e| told_of_move(e, &[path]))
     }
 
+    fn remove_checked(&self, path: &Path, version: Version) -> Result<(), DiskError> {
+        if let Some((file, _)) = Self::checked_main(path, Some(version))? {
+            retire_held(&file).map_err(|e| told(e))?;
+        }
+        Ok(())
+    }
+
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError> {
-        Self::check_directory(dir, self.is_ours(dir)).map_err(|e| told(e))?;
+        self.check_location(dir)?;
         let mut found = Vec::new();
         for item in fs::read_dir(dir).map_err(|e| told(e))? {
             let item = item.map_err(|e| told(e))?;
@@ -330,15 +443,89 @@ impl Disk for WinDisk {
         Ok(found)
     }
 
+    fn check_location(&self, dir: &Path) -> Result<(), DiskError> {
+        Self::check_directory(dir, self.is_ours(dir))
+    }
+
     fn create_dir(&self, path: &Path) -> Result<(), DiskError> {
-        self.make_dir(path).map_err(|e| told(e))
+        self.make_dir(path)
     }
 
     fn create_child(&self, path: &Path) -> Result<(), DiskError> {
-        Self::make_child(path, self.is_ours(path)).map_err(|e| told(e))
+        Self::make_child(path, self.is_ours(path))
     }
 
     fn wait(&self, millis: u64) {
         std::thread::sleep(Duration::from_millis(millis));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vault_store::Store;
+    use vault_store::files::Action;
+    use vault_store::names::Layout;
+
+    fn place() -> (WinDisk, Layout, PathBuf) {
+        let root = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("swap-{:016x}", getrandom::u64().unwrap()));
+        let disk = WinDisk::new(root.clone());
+        disk.create_dir(&root).unwrap();
+        let new = root.join("vault.pending-2-0123456789abcdef.kdbx");
+        disk.create_new(&new, b"new").unwrap();
+        (disk, Layout { root, second: None }, new)
+    }
+
+    #[test]
+    fn another_file_arriving_during_install_survives_the_move_and_rollback() {
+        for present in [true, false] {
+            let (disk, layout, new) = place();
+            let main = layout.main();
+            let old = present.then(|| Version::of(b"old", 1));
+            if present {
+                disk.create_new(&main, b"old").unwrap();
+            }
+            let result = disk.install_checked(&new, &main, old, hash(b"new"), || {
+                disk.create_new(&main, b"outside").unwrap();
+                Ok(())
+            });
+            assert_eq!(result, Err(DiskError::AlreadyExists));
+            assert_eq!(disk.read(&main, 10).unwrap(), b"outside");
+            assert_eq!(disk.read(&new, 10).unwrap(), b"new");
+            let start = Store::new(&disk, layout).startup().unwrap();
+            assert_eq!(start.action, Action::Ask);
+            assert_eq!(start.pending.len(), 1 + usize::from(present));
+            if present {
+                assert!(start.pending.iter().any(|p| p.hash == Some(hash(b"old"))));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_install_restores_the_checked_file_and_leaves_the_save_waiting() {
+        let (disk, layout, new) = place();
+        let main = layout.main();
+        disk.create_new(&main, b"old").unwrap();
+        let old = Version::of(b"old", 1);
+        let result = disk.install_checked(&new, &main, Some(old), hash(b"new"), || {
+            assert!(!main.try_exists().unwrap());
+            Err(DiskError::Busy)
+        });
+        assert_eq!(result, Err(DiskError::Busy));
+        assert_eq!(disk.read(&main, 8).unwrap(), b"old");
+        assert_eq!(disk.read(&new, 8).unwrap(), b"new");
+        assert_eq!(disk.list(&layout.root).unwrap().len(), 2);
+        assert_eq!(
+            disk.remove_checked(&new, old),
+            Err(DiskError::AlreadyExists)
+        );
+        disk.replace_checked(&new, &main, Some(old), hash(b"new"))
+            .unwrap();
+        assert_eq!(disk.list(&layout.root).unwrap().len(), 1);
+        assert_eq!(disk.read(&main, 8).unwrap(), b"new");
     }
 }

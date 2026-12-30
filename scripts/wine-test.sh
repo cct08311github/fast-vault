@@ -63,7 +63,7 @@ if [ ! -x "$server" ]; then
     exit 1
 fi
 clean "$server" -k || { status=$?; [ "$status" = 1 ] || exit "$status"; }
-clean "$server" -w
+clean timeout 30 "$server" -w
 
 cargo test --locked --target $target -p fast-vault --test frame --no-run
 exe=$(cargo test --locked --target $target -p fast-vault --test frame --no-run 2>&1 |

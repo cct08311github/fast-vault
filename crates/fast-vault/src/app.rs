@@ -385,7 +385,7 @@ pub struct App {
     pub notices: Notices,
     pub others: Vec<OtherDraft>,
     pub state: State,
-    pub second_failed: bool,
+    pub second_error: Option<vault_store::Error>,
     /// Under way, and whether to go again after that.
     second: (bool, bool),
     pub code_ok: Option<bool>,
@@ -507,7 +507,7 @@ impl App {
             notices: Notices::default(),
             others: Vec::new(),
             state: State::default(),
-            second_failed: false,
+            second_error: None,
             second: (false, false),
             code_ok: None,
             group: None,

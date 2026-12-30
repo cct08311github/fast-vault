@@ -60,7 +60,16 @@ pub fn parts(app: &App) -> Vec<Part> {
                 Error::Unread => "較新的內容讀不到",
                 _ => "保險箱的資料夾讀不到",
             }),
-            text(words::describe(e)),
+            text(match e {
+                Error::Files(vault_store::Error::Disk(
+                    vault_store::disk::DiskError::Redirected,
+                )) => words::describe(e),
+                Error::Files(_) if app.layout.second.is_some() => format!(
+                    "{}請重新連接第二個備份位置，並確認本機和該位置的讀取權限後再試。",
+                    words::describe(e)
+                ),
+                _ => words::describe(e),
+            }),
             P::Buttons(match e {
                 Error::Unread => vec![
                     act(Act::Look, "再試一次", B::Primary),
@@ -235,6 +244,7 @@ fn named(app: &App, copy: &Copy) -> (String, String) {
     let what = match copy.place {
         Place::Main => "正式檔",
         Place::Pending => "還沒換上的新內容",
+        Place::Previous => "換檔前保留的原檔",
         Place::Backup => "備份",
     };
     let when = copy.saved_at.map(|t| words::minute(app.now.local(t)));
@@ -263,18 +273,21 @@ fn costly(kdf: &KdfParams) -> Option<Part> {
     })
 }
 
+fn backup_warning(app: &App) -> Option<Part> {
+    let error = app.state.backup_error?;
+    Some(card(
+        CardKind::Error,
+        "部分備份讀不到",
+        &words::describe(&error),
+        "可以選擇下方列出的檔案，或確認備份位置和讀取權限後再試。",
+        Vec::new(),
+    ))
+}
+
 fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: bool) -> Vec<Part> {
     let mut parts = vec![title("FastVault")];
     if choose && pick.is_none() {
-        if let Some(error) = app.state.backup_error {
-            parts.push(card(
-                CardKind::Error,
-                "部分備份讀不到",
-                &words::describe(&error),
-                "可以選擇下方列出的檔案，或稍後重新讀取。",
-                Vec::new(),
-            ));
-        }
+        parts.extend(backup_warning(app));
         parts.push(text(
             "請選擇要打開哪一份。沒選的不會刪除，會移進備份資料夾，之後還能再打開。",
         ));
@@ -297,11 +310,16 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
         let (what, detail) = named(app, copy);
         parts.push(dim(format!("{what}　{detail}")));
     }
-    if let Some(Err(e)) = copies.first().map(|c| &c.head)
-        && pick.is_none()
+    if pick.is_none()
+        && let Some(first) = copies.first().filter(|c| c.head.is_err())
     {
         if copies.iter().all(|c| c.head.is_err()) {
-            let main = copies.iter().any(|c| c.place == Place::Main);
+            let copy = copies
+                .iter()
+                .find(|c| c.place == Place::Main)
+                .unwrap_or(first);
+            let main = copy.place == Place::Main;
+            let (_, detail) = named(app, copy);
             parts.push(card(
                 CardKind::Error,
                 if main {
@@ -309,7 +327,7 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
                 } else {
                     "待換上的檔案打不開"
                 },
-                &words::describe(&vault_flow::Error::Vault(*e)),
+                &detail,
                 if main {
                     "原檔會改名保留，不會刪除。"
                 } else {
@@ -814,6 +832,7 @@ fn backups(app: &App, copies: Option<&[Copy]>) -> Vec<Part> {
     let Some(copies) = copies else {
         return parts;
     };
+    parts.extend(backup_warning(app));
     parts.push(text(
         "選一份備份，先看它和現在有什麼不同，再決定要不要還原。",
     ));
@@ -1082,6 +1101,11 @@ fn settings(app: &App) -> Vec<Part> {
         None => "沒有設定".into(),
     };
     parts.push(value("第二個備份位置", place, buttons));
+    if let Some(error @ vault_store::Error::Disk(vault_store::disk::DiskError::Redirected)) =
+        app.second_error
+    {
+        parts.push(text(words::describe(&Error::Files(error))));
+    }
     let last = app.state.second_ok.map(|t| words::minute(app.now.local(t)));
     let last = match (&s.second, last) {
         (None, _) => {
@@ -1141,11 +1165,18 @@ pub fn alerts(app: &App) -> Vec<(Alert, String)> {
         "沒有有效的復原碼",
     );
     let second = app.settings.second.is_some();
-    add(
-        second && app.second_failed,
-        Alert::SecondOld,
-        "第二個備份位置未完整同步，請確認連線和檔案",
-    );
+    if second && let Some(error) = app.second_error {
+        let warning = match error {
+            vault_store::Error::SecondDiffers(n) => {
+                format!("第二個備份位置有 {n} 個同名檔案內容不同，已保留兩邊的檔案")
+            }
+            vault_store::Error::Disk(vault_store::disk::DiskError::Redirected) => {
+                "第二個備份位置不支援連結或掛載資料夾，請選擇實際資料夾".into()
+            }
+            _ => "第二個備份位置未完整同步，請確認連線和檔案".into(),
+        };
+        add(true, Alert::SecondOld, &warning);
+    }
     add(!second, Alert::NoSecond, "備份都在同一顆硬碟");
     add(
         app.notices.weak_kdf,

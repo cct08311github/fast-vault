@@ -145,10 +145,12 @@ fn second_location_confirmation_must_match_the_current_vault() {
 #[test]
 fn an_offline_second_folder_is_not_first_use_when_no_local_file_remains() {
     let missing = FakeDisk::new();
-    assert!(desk(&missing).look(false).is_err());
     let d = disk();
     d.set_offline(Path::new("/second"), true);
-    assert!(desk(&d).look(false).is_err());
+    for skip in [false, true] {
+        assert!(desk(&missing).look(skip).is_err());
+        assert!(desk(&d).look(skip).is_err());
+    }
     d.set_offline(Path::new("/second"), false);
     assert!(matches!(desk(&d).look(false), Ok(Look::New)));
 }
@@ -597,6 +599,71 @@ fn a_waiting_password_change_opens_with_either_password() {
         let other = if newer { ONE } else { TWO };
         let backups = desk.backups().unwrap();
         assert!(desk.open_first(&backups, other, w!()).is_ok());
+    }
+}
+
+#[test]
+fn an_interrupted_rekey_preserves_both_choices_until_the_password_is_confirmed() {
+    for installed in [false, true] {
+        for newer in [true, false] {
+            let d = disk();
+            let (mut desk, mut session, id) = start(&d);
+            let changed = session
+                .with_new_password(Some(ONE), TWO, kdf(2), w!())
+                .unwrap();
+            save_waiting(&d, &mut desk, &mut session, &changed);
+            drop((desk, session));
+            let start = Store::new(&d, layout()).startup().unwrap();
+            let old = start.state.unwrap().current.unwrap();
+            let waiting = &start.pending[0].path;
+            let previous = layout()
+                .root
+                .join(vault_store::names::previous_name(old.revision).unwrap());
+            let before = d.get(&main_path()).unwrap();
+            let after = d.get(waiting).unwrap();
+            d.put(&previous, &before);
+            d.delete(&main_path());
+            if installed {
+                d.put(&main_path(), &after);
+                d.delete(waiting);
+            }
+            let mut desk = self::desk(&d);
+            assert_eq!(
+                desk.retry().unwrap().0,
+                Swap::NeedsPassword,
+                "installed={installed}"
+            );
+            let choices = ready(&mut desk);
+            assert_eq!(choices.len(), 2);
+            assert_eq!(choices[0].hash, vault_store::hash(&after));
+            assert_eq!(
+                choices[0].place,
+                if installed {
+                    Place::Main
+                } else {
+                    Place::Pending
+                }
+            );
+            assert_eq!(choices[1].place, Place::Previous);
+            assert_eq!(choices[1].path, previous);
+            assert_eq!(d.get(&previous).unwrap(), before);
+            let with = if newer { TWO } else { ONE };
+            let (at, opened) = desk.open_first(&choices, with, w!()).unwrap();
+            assert_eq!(at, usize::from(!newer));
+            let session = enter(&mut desk, opened, &choices, false).unwrap();
+            assert_eq!(password(&session, &id), "x1");
+            assert!(desk.settled());
+            assert_eq!(
+                d.get(&main_path()).unwrap(),
+                if newer { after } else { before }
+            );
+            assert!(d.get(&previous).is_none());
+            let other = if newer { ONE } else { TWO };
+            assert!(
+                desk.open_first(&desk.backups().unwrap(), other, w!())
+                    .is_ok()
+            );
+        }
     }
 }
 

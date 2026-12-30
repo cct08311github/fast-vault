@@ -39,6 +39,8 @@ pub enum Error {
     TooLarge,
     /// What was read back differs from what was written.
     Verify,
+    /// Existing files in the second location differed and were left intact.
+    SecondDiffers(u32),
     /// A copy on disk was neither chosen nor listed as unchosen.
     NotCovered,
     /// The named copy or location does not exist.

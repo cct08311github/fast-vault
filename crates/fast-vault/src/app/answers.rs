@@ -5,7 +5,10 @@ use super::*;
 impl App {
     pub fn done(&mut self, epoch: u32, done: Done) {
         // Slow places elsewhere do not keep the program from ending.
-        if !matches!(done, Done::Second(_) | Done::Read(..) | Done::Printed(_)) {
+        if !matches!(
+            done,
+            Done::Second(_) | Done::CheckedSecond(_) | Done::Read(..) | Done::Printed(_)
+        ) {
             self.running = self.running.saturating_sub(1);
         }
         let current = epoch == self.epoch;
@@ -42,13 +45,13 @@ impl App {
                 } else if self.layout.second.is_some() {
                     match verified {
                         Ok(Some(verified)) => {
-                            self.second_failed = false;
+                            self.second_error = None;
                             self.file(FileJob::SecondDone(verified));
                             self.check_code();
                         }
                         // The pending swap will trigger a fresh verification.
                         Ok(None) => {}
-                        Err(_) => self.second_failed = true,
+                        Err(error) => self.second_error = Some(error),
                     }
                 }
             }
@@ -68,6 +71,13 @@ impl App {
             _ if !current => {}
             // Only a lock takes back, and it goes with another epoch.
             Done::Dropped => self.busy = None,
+            Done::CheckedSecond(result) => {
+                self.busy = None;
+                match result {
+                    Ok(path) => self.set_second(Some(path)),
+                    Err(e) => self.problem = Some(words::describe(&Error::Files(e.into()))),
+                }
+            }
             Done::Read(what, path, bytes) => {
                 self.busy = None;
                 match bytes {

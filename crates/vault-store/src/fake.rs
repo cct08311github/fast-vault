@@ -512,10 +512,10 @@ impl Disk for FakeDisk {
         &self,
         from: &Path,
         to: &Path,
-        expected: Option<crate::Hash>,
+        expected: Option<crate::state::Version>,
         new: crate::Hash,
     ) -> Result<(), DiskError> {
-        self.move_over(from, to, Some((expected, new)))
+        self.move_over(from, to, Some((expected.map(|v| v.hash), new)))
     }
 
     fn remove(&self, path: &Path) -> Result<(), DiskError> {

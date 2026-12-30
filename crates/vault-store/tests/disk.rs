@@ -21,7 +21,9 @@ fn contract(d: &dyn Disk, root: &Path) {
     assert_eq!(d.rename(&a, &b), Err(DiskError::AlreadyExists));
     let one = vault_store::hash(b"one");
     let two = vault_store::hash(b"two");
-    for (expected, new) in [(None, one), (Some(one), one), (Some(two), two)] {
+    let first = Version::of(b"one", 1);
+    let second = Version::of(b"two", 2);
+    for (expected, new) in [(None, one), (Some(first), one), (Some(second), two)] {
         assert_eq!(
             d.replace_checked(&a, &b, expected, new),
             Err(DiskError::AlreadyExists)
@@ -32,10 +34,10 @@ fn contract(d: &dyn Disk, root: &Path) {
     d.replace(&a, &b).unwrap();
     assert_eq!(d.read(&b, 100).unwrap(), b"one");
     assert_eq!(
-        d.replace_checked(&a, &b, Some(one), one),
+        d.replace_checked(&a, &b, Some(first), one),
         Err(DiskError::AlreadyExists)
     );
-    d.replace_checked(&b, &a, Some(two), one).unwrap();
+    d.replace_checked(&b, &a, Some(second), one).unwrap();
     assert_eq!(d.read(&a, 3).unwrap(), b"one");
     d.rename(&a, &b).unwrap();
     d.rename(&b, &a).unwrap();
@@ -64,7 +66,7 @@ fn a_file_too_large_to_compare_is_a_conflict() {
     let one = vault_store::hash(b"one");
     for (from, to) in [(&big, &small), (&small, &big)] {
         assert_eq!(
-            RealDisk.replace_checked(from, to, Some(one), one),
+            RealDisk.replace_checked(from, to, Some(Version::of(b"one", 1)), one),
             Err(DiskError::AlreadyExists)
         );
     }

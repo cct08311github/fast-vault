@@ -1,0 +1,163 @@
+//! Decisions made from what the desktop checks could actually observe.
+
+use vault_core::kdbx::Locked;
+
+/// Some is a verdict. None means that the observation was incomplete.
+pub fn log(read: Result<(bool, Vec<String>), String>) -> (Option<bool>, String) {
+    match read {
+        Err(why) => (None, why),
+        Ok((_, errors)) if !errors.is_empty() => (Some(false), errors.join("；")),
+        Ok((true, _)) => (Some(true), String::new()),
+        Ok((false, _)) => (None, "找不到執行中的日誌標記".into()),
+    }
+}
+
+pub fn idle(
+    sabotage: bool,
+    observe: impl FnOnce() -> (u64, Option<u64>, bool),
+) -> (Option<bool>, bool, u64) {
+    let (elapsed, idle, locked) = if sabotage {
+        (60_000, Some(60_000), false)
+    } else {
+        observe()
+    };
+    (
+        crate::checks::idle_lock(elapsed, idle, locked),
+        locked,
+        elapsed,
+    )
+}
+
+pub enum SaveProblem {
+    Failed(&'static str),
+    Unverified(String),
+}
+
+// Input, focus and file access errors do not establish a failed save.
+impl From<String> for SaveProblem {
+    fn from(why: String) -> Self {
+        Self::Unverified(why)
+    }
+}
+
+impl From<SaveProblem> for String {
+    fn from(error: SaveProblem) -> Self {
+        match error {
+            SaveProblem::Failed(why) => why.into(),
+            SaveProblem::Unverified(why) => why,
+        }
+    }
+}
+
+pub fn saved(before: Option<[u8; 32]>, after: Option<[u8; 32]>) -> Result<(), SaveProblem> {
+    match (before, after) {
+        (None, _) => Err(SaveProblem::Unverified("存檔前讀不到正式檔".into())),
+        (_, None) => Err(SaveProblem::Unverified("存檔後讀不到正式檔".into())),
+        (Some(a), Some(b)) if a == b => Err(SaveProblem::Failed("項目沒有存檔")),
+        _ => Ok(()),
+    }
+}
+
+pub fn saved_file(read: std::io::Result<Vec<u8>>) -> Result<Locked, SaveProblem> {
+    let bytes = read.map_err(|e| format!("無法讀取保險箱檔（{}）", e.kind()))?;
+    Locked::parse(&bytes).map_err(|_| SaveProblem::Failed("保險箱檔格式錯誤或已損壞"))
+}
+
+pub fn offline_save(saved: Result<bool, SaveProblem>, exited: bool) -> (Option<bool>, String) {
+    match saved {
+        Err(SaveProblem::Failed(why)) => (Some(false), why.into()),
+        Ok(false) => (Some(false), "正式檔沒有新增的內容".into()),
+        _ if exited => (Some(false), "存檔期間 FastVault 意外結束".into()),
+        Err(SaveProblem::Unverified(why)) => (None, why),
+        Ok(true) => (Some(true), String::new()),
+    }
+}
+
+pub fn after_close<T>(check: Result<T, String>, close: Result<(), String>) -> Result<T, String> {
+    match (check, close) {
+        (Err(why), Err(other)) => Err(format!("{why}。結束程式時也發生錯誤：{other}")),
+        (result, Ok(())) => result,
+        (Ok(_), Err(why)) => Err(why),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_errors_matter_even_without_the_running_marker() {
+        for running in [true, false] {
+            let errors = vec!["kind=test".to_owned()];
+            let (verdict, detail) = log(Ok((running, errors)));
+            assert_eq!(verdict, Some(false));
+            assert_eq!(detail, "kind=test");
+        }
+        assert_eq!(log(Ok((false, vec![]))).0, None);
+        assert_eq!(log(Err("read failed".into())).0, None);
+        assert_eq!(log(Ok((true, vec![]))).0, Some(true));
+    }
+
+    #[test]
+    fn idle_sabotage_tests_an_unlocked_vault_at_the_expected_time() {
+        let sample = idle(true, || panic!("synthetic observation"));
+        assert_eq!(sample, (Some(false), false, 60_000));
+        assert_eq!(idle(false, || (60_000, Some(60_000), true)).0, Some(true));
+        assert_eq!(idle(false, || (60_000, None, false)).0, None);
+    }
+
+    #[test]
+    fn a_readable_unchanged_file_fails_but_a_missing_observation_does_not_decide() {
+        let before = Some([1; 32]);
+        assert!(matches!(saved(before, before), Err(SaveProblem::Failed(_))));
+        assert!(matches!(
+            saved(before, None),
+            Err(SaveProblem::Unverified(_))
+        ));
+        assert!(matches!(
+            saved(None, before),
+            Err(SaveProblem::Unverified(_))
+        ));
+        assert!(saved(before, Some([2; 32])).is_ok());
+    }
+
+    #[test]
+    fn an_invalid_save_is_different_from_a_file_we_cannot_read() {
+        let denied = Err(std::io::ErrorKind::PermissionDenied.into());
+        assert!(matches!(
+            saved_file(denied),
+            Err(SaveProblem::Unverified(_))
+        ));
+        assert!(matches!(
+            saved_file(Ok(b"broken".to_vec())),
+            Err(SaveProblem::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn offline_save_distinguishes_failures_from_incomplete_observations() {
+        let unreadable = || Err(SaveProblem::from("read failed".to_owned()));
+        assert_eq!(offline_save(unreadable(), false).0, None);
+        assert_eq!(offline_save(unreadable(), true).0, Some(false));
+        let failure = Err(SaveProblem::Failed("cannot open"));
+        assert_eq!(
+            offline_save(failure, true),
+            (Some(false), "cannot open".into())
+        );
+        assert_eq!(offline_save(Ok(false), false).0, Some(false));
+        assert_eq!(offline_save(Ok(true), true).0, Some(false));
+        assert_eq!(offline_save(Ok(true), false).0, Some(true));
+    }
+
+    #[test]
+    fn closing_cannot_hide_the_original_error_or_allow_cleanup_after_failure() {
+        let check = || Err::<(), _>("check error".to_owned());
+        let close = || Err("close error".to_owned());
+        let both = after_close(check(), close()).unwrap_err();
+        assert!(both.starts_with("check error"));
+        assert!(both.contains("close error"));
+        assert_eq!(after_close(check(), Ok(())), check());
+        assert_eq!(after_close(Ok(()), close()), close());
+        assert_eq!(after_close(Ok(7), Ok(())), Ok(7));
+    }
+}

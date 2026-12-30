@@ -74,6 +74,78 @@ fn waiting() -> FakeDisk {
 }
 
 #[test]
+fn a_main_file_changed_during_restart_keeps_the_staged_original() {
+    let d = waiting();
+    d.set_busy(&main_path(), false);
+    let pending = store(&d).startup().unwrap().pending[0].path.clone();
+    let original = layout()
+        .root
+        .join(vault_store::names::previous_name(1).unwrap());
+    d.put(&original, V1);
+    d.put(&main_path(), V2);
+    d.delete(&pending);
+    let observed = original.clone();
+    d.before_read(move |p| p == observed, |disk, _| disk.put(&main_path(), V3));
+    assert_eq!(store(&d).retry_swap().unwrap().0, Swap::NeedsChoice);
+    assert_eq!(main_of(&d).unwrap(), V3);
+    assert_eq!(d.get(&original).unwrap(), V1);
+    assert_eq!(store(&d).state().unwrap().pending, Some(Version::of(V2, 2)));
+}
+
+#[test]
+fn restart_finishes_both_halves_of_an_interrupted_swap_only_with_matching_records() {
+    for installed in [false, true] {
+        for obstacle in [
+            "none",
+            "changed",
+            "outside",
+            "missing record",
+            "missing save",
+            "wrong revision",
+        ] {
+            let d = waiting();
+            d.set_busy(&main_path(), false);
+            let waiting = store(&d).startup().unwrap().pending[0].path.clone();
+            let revision = if obstacle == "wrong revision" { 9 } else { 1 };
+            let previous = layout()
+                .root
+                .join(vault_store::names::previous_name(revision).unwrap());
+            let old = if obstacle == "changed" { V3 } else { V1 };
+            d.put(&previous, old);
+            d.delete(&main_path());
+            if installed && obstacle != "missing save" {
+                d.put(&main_path(), V2);
+                d.delete(&waiting);
+            }
+            match obstacle {
+                "outside" => d.put(&main_path(), V3),
+                "missing record" => d.delete(&layout().state()),
+                "missing save" => d.delete(&waiting),
+                _ => {}
+            }
+            let mut restarted = store(&d);
+            if obstacle == "none" {
+                assert_eq!(restarted.retry_swap().unwrap().0, Swap::Done);
+                assert_eq!(main_of(&d).unwrap(), V2);
+                assert!(d.get(&previous).is_none());
+                assert_eq!(store(&d).startup().unwrap().action, Action::Open);
+            } else {
+                let before = main_of(&d);
+                let saved = d.get(&waiting);
+                assert_eq!(
+                    restarted.retry_swap().unwrap().0,
+                    Swap::NeedsChoice,
+                    "{obstacle}"
+                );
+                assert_eq!(main_of(&d), before);
+                assert_eq!(d.get(&waiting), saved);
+                assert_eq!(d.get(&previous).unwrap(), old);
+            }
+        }
+    }
+}
+
+#[test]
 fn saving_replaces_the_main_file_and_backs_it_up() {
     let d = with_v1();
     let mut s = store(&d);
@@ -273,6 +345,68 @@ fn older_copies_survive_until_the_latest_local_backup_can_be_copied() {
         assert_eq!(after.len(), 20);
         assert!(after.contains(&V2.to_vec()));
     }
+}
+
+#[test]
+fn differing_copies_protect_only_their_own_period_without_certifying_the_transfer() {
+    for recovery in [true, false] {
+        let d = with_v1();
+        let mut s = store(&d);
+        let current = Path::new("/second/11111111");
+        let earlier = Path::new("/second/22222222");
+        let good = s.sync_current_to_second(NOW).unwrap().unwrap();
+        assert!(s.record_second_ok(good, NOW).unwrap());
+        let original = if recovery {
+            s.write_recovery(&K2, NOW, b"earlier recovery").unwrap()
+        } else {
+            s.backup(&K2, 1, NOW, b"earlier backup").unwrap()
+        };
+        let other = earlier.join(original.file_name().unwrap());
+        d.put(&other, b"keep this copy");
+        s.backup(&K2, 2, NOW + 1, b"also keep").unwrap();
+        for (key, dir) in [(&K1, current), (&K2, earlier)] {
+            for i in 0..24 {
+                let old = s.backup(key, 0, NOW - 900 * 86_400 + i, b"old").unwrap();
+                d.put(&dir.join(old.file_name().unwrap()), b"old");
+                d.delete(&old);
+            }
+        }
+        // A stale record must not allow cleanup even of a matching period.
+        d.put(&main_path(), V2);
+        assert!(s.sync_current_to_second(NOW + 2).is_err());
+        assert_eq!(contents(&d, current).len(), 25);
+        d.put(&main_path(), V1);
+        assert_eq!(
+            s.sync_current_to_second(NOW + 3),
+            Err(vault_store::Error::SecondDiffers(1))
+        );
+        assert_eq!(s.state().unwrap().second_ok, Some(NOW));
+        assert_eq!(contents(&d, earlier).len(), 26);
+        assert_eq!(d.get(&other).unwrap(), b"keep this copy");
+        assert_eq!(contents(&d, current).len(), 20);
+        assert!(contents(&d, current).contains(&V1.to_vec()));
+        d.put(&other, &d.get(&original).unwrap());
+        let checked = s.sync_current_to_second(NOW + 4).unwrap().unwrap();
+        assert!(s.record_second_ok(checked, NOW + 4).unwrap());
+        assert_eq!(contents(&d, earlier).len(), 20 + usize::from(recovery));
+    }
+}
+
+#[test]
+fn a_legacy_record_without_a_destination_keeps_the_version_but_not_a_success_time() {
+    let d = with_v1();
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&d.get(&layout().state()).unwrap()).unwrap();
+    assert!(old.get("second_location").is_none());
+    old["second_ok"] = NOW.into();
+    d.put(&layout().state(), &serde_json::to_vec(&old).unwrap());
+    let mut s = store(&d);
+    let state = s.state().unwrap();
+    assert_eq!(state.current, Some(Version::of(V1, 1)));
+    assert_eq!(state.second_ok, None);
+    let verified = s.sync_current_to_second(NOW + 1).unwrap().unwrap();
+    assert!(s.record_second_ok(verified, NOW + 1).unwrap());
+    assert_eq!(store(&d).state().unwrap().second_ok, Some(NOW + 1));
 }
 
 #[test]

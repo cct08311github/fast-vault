@@ -7,6 +7,7 @@ use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::core::PWSTR;
 
 use crate::driver::*;
+use crate::observations;
 use crate::report::{Outcome, Report};
 
 /// What Windows says of this session: connected or not, locked or not.
@@ -132,38 +133,43 @@ pub fn run(args: &Args, how: &str) -> Result<i32, String> {
         }
         _ => {
             println!("閒置測試：測試結束前請不要碰鍵盤與滑鼠，最長約 90 秒。");
-            let locked = !args.sabotage && wait(90, || app.edit().is_none());
-            let elapsed = ticks() - since;
+            let (verdict, locked, elapsed) = observations::idle(args.sabotage, || {
+                let locked = wait(90, || app.edit().is_none());
+                (ticks() - since, vault_win::idle::without_input(), locked)
+            });
             let took = elapsed as f32 / 1000.0;
-            let verdict =
-                crate::checks::idle_lock(elapsed, vault_win::idle::without_input(), locked);
-            let outcome = if args.sabotage {
-                Outcome::Fail
-            } else if !answers(app.hwnd) || session() != Some((true, false)) {
+            let outcome = if !answers(app.hwnd) || session() != Some((true, false)) {
                 Outcome::Unverified
             } else {
                 verdict.map_or(Outcome::Unverified, Outcome::of)
             };
+            let source = if args.sabotage {
+                "反向測試模擬："
+            } else {
+                ""
+            };
             report.check(
                 outcome,
                 "閒置 1 分鐘後保險箱鎖定",
-                format!("鎖定={locked}，{took:.1} 秒"),
+                format!("{source}鎖定={locked}，{took:.1} 秒"),
             );
             if locked {
-                report.check(Outcome::of(!app.try_search()?), "鎖定後搜尋鍵沒有作用", "");
+                let check = "鎖定後搜尋鍵沒有作用";
+                match app.try_search() {
+                    Ok(found) => report.check(Outcome::of(!found), check, ""),
+                    Err(why) => report.check(Outcome::Unverified, check, why),
+                }
             }
         }
     }
-    let (running, errors) = log_of(&trial.root);
+    let (verdict, detail) = observations::log(read_log(&trial.root));
     report.check(
-        if running {
-            Outcome::of(errors.is_empty())
-        } else {
-            Outcome::Unverified
-        },
+        verdict.map_or(Outcome::Unverified, Outcome::of),
         "日誌沒有錯誤",
-        errors.join("；"),
+        detail,
     );
-    trial.app.close()?;
+    if let Err(why) = trial.app.close() {
+        report.check(Outcome::Unverified, "結束程式", why);
+    }
     report.finish(&args.out()?)
 }
