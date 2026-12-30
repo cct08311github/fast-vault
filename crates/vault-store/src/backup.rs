@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::disk::DiskError;
 use crate::names::{self, BackupName, DAY, parse_backup};
-use crate::state::Version;
+use crate::state::VerifiedSecond;
 use crate::{Error, Files, Hash, KeyId, MAX_FILE, hash};
 
 const LATEST: usize = 20;
@@ -270,7 +270,14 @@ impl Files<'_> {
     /// Our files in the period folders under `root`.
     pub fn backups(&self, root: &Path) -> Result<Vec<Backup>, Error> {
         let mut found = Vec::new();
-        for period in self.list(root)? {
+        // A new local vault may have no backup folder yet. A configured
+        // second location that went missing is not proof of an empty vault.
+        let periods = if self.layout.second.as_deref() == Some(root) {
+            self.disk.list(root)?
+        } else {
+            self.list(root)?
+        };
+        for period in periods {
             if !period.is_dir || !names::is_period(&period.name) {
                 continue;
             }
@@ -361,11 +368,12 @@ impl Files<'_> {
             Err(DiskError::NotFound) if self.retired(source, now) => return Ok(Transfer::Retired),
             other => other?,
         };
+        // Check the period itself even when this copy is already present.
+        self.disk.create_child(dir)?;
         let matches = match self.read_patiently(copy, MAX_FILE) {
             Ok(there) => there == bytes,
             Err(DiskError::TooLarge) => false,
             Err(DiskError::NotFound) => {
-                self.disk.create_child(dir)?;
                 self.write_verified(&partial(copy)?, copy, &bytes)?;
                 self.read_patiently(copy, MAX_FILE)? == bytes
             }
@@ -416,6 +424,8 @@ impl Files<'_> {
                         e,
                         Error::Disk(DiskError::Other(std::io::ErrorKind::StorageFull))
                     ) {
+                        // Retention needs proof of the newest backup. A full
+                        // drive must not force deletion to make room for it.
                         return Err(e);
                     }
                     // A bad file need not delay its neighbours. An unavailable
@@ -445,8 +455,9 @@ impl Files<'_> {
     /// local backup failed. Only certify the version actually present after
     /// retention, and leave all reads of the second location on this lane.
     /// Ok(None) means the transfer worked but the main file is still waiting.
-    pub fn sync_current_to_second(&self, now: i64) -> Result<Option<Version>, Error> {
+    pub fn sync_current_to_second(&self, now: i64) -> Result<Option<VerifiedSecond>, Error> {
         let second = self.layout.second.as_ref().ok_or(Error::Missing)?;
+        let location = self.second_location().ok_or(Error::Missing)?;
         if self.sync_second(now)? != 0 {
             return Err(Error::Verify);
         }
@@ -469,7 +480,10 @@ impl Files<'_> {
                         .read(&dir.join(&item.name))
                         .is_ok_and(|b| hash(&b) == current.hash)
             })
-            .then_some(Some(current))
+            .then_some(Some(VerifiedSecond {
+                version: current,
+                location,
+            }))
             .ok_or(Error::Verify)
     }
 }

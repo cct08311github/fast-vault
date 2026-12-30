@@ -175,6 +175,10 @@ fn links_are_not_followed() {
     assert!(disk.create_dir(&junction).is_err());
     assert!(disk.create_dir(&junction.join("0123abcd")).is_err());
     assert!(disk.list(&junction).is_err());
+    // An external period may inherit permissions, but must still be a directory.
+    let outside = WinDisk::new(outer.join("another"));
+    assert!(outside.create_child(&junction).is_err());
+    assert!(outside.list(&junction).is_err());
     assert!(fs::read_dir(&there).unwrap().next().is_none());
 }
 

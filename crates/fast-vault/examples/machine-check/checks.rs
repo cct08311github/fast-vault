@@ -45,6 +45,16 @@ pub fn lock_delay(event: Option<u64>, locked: Option<u64>) -> Option<u64> {
     locked?.checked_sub(event?)
 }
 
+/// None means that input during the observation (or a missing reading)
+/// prevents a verdict. Compare the two clocks over the actual interval,
+/// allowing one polling step, even for a lock far earlier than expected.
+pub fn idle_lock(elapsed: u64, idle: Option<u64>, locked: bool) -> Option<bool> {
+    if idle?.saturating_add(100) < elapsed {
+        return None;
+    }
+    Some(locked && (55_000..=75_000).contains(&elapsed))
+}
+
 /// The lock notification can arrive between sampling Windows and the editor.
 /// Recheck the session once in that case, within the same observation.
 pub fn screen_locked(
@@ -194,6 +204,23 @@ pub fn boots(text: &str, last: u64) -> Result<Boots, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_idle_locks_fail_unless_input_interrupted_the_observation() {
+        assert_eq!(idle_lock(30_000, Some(30_000), true), Some(false));
+        assert_eq!(idle_lock(30_000, Some(10_000), true), None);
+        assert_eq!(idle_lock(60_000, Some(59_990), true), Some(true));
+        assert_eq!(idle_lock(60_000, Some(55_000), true), None);
+        assert_eq!(idle_lock(60_000, None, true), None);
+        assert_eq!(idle_lock(90_000, Some(90_000), false), Some(false));
+        assert_eq!(idle_lock(90_000, Some(58_000), false), None);
+        for ms in [54_999, 55_000, 75_000, 75_001] {
+            assert_eq!(
+                idle_lock(ms, Some(ms), true),
+                Some(ms == 55_000 || ms == 75_000)
+            );
+        }
+    }
 
     #[test]
     fn the_test_task_must_point_at_this_copy_only() {

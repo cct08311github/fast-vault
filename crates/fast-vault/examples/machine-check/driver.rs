@@ -297,6 +297,10 @@ fn made() -> std::sync::MutexGuard<'static, Made> {
 }
 
 pub fn clean_up() {
+    finish(true);
+}
+
+fn finish(close_handles: bool) {
     let mut made = made();
     for process in made.running.drain(..) {
         // SAFETY: a handle of a process started here and still open.
@@ -304,7 +308,11 @@ pub fn clean_up() {
             let process = HANDLE(process as *mut _);
             let _ = TerminateProcess(process, 1);
             WaitForSingleObject(process, 5000);
-            let _ = CloseHandle(process);
+            // A console signal can run while the main thread is waiting on
+            // this handle. In that case let process exit close it instead.
+            if close_handles {
+                let _ = CloseHandle(process);
+            }
         }
     }
     if let Some((root, id)) = made.root.take() {
@@ -323,7 +331,7 @@ pub fn clean_up() {
 }
 
 unsafe extern "system" fn on_ctrl(_: u32) -> BOOL {
-    clean_up();
+    finish(false);
     false.into()
 }
 
@@ -332,7 +340,7 @@ pub fn clean_up_on_the_way_out() {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |about| {
         before(about);
-        clean_up();
+        finish(false);
     }));
     // SAFETY: the function stays for as long as the program runs.
     let _ = unsafe { SetConsoleCtrlHandler(Some(on_ctrl), true) };

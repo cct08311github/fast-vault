@@ -163,7 +163,7 @@ pub fn parts(app: &App) -> Vec<Part> {
             card(
                 CardKind::Warning,
                 "原本的設定讀不出來",
-                "本次使用預設值，變更不會寫回設定檔。請確認檔案可讀後重新開啟 FastVault。",
+                app.settings.load_advice(),
                 "",
                 Vec::new(),
             ),

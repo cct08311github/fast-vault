@@ -168,7 +168,8 @@ fn the_second_location_does_not_affect_saving() {
     assert!(s.sync_second(NOW).is_err());
     d.set_offline(Path::new("/second"), false);
     assert_eq!(s.sync_second(NOW), Ok(0));
-    s.record_second_ok(NOW).unwrap();
+    let checked = s.sync_current_to_second(NOW).unwrap().unwrap();
+    assert!(s.record_second_ok(checked, NOW).unwrap());
     assert_eq!(s.state().unwrap().second_ok, Some(NOW));
     assert_eq!(contents(&d, Path::new("/second/11111111")).len(), 2);
 }
@@ -186,6 +187,36 @@ fn a_busy_main_file_keeps_the_content_waiting() {
     assert_eq!(main_of(&d).unwrap(), V2);
     assert_eq!(s.startup().unwrap().pending.len(), 0);
     assert_eq!(s.retry_swap().unwrap().0, Swap::Nothing);
+}
+
+#[test]
+fn a_waiting_file_must_be_read_before_declaring_an_external_change() {
+    let d = waiting();
+    let mut s = store(&d);
+    let path = s.startup().unwrap().pending[0].path.clone();
+    let unchanged = s.state().unwrap();
+    d.set_busy(&main_path(), false);
+    d.set_closed(&path, true);
+    for restoring in [false, true] {
+        let req = request(V3, 3, Some((V2, 2)));
+        let report = if restoring {
+            s.save_for_restore(&req)
+        } else {
+            s.save(&req)
+        };
+        assert_eq!(
+            report.outcome,
+            Outcome::Failed(vault_store::Error::Disk(DiskError::Busy))
+        );
+        assert_eq!(s.state().unwrap(), unchanged);
+        assert_eq!(d.get(&path).unwrap(), V2);
+        assert_eq!(main_of(&d).unwrap(), V1);
+    }
+    d.set_closed(&path, false);
+    // Denying a move while still permitting reads is not a content conflict.
+    d.set_busy(&path, true);
+    assert_eq!(save(&mut s, V3, 3, Some((V2, 2))).outcome, Outcome::Saved);
+    assert_eq!(main_of(&d).unwrap(), V3);
 }
 
 #[test]
@@ -218,7 +249,9 @@ fn retention_during_transfer_still_checks_the_current_backup_and_cleans_the_seco
         s.backup(&K1, 0, then + i, b"old").unwrap();
     }
     d.before_read(move |p| p == old, |disk, p| disk.delete(p));
-    assert_eq!(s.sync_current_to_second(NOW), Ok(Some(Version::of(V1, 1))));
+    let checked = s.sync_current_to_second(NOW).unwrap().unwrap();
+    assert!(s.record_second_ok(checked, NOW).unwrap());
+    assert_eq!(s.state().unwrap().current, Some(Version::of(V1, 1)));
     let copies = contents(&d, Path::new("/second/11111111"));
     assert_eq!(copies.len(), 20);
     assert!(copies.contains(&V1.to_vec()));
@@ -265,12 +298,14 @@ fn restoring_requires_readable_undo_copies_of_both_versions() {
 fn a_second_success_is_for_the_checked_location_and_must_be_written() {
     let d = with_v1();
     let mut s = store(&d);
-    s.record_second_ok(NOW).unwrap();
+    let checked = s.sync_current_to_second(NOW).unwrap().unwrap();
+    assert!(s.record_second_ok(checked, NOW).unwrap());
     assert_eq!(store(&d).state().unwrap().second_ok, Some(NOW));
     d.set_read_only(&layout().state(), true);
-    assert!(s.record_second_ok(NOW + 1).is_err());
+    assert!(s.record_second_ok(checked, NOW + 1).is_err());
     assert_eq!(s.state().unwrap().second_ok, Some(NOW));
     s.set_second(Some(PathBuf::from("/another")));
+    assert!(!s.record_second_ok(checked, NOW + 2).unwrap());
     assert!(s.state_unsaved());
     assert_eq!(s.state().unwrap().second_ok, None);
     let restarted = Store::new(&d, s.layout.clone());

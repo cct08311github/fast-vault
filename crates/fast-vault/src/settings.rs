@@ -57,6 +57,15 @@ impl Settings {
         self.load_error.is_some()
     }
 
+    pub(crate) fn load_advice(&self) -> &'static str {
+        match self.load_error {
+            Some(DiskError::TooLarge | DiskError::Other(std::io::ErrorKind::InvalidData)) => {
+                "本次使用預設值，不會覆寫原檔。請關閉程式，另存並移走保險箱旁的 settings.txt，再開啟程式，重新設定鎖定時間和第二備份位置。"
+            }
+            _ => "本次使用預設值，變更不會寫回設定檔。請確認檔案可讀後重新開啟 FastVault。",
+        }
+    }
+
     pub fn store(&self, disk: &dyn Disk, root: &Path) -> Result<(), DiskError> {
         if let Some(e) = self.load_error {
             return Err(e);
@@ -180,6 +189,29 @@ mod tests {
         disk.put(&file, &[255, 254]);
         assert!(Settings::load(&disk, root).store(&disk, root).is_err());
         assert_eq!(disk.get(&file).unwrap(), [255, 254]);
+    }
+
+    #[test]
+    fn malformed_settings_can_be_set_aside_without_overwriting_the_original() {
+        let disk = vault_store::fake::FakeDisk::new();
+        let root = Path::new("/r");
+        let file = root.join(FILE);
+        let saved = root.join("original.txt");
+        for bytes in [vec![255, 254], vec![b'x'; (64 << 10) + 1]] {
+            disk.put(&file, &bytes);
+            let settings = Settings::load(&disk, root);
+            assert!(settings.temporary());
+            assert!(settings.load_advice().contains(FILE));
+            assert!(settings.store(&disk, root).is_err());
+            disk.rename(&file, &saved).unwrap();
+            let mut next = Settings::load(&disk, root);
+            assert!(!next.temporary());
+            next.step_idle(true);
+            next.store(&disk, root).unwrap();
+            assert_eq!(Settings::load(&disk, root), next);
+            assert_eq!(disk.get(&saved).unwrap(), bytes);
+            disk.remove(&saved).unwrap();
+        }
     }
 
     #[test]

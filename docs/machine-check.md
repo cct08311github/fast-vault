@@ -18,7 +18,7 @@
 |---|---|
 | `machine-check memory` | 在系統管理員主控台執行；FastVault 以一般權限啟動。解鎖中與鎖定後搜尋整個程序記憶體，只印代號與次數。鎖定後主密碼、沒顯示過的密碼與主密碼雜湊必須是 0，其餘次數供人判讀。 |
 | `machine-check clipboard` | 鎖定時、按鈕複製後、等到時限三種清空情況，以及剪貼簿歷程記錄。 |
-| `machine-check lock idle` | 閒置 1 分鐘後鎖定。 |
+| `machine-check lock idle` | 閒置 1 分鐘後鎖定。測試結束前不要操作。無干擾時，早於 55 秒、晚於 75 秒或未鎖定都記為失敗。測試期間偵測到輸入、視窗無回應或無法確認工作階段時記為未驗證。 |
 | `machine-check lock screen` | 會鎖定 Windows，重新登入後看結果。 |
 | `machine-check lock disconnect` | 依提示關掉遠端桌面視窗（不要登出），約 30 秒後連回來。 |
 | `machine-check second --dir <資料夾>` | 第二備份位置，見下節。 |
@@ -57,10 +57,10 @@ machine-check second --dir X:\copy --detach "diskpart /s detach.txt" --attach "d
 
 全部用系統管理員執行。不開視窗，走 `vault-flow`、`vault-store` 的存檔路徑。
 
-1. 執行 `machine-check power install [--target 20]`，建立測試保險箱與以 SYSTEM 執行的開機工作 `FastVaultPowerCheck`。安裝位置固定為 `%ProgramFiles%\FastVaultCheck`。如需另存成功紀錄，請用 `--ack-dir` 指定測試資料夾以外的位置，工具會在該處建立本輪專用的子資料夾。
+1. 執行 `machine-check power install --target 100`，建立測試保險箱與以 SYSTEM 執行的開機工作 `FastVaultPowerCheck`。安裝位置固定為 `%ProgramFiles%\FastVaultCheck`。如需另存成功紀錄，請用 `--ack-dir` 指定測試資料夾以外的位置，工具會在該處建立本輪專用的子資料夾。
 2. 正常重新開機一次，存檔迴圈開始。這次只建立基準，從下一次開機起才計入斷電次數。
 3. 反覆：開機後等 3 分鐘以上，在控制端執行 `az vm stop --skip-shutdown -g <群組> -n <虛擬機>`，再 `az vm start -g <群組> -n <虛擬機>`。
-4. 存檔期間可執行 `machine-check power status`。沒有任何失敗，且「非正常關機後通過」達到目標次數（預設 20）才是 PASS。紀錄不完整或推算的開機時間倒退 60 秒以上時，工具會停止存檔，結果為未驗證。請保留現場，不要刪改紀錄。停止原因會顯示在結果裡。常見代碼如下表。
+4. 存檔期間可執行 `machine-check power status`。沒有任何失敗，且「非正常關機後通過」達到目標次數才是 PASS。[設計第 12 節](design.md#12-驗證)要求 100 次，這也是預設值。較小的目標只供試跑。紀錄不完整（包括末行未寫完）或推算的開機時間倒退 60 秒以上時，工具會停止存檔，結果為未驗證。請保留現場，不要刪改或接續寫入不完整紀錄。核對原因並留存結果後，再清理及重新開始一輪。停止原因會顯示在結果裡。常見代碼如下表。
 5. 確認已留存結果後，執行 `machine-check power remove`。工具先核對本機資料夾、標記及開機工作的程式與參數，再移除本輪工作。同名工作無法確認時會停止。若外接紀錄碟離線，本機工作可先移除，資料仍會保留。接回原磁碟後再執行相同指令。清理中若遇到檔案占用，程式會短暫重試。若清理未完成，請保留 `removing.marker`，待檔案釋放後再執行同一指令。
 
 | 停止代碼 | 要核對的項目 |
@@ -71,6 +71,8 @@ machine-check second --dir X:\copy --detach "diskpart /s detach.txt" --attach "d
 | `FAIL save`、`FAIL backup` | 存檔、換檔、檔案清單及備份是否完整 |
 
 每次開機先確認保險箱打得開、最後回報存好的內容在、沒有多餘的檔，才繼續存檔。失敗後停止存檔，保留現場。
+
+開機後若外接紀錄磁碟尚未就緒，工具會等候約 60 秒。仍無法確認原資料夾時，工具在本機記下這次略過的檢查並結束。用 `power status` 確認略過次數，接回原磁碟後重新開機。略過的檢查不計入通過次數。開機校時可能讓 Windows 的非正常關機事件落在本次開機範圍以外，遇到少計時以實際記錄的通過次數為準。
 
 限制：成功紀錄以 `FILE_FLAG_WRITE_THROUGH` 寫入。它和保險箱在同一顆磁碟時，如果磁碟或主機快取沒有照實寫入，兩者可能一起倒退，結果會比實際好看；有第二顆磁碟時用 `--ack-dir`。虛擬機強制停止也不等於拔掉實體電源。
 

@@ -29,6 +29,8 @@ const PASSWORD: &str = "power-check made up 7Qx2";
 const TASK: &str = "FastVaultPowerCheck";
 const MARKER: &str = "power.marker";
 const REMOVING: &str = "removing.marker";
+const MISSED: &str = "missed.log";
+const RELEASE_CUTS: u64 = 100;
 const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 
 fn now() -> u64 {
@@ -123,6 +125,37 @@ impl Places {
             return Err("無法確認紀錄資料夾".into());
         }
         Ok(dir)
+    }
+
+    /// The startup task may run before the original log disk is mounted.
+    /// A missed observation is local evidence, never a successful cut.
+    fn startup_acks(&self, seconds: u64) -> Result<std::fs::File, String> {
+        if self.acks == self.dir {
+            return self.check_acks();
+        }
+        let mut held = None;
+        wait(seconds, || {
+            held = self.check_acks().ok();
+            held.is_some()
+        });
+        if let Some(dir) = held {
+            return Ok(dir);
+        }
+        append(&self.dir.join(MISSED), "ack-dir")?;
+        Err("未能確認原紀錄磁碟，本次開機未執行存檔檢查".into())
+    }
+
+    fn missed(&self) -> Result<usize, String> {
+        let file = self.dir.join(MISSED);
+        if !file.try_exists().map_err(kind)? {
+            return Ok(0);
+        }
+        let text = status_log(&file)?;
+        let skipped = records(&text)?;
+        if skipped.is_empty() || skipped.iter().any(|&s| s != "ack-dir") {
+            return Err("開機略過紀錄不完整，請保留現場".into());
+        }
+        Ok(skipped.len())
     }
 
     fn vault(&self) -> PathBuf {
@@ -468,9 +501,46 @@ fn schtasks(args: &[&str]) -> bool {
     done.is_ok_and(|o| o.status.success())
 }
 
+/// Until the marker is durable, roll back only a still-empty folder we
+/// just made and can identify. Never recursively remove an unknown tree.
+struct NewFolder {
+    path: PathBuf,
+    id: (u32, u64),
+    recorded: bool,
+}
+
+impl NewFolder {
+    fn create(path: PathBuf) -> Result<Self, String> {
+        // Refuse a volume without stable IDs before reserving a name.
+        let parent = hold_dir(path.parent().ok_or("缺少上層資料夾")?)?;
+        directory_id(&parent)?;
+        std::fs::create_dir(&path).map_err(kind)?;
+        let id = directory_id(&hold_dir(&path)?)?;
+        Ok(Self {
+            path,
+            id,
+            recorded: false,
+        })
+    }
+}
+
+impl Drop for NewFolder {
+    fn drop(&mut self) {
+        if !self.recorded
+            && hold_dir(&self.path).and_then(|d| directory_id(&d)).ok() == Some(self.id)
+        {
+            let _ = std::fs::remove_dir(&self.path);
+        }
+    }
+}
+
 fn create(args: &Args) -> Result<Places, String> {
     let dir = Places::dir(args)?;
-    let target = positive(args.get("target").unwrap_or("20"))?;
+    let target = args
+        .get("target")
+        .map(positive)
+        .transpose()?
+        .unwrap_or(RELEASE_CUTS);
     if dir.try_exists().map_err(kind)? {
         return Err("資料夾已經存在，請先確認是否為先前的測試資料".into());
     }
@@ -481,26 +551,35 @@ fn create(args: &Args) -> Result<Places, String> {
     if acks != dir && acks.starts_with(&dir) {
         return Err("請將紀錄位置設在測試資料夾以外".into());
     }
-    std::fs::create_dir(&dir).map_err(kind)?;
-    let id = directory_id(&hold_dir(&dir)?)?;
-    let acks = if acks == dir {
-        dir.clone()
+    let mut external = if acks == dir {
+        None
     } else {
         std::fs::create_dir_all(&acks).map_err(kind)?;
-        let _base = hold_dir(&acks)?;
-        let dedicated = acks.join(made_up("FastVaultCheck"));
-        std::fs::create_dir(&dedicated).map_err(kind)?;
-        dedicated
+        Some(NewFolder::create(acks.join(made_up("FastVaultCheck")))?)
     };
-    let aid = directory_id(&hold_dir(&acks)?)?;
+    let mut local = NewFolder::create(dir.clone())?;
+    let id = local.id;
+    let log = external.as_ref().unwrap_or(&local);
+    let (acks, aid) = (log.path.clone(), log.id);
     let path = acks
         .to_str()
         .filter(|s| !s.contains(['\r', '\n']))
         .ok_or("資料夾名稱無法記錄")?;
-    append(
-        &dir.join(MARKER),
-        &format!("{}\n{}\n{path}\n{}\n{}", id.0, id.1, aid.0, aid.1),
-    )?;
+    let here = hold_dir(&dir)?;
+    let there = hold_dir(&acks)?;
+    if directory_id(&here)? != id || directory_id(&there)? != aid {
+        return Err("無法確認新建立的測試資料夾".into());
+    }
+    let mut marker = std::fs::File::create_new(dir.join(MARKER)).map_err(kind)?;
+    let data = format!("{}\n{}\n{path}\n{}\n{}\n", id.0, id.1, aid.0, aid.1);
+    marker
+        .write_all(data.as_bytes())
+        .and_then(|()| marker.sync_all())
+        .map_err(kind)?;
+    local.recorded = true;
+    if let Some(folder) = &mut external {
+        folder.recorded = true;
+    }
     append(&dir.join("target"), &target.to_string())?;
     std::fs::File::create_new(dir.join("results.log")).map_err(kind)?;
     Ok(Places {
@@ -619,6 +698,7 @@ fn clean_files(places: &Places, local: std::fs::File, resuming: bool) -> Result<
         "installed",
         "target",
         "stopped",
+        MISSED,
         "results.log",
     ];
     if !external {
@@ -705,7 +785,15 @@ fn status(args: &Args) -> Result<i32, String> {
     }
     // A stop reason is local, including when the other disk went away.
     // Only the normal check needs the original acknowledgement folder.
-    let _acks = places.check_acks()?;
+    let missed = places.missed()?;
+    report.fact("紀錄磁碟未就緒而略過的開機檢查", missed);
+    let _acks = match places.check_acks() {
+        Err(_) if missed > 0 => {
+            report.check(Outcome::Unverified, "原紀錄磁碟未就緒", "接回後再確認");
+            return report.finish(&args.out()?);
+        }
+        checked => checked?,
+    };
     // A successful boot is logged after its save. Read in reverse order so
     // a boot that just finished cannot outrun the count being checked.
     let text = status_log(&places.results())?;
@@ -795,7 +883,7 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
             if stopped.try_exists().map_err(kind)? {
                 return Ok(Stop::load(&stopped).exit());
             }
-            let _acks = places.check_acks()?;
+            let _acks = places.startup_acks(60)?;
             match verify_and_save(args, &places) {
                 Ok(()) => Ok(0),
                 Err(why) => {
@@ -813,6 +901,49 @@ pub fn run(args: &Args, what: &str) -> Result<i32, String> {
             Ok(0)
         }
     }
+}
+
+#[test]
+fn setup_preserves_a_bad_log_location_and_can_retry_after_it_is_corrected() {
+    let root = std::env::current_exe()
+        .unwrap()
+        .with_file_name(made_up("setup-test"));
+    std::fs::create_dir(&root).unwrap();
+    let local = root.join("local");
+    let log = root.join("log");
+    let args = Args::parse(
+        [
+            "power",
+            "init",
+            "--dir",
+            local.to_str().unwrap(),
+            "--ack-dir",
+            log.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    )
+    .unwrap();
+    std::fs::write(&log, b"existing").unwrap();
+    assert!(create(&args).is_err());
+    assert!(!local.exists());
+    assert_eq!(std::fs::read(&log).unwrap(), b"existing");
+    std::fs::remove_file(&log).unwrap();
+    let places = create(&args).unwrap();
+    assert_eq!(places.target().unwrap(), 100);
+    assert_eq!(places.missed().unwrap(), 0);
+    assert!(places.startup_acks(0).is_ok());
+    clean_files(&places, hold_dir(&local).unwrap(), false).unwrap();
+    assert!(!local.exists());
+    assert!(log.is_dir());
+    let scratch = root.join("scratch");
+    drop(NewFolder::create(scratch.clone()).unwrap());
+    assert!(!scratch.exists());
+    let pending = NewFolder::create(scratch.clone()).unwrap();
+    std::fs::write(scratch.join("keep"), b"leave").unwrap();
+    drop(pending);
+    assert_eq!(std::fs::read(scratch.join("keep")).unwrap(), b"leave");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -848,6 +979,10 @@ fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
     assert!(check().is_err());
     assert_eq!(Places::local(&args, MARKER).unwrap().dir, dir);
     assert!(status(&args).is_err());
+    assert!(places.startup_acks(0).is_err());
+    assert_eq!(places.missed().unwrap(), 1);
+    assert!(!dir.join("stopped").exists());
+    assert_eq!(status(&args).unwrap(), UNVERIFIED);
     for (reason, code) in [(Stop::ACK, UNVERIFIED), (Stop::COUNT, 1)] {
         let stopped = dir.join("stopped");
         append(&stopped, reason.record()).unwrap();
@@ -864,6 +999,8 @@ fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
     std::fs::remove_dir(&places.acks).unwrap();
     std::fs::rename(moved, &places.acks).unwrap();
     assert!(check().is_ok());
+    assert!(places.startup_acks(0).is_ok());
+    assert_eq!(places.missed().unwrap(), 1);
     let clean = |resuming| {
         let marker = if resuming { REMOVING } else { MARKER };
         clean_files(&Places::local(&args, marker)?, hold_dir(&dir)?, resuming)

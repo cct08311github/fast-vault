@@ -189,27 +189,33 @@ impl WinDisk {
         Self::make_child(path, true)
     }
 
+    fn check_directory(path: &Path, private: bool) -> io::Result<()> {
+        let info = fs::symlink_metadata(path)?;
+        if private {
+            no_link(&info)?;
+        }
+        // Non-redirecting cloud placeholders can still be directories.
+        // A junction or directory symlink must never stand in for a period.
+        if !info.is_dir() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     fn make_child(path: &Path, private: bool) -> io::Result<()> {
+        if !private {
+            match Self::check_directory(path, false) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                result => return result,
+            }
+        }
         let made = if private {
             Self::create_private_dir(path)
         } else {
             fs::create_dir(path)
         };
         match made {
-            Err(e) if is(&e, &[ERROR_ALREADY_EXISTS]) => {
-                let about = if private {
-                    let info = fs::symlink_metadata(path)?;
-                    no_link(&info)?;
-                    info
-                } else {
-                    // Cloud-backed folders may carry a reparse tag.
-                    fs::metadata(path)?
-                };
-                match about.is_dir() {
-                    true => Ok(()),
-                    false => Err(e),
-                }
-            }
+            Err(e) if is(&e, &[ERROR_ALREADY_EXISTS]) => Self::check_directory(path, private),
             made => made,
         }
     }
@@ -311,10 +317,7 @@ impl Disk for WinDisk {
     }
 
     fn list(&self, dir: &Path) -> Result<Vec<DirItem>, DiskError> {
-        if self.is_ours(dir) {
-            let about = fs::symlink_metadata(dir).map_err(|e| told(e))?;
-            no_link(&about).map_err(|e| told(e))?;
-        }
+        Self::check_directory(dir, self.is_ours(dir)).map_err(|e| told(e))?;
         let mut found = Vec::new();
         for item in fs::read_dir(dir).map_err(|e| told(e))? {
             let item = item.map_err(|e| told(e))?;

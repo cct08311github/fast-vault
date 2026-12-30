@@ -10,7 +10,7 @@ use vault_core::meta::{self, Id};
 use vault_core::vault::{Known, Notices, Vault};
 use vault_store::backup::{BackupKind, Removed};
 use vault_store::files::{Action, MainFile, Outcome, Report, Save, Startup, Swap, Warnings};
-use vault_store::state::Version;
+use vault_store::state::{VerifiedSecond, Version};
 use vault_store::{Files, Hash, KeyId, Store, files, hash};
 
 use crate::session::{Cipher, Forget, Session, Standing};
@@ -498,12 +498,12 @@ impl<'a> Desk<'a> {
         Ok(self.store.mark_damaged(now)?)
     }
 
-    /// A save may have overtaken the check on the second location.
-    pub fn second_done(&mut self, verified: Version, now: i64) -> Result<()> {
-        if !self.settled() || self.store.state().and_then(|s| s.current) != Some(verified) {
+    /// The content and destination must both still match the completed job.
+    pub fn second_done(&mut self, verified: VerifiedSecond, now: i64) -> Result<()> {
+        if !self.settled() || !self.store.record_second_ok(verified, now)? {
             return Err(Error::NotInPlace);
         }
-        Ok(self.store.record_second_ok(now)?)
+        Ok(())
     }
 
     /// When the second location was last up to date.

@@ -131,6 +131,34 @@ fn a_vanished_recent_backup_or_recovery_is_still_an_error() {
 }
 
 #[test]
+fn a_full_second_location_preserves_older_copies_until_the_newest_is_verified() {
+    let d = disk();
+    let s = store(&d);
+    let second = Path::new("/second/11111111");
+    for i in 0..24 {
+        let n = name(NOW - 800 * DAY + i, 1);
+        d.put(&second.join(n), b"older");
+    }
+    let recovery = s.write_recovery(&K1, NOW - 1, b"recovery").unwrap();
+    d.put(&second.join(recovery.file_name().unwrap()), b"recovery");
+    s.backup(&K1, 2, NOW, b"latest").unwrap();
+    d.set_full(true);
+    assert_eq!(
+        s.sync_second(NOW),
+        Err(Error::Disk(vault_store::disk::DiskError::Other(
+            std::io::ErrorKind::StorageFull
+        )))
+    );
+    assert_eq!(contents(&d, second).len(), 25);
+    d.set_full(false);
+    assert_eq!(s.sync_second(NOW), Ok(0));
+    let after = contents(&d, second);
+    assert_eq!(after.len(), 21);
+    assert!(after.contains(&b"recovery".to_vec()));
+    assert!(after.contains(&b"latest".to_vec()));
+}
+
+#[test]
 fn an_outage_or_full_drive_stops_the_current_transfer() {
     for full in [true, false] {
         let d = disk();

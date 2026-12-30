@@ -29,6 +29,14 @@ impl Version {
     }
 }
 
+/// Evidence from a completed copy. A version by itself cannot say where
+/// that copy was verified. Only the copying lane creates this value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedSecond {
+    pub(crate) version: Version,
+    pub(crate) location: Hash,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
@@ -97,7 +105,7 @@ impl State {
 }
 
 impl Files<'_> {
-    fn second_location(&self) -> Option<Hash> {
+    pub(crate) fn second_location(&self) -> Option<Hash> {
         self.layout
             .second
             .as_ref()
@@ -193,14 +201,21 @@ impl Store<'_> {
         self.unsaved = !written;
     }
 
-    pub fn record_second_ok(&mut self, now: i64) -> Result<(), Error> {
+    /// False when a save or a change of destination overtook the check.
+    pub fn record_second_ok(&mut self, verified: VerifiedSecond, now: i64) -> Result<bool, Error> {
         let mut state = self.state().ok_or(Error::Missing)?;
-        state.second_location = Some(self.second_location().ok_or(Error::Missing)?);
+        if state.pending.is_some()
+            || state.current != Some(verified.version)
+            || self.second_location() != Some(verified.location)
+        {
+            return Ok(false);
+        }
+        state.second_location = Some(verified.location);
         state.second_ok = Some(now);
         // A failed update must not advance the displayed success time.
         self.write_state(&state)?;
         self.hold(state, true);
-        Ok(())
+        Ok(true)
     }
 
     pub fn set_second(&mut self, second: Option<std::path::PathBuf>) {

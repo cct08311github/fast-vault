@@ -421,10 +421,7 @@ impl Frame {
                 return true;
             }
             let letter = u8::try_from(code).ok().filter(u8::is_ascii_uppercase);
-            if again && letter.is_some() {
-                return true;
-            }
-            return letter.is_some_and(|l| self.app.chord(char::from(l), shift));
+            return letter.is_some_and(|l| self.app.chord_key(char::from(l), shift, again));
         }
         let Some(key) = key_of(key) else {
             return false;

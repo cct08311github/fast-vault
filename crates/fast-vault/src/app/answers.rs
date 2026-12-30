@@ -41,9 +41,9 @@ impl App {
                     self.update_second();
                 } else if self.layout.second.is_some() {
                     match verified {
-                        Ok(Some(version)) => {
+                        Ok(Some(verified)) => {
                             self.second_failed = false;
-                            self.file(FileJob::SecondDone(version));
+                            self.file(FileJob::SecondDone(verified));
                             self.check_code();
                         }
                         // The pending swap will trigger a fresh verification.

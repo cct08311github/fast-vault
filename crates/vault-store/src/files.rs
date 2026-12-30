@@ -186,12 +186,26 @@ impl Store<'_> {
     }
 
     fn pending_files(&self) -> Result<Vec<Pending>, Error> {
+        Ok(self.scan_pending()?.0)
+    }
+
+    /// Startup offers the readable copies even when another one is busy.
+    /// Saving also needs to know why a recorded base could not be found.
+    fn scan_pending(&self) -> Result<(Vec<Pending>, Option<DiskError>), Error> {
         let mut found = Vec::new();
+        let mut unreadable = None;
         for item in self.list(&self.layout.root)? {
             if let Some(revision) = names::parse_pending(&item.name).filter(|_| !item.is_dir) {
                 let path = self.layout.root.join(&item.name);
-                let bytes = self.read_patiently(&path, MAX_FILE);
-                let hash = bytes.ok().map(|b| hash(&b));
+                let hash = match self.read_patiently(&path, MAX_FILE) {
+                    Ok(bytes) => Some(hash(&bytes)),
+                    // An absent or oversized copy cannot be the saved base.
+                    Err(DiskError::NotFound | DiskError::TooLarge) => None,
+                    Err(e) => {
+                        unreadable.get_or_insert(e);
+                        None
+                    }
+                };
                 found.push(Pending {
                     path,
                     revision,
@@ -199,7 +213,7 @@ impl Store<'_> {
                 });
             }
         }
-        Ok(found)
+        Ok((found, unreadable))
     }
 
     /// Looks only; changes nothing.
@@ -328,8 +342,11 @@ impl Store<'_> {
             }
         }
         if from_waiting && !swapped {
-            let pending = self.pending_files()?;
+            let (pending, unreadable) = self.scan_pending()?;
             let Some(file) = pending.iter().find(|p| p.hash == waiting) else {
+                if let Some(e) = unreadable {
+                    return Err(e.into());
+                }
                 return Ok(Outcome::ChangedElsewhere);
             };
             if restoring {

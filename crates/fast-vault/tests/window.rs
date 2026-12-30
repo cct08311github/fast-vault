@@ -151,6 +151,29 @@ fn quitting_waits_for_the_new_edit_even_when_an_older_retry_succeeded() {
 }
 
 #[test]
+fn a_draft_that_cannot_be_built_stops_the_first_quit_and_shows_why() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.act(Act::NewEntry);
+    s.fill(Slot::Title, "unfinished");
+    // A draft cannot contain an entry and a group with the same id.
+    let Page::Edit(editor) = &mut s.app.page else {
+        panic!("not editing")
+    };
+    editor.entry = editor.group;
+    s.app.quit();
+    s.settle();
+    assert!(s.app.vault().is_none());
+    assert!(!s.app.is_quitting());
+    assert!(!s.wants.iter().any(|w| matches!(w, Want::Quit)));
+    s.sees("編輯中的內容沒能存成草稿");
+    s.app.quit();
+    s.settle();
+    assert!(s.wants.iter().any(|w| matches!(w, Want::Quit)));
+}
+
+#[test]
 fn a_late_failed_retry_respects_an_explicit_decision_to_discard() {
     use fast_vault::lanes::Done;
 
@@ -410,6 +433,79 @@ fn import_change_and_go_back() {
             assert_eq!(v.field(&e.id, field).unwrap().as_str(), expected);
         }
     }
+}
+
+#[test]
+fn holding_a_shortcut_never_repeats_an_app_action_or_steals_native_editing() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    assert!(s.app.chord_key('N', false, false));
+    s.settle();
+    s.fill(Slot::Title, "sample");
+    for letter in ['Z', 'V', 'X', 'C'] {
+        assert!(!s.app.chord_key(letter, false, true));
+    }
+    for letter in ['N', 'S', 'L', 'F'] {
+        assert!(s.app.chord_key(letter, false, true));
+        s.settle();
+        assert!(matches!(s.app.page, Page::Edit(_)));
+        assert_eq!(s.app.typed(Slot::Title), "sample");
+        assert!(s.app.lines.0.is_empty());
+        assert!(s.app.question.is_none());
+    }
+    assert!(s.app.chord_key('S', false, false));
+    s.settle();
+    assert_eq!(s.app.lines.0.len(), 1);
+}
+
+#[test]
+fn a_missing_notification_source_keeps_the_idle_lock_and_the_warning() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.now.exposed = true;
+    assert!(!s.app.begin(s.now));
+    assert!(
+        fast_vault::pages::alerts(&s.app)
+            .iter()
+            .any(|(a, _)| *a == Alert::Exposed)
+    );
+    s.now.idle = Some(s.app.settings.idle * 60_000);
+    assert!(s.app.begin(s.now));
+    s.settle();
+    assert!(s.app.vault().is_none());
+}
+
+#[test]
+fn restoring_without_writable_undo_backups_keeps_the_page_and_original_file() {
+    let disk = FakeDisk::new();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    s.add("first", "sample", SECRET);
+    let original = disk.get(&layout().main()).unwrap();
+    s.act(Act::Copies);
+    s.click(Act::Backup(1));
+    assert!(matches!(&s.app.page, Page::Other { .. }));
+    // A read-only folder suffices when it already has a readable undo copy.
+    // Keep that copy busy so restoring also needs to write a replacement.
+    let undo = disk
+        .files()
+        .into_iter()
+        .find(|p| p.starts_with(layout().backups()) && disk.get(p).as_ref() == Some(&original))
+        .unwrap();
+    disk.set_closed(&undo, true);
+    disk.set_read_only(&layout().backups(), true);
+    s.click(Act::Restore);
+    s.sees("還原未完成");
+    assert!(matches!(&s.app.page, Page::Other { .. }));
+    assert_eq!(disk.get(&layout().main()).unwrap(), original);
+    assert_eq!(s.app.lines.0.len(), 1);
+    disk.set_read_only(&layout().backups(), false);
+    disk.set_closed(&undo, false);
+    s.click(Act::Restore);
+    assert!(matches!(&s.app.page, Page::Entry));
+    assert!(s.app.lines.0.is_empty());
 }
 
 #[test]

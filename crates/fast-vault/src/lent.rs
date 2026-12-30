@@ -114,6 +114,19 @@ mod tests {
     }
 
     #[test]
+    fn taking_back_a_poisoned_loan_releases_it_without_another_use() {
+        let mut loans = Loans::default();
+        let (gone, told) = channel();
+        let lent = loans.lend(Tells(gone));
+        let stopped = std::panic::catch_unwind(|| lent.with::<()>(|_| panic!("test interruption")));
+        assert!(stopped.is_err());
+        assert!(lent.0.value.is_poisoned());
+        loans.take_back();
+        assert!(told.try_recv().is_ok());
+        assert!(lent.take().is_none());
+    }
+
+    #[test]
     fn what_waits_in_a_queue_goes_at_once() {
         let mut loans = Loans::default();
         let (gone, told) = channel();

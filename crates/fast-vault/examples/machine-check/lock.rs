@@ -131,19 +131,18 @@ pub fn run(args: &Args, how: &str) -> Result<i32, String> {
             }
         }
         _ => {
-            println!("閒置測試：約 75 秒內請不要碰鍵盤與滑鼠。");
+            println!("閒置測試：測試結束前請不要碰鍵盤與滑鼠，最長約 90 秒。");
             let locked = !args.sabotage && wait(90, || app.edit().is_none());
-            let took = after(since);
-            let quiet = vault_win::idle::without_input().is_some_and(|i| i >= 55_000);
-            let outcome = match () {
-                // Somebody touched something, so the wait tells nothing.
-                () if !args.sabotage
-                    && (!quiet || !answers(app.hwnd) || session() != Some((true, false))) =>
-                {
-                    Outcome::Unverified
-                }
-                // Sooner than a minute, something else locked it.
-                () => Outcome::of(locked && (55.0..=75.0).contains(&took)),
+            let elapsed = ticks() - since;
+            let took = elapsed as f32 / 1000.0;
+            let verdict =
+                crate::checks::idle_lock(elapsed, vault_win::idle::without_input(), locked);
+            let outcome = if args.sabotage {
+                Outcome::Fail
+            } else if !answers(app.hwnd) || session() != Some((true, false)) {
+                Outcome::Unverified
+            } else {
+                verdict.map_or(Outcome::Unverified, Outcome::of)
             };
             report.check(
                 outcome,

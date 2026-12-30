@@ -290,9 +290,17 @@ impl App {
 
     /// Ctrl with a letter. True if it means something here.
     pub fn chord(&mut self, letter: char, shift: bool) -> bool {
+        self.chord_key(letter, shift, false)
+    }
+
+    /// A held shortcut must not fire again. Unhandled letters, including
+    /// native paste and undo in an ordinary edit box, still go to Windows.
+    pub fn chord_key(&mut self, letter: char, shift: bool, again: bool) -> bool {
         self.used();
         if letter == 'L' {
-            self.lock();
+            if !again {
+                self.lock();
+            }
             return true;
         }
         let main = matches!(self.screen, Screen::Main);
@@ -303,7 +311,9 @@ impl App {
         let act = match (letter, shift) {
             ('P', true) => Act::Menu,
             ('F', false) => {
-                self.search();
+                if !again {
+                    self.search();
+                }
                 return true;
             }
             ('S', false) if matches!(self.page, Page::Edit(_)) => Act::Save,
@@ -315,6 +325,9 @@ impl App {
             ('C', false) if !typing || self.searching => Act::CopyField(Field::Secret),
             _ => return false,
         };
+        if again {
+            return true;
+        }
         let leaves = matches!(act, Act::NewEntry | Act::Edit | Act::Menu);
         if !leaves || self.leave_page() {
             self.act(act);

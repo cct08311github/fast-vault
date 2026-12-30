@@ -21,7 +21,7 @@ use vault_store::backup::Removed;
 use vault_store::disk::Disk;
 use vault_store::files::Report;
 use vault_store::names::Layout;
-use vault_store::state::Version;
+use vault_store::state::VerifiedSecond;
 use vault_store::{Files, Store};
 use zeroize::Zeroizing;
 
@@ -89,7 +89,7 @@ pub enum FileJob {
     },
     ForgetOld(Lent<(Session, Zeroizing<String>)>),
     SecondLocation(Option<PathBuf>, u64),
-    SecondDone(Version),
+    SecondDone(VerifiedSecond),
     Settings(Settings),
 }
 
@@ -173,7 +173,7 @@ pub enum Done {
     Drafts(Box<Session>, Result<Vec<OtherDraft>>),
     /// False while a draft is only in memory.
     DraftsWritten(bool),
-    Second(std::result::Result<Option<Version>, vault_store::Error>),
+    Second(std::result::Result<Option<VerifiedSecond>, vault_store::Error>),
     Settings(bool),
     /// Nothing if it could not be read or is too large.
     Read(Browse, PathBuf, Option<Zeroizing<Vec<u8>>>),

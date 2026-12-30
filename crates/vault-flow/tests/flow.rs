@@ -1,6 +1,6 @@
 //! The whole way from file to vault and back, on a disk that can fail.
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use vault_core::grant;
 use vault_core::kdbx::{Database, Locked};
@@ -101,6 +101,29 @@ fn a_view_or_stale_revision_cannot_start_a_save() {
 }
 
 #[test]
+fn a_late_success_cannot_confirm_a_different_folder_even_for_the_same_version() {
+    let d = disk();
+    let (mut desk, _, _) = start(&d);
+    let copying = desk.files();
+    let other = PathBuf::from("/different");
+    desk.set_second(Some(other.clone()));
+    let late = copying.sync_current_to_second(NOW).unwrap().unwrap();
+    assert_eq!(desk.second_done(late, NOW), Err(Error::NotInPlace));
+    assert_eq!(desk.second_ok(), None);
+    d.put(&other.join("readme.txt"), b"test");
+    let fresh = desk
+        .files()
+        .sync_current_to_second(NOW + 1)
+        .unwrap()
+        .unwrap();
+    desk.second_done(fresh, NOW + 1).unwrap();
+    assert_eq!(desk.second_ok(), Some(NOW + 1));
+    desk.set_second(None);
+    assert_eq!(desk.second_done(fresh, NOW + 2), Err(Error::NotInPlace));
+    assert_eq!(desk.second_ok(), None);
+}
+
+#[test]
 fn second_location_confirmation_must_match_the_current_vault() {
     let d = disk();
     let (mut desk, mut session, id) = start(&d);
@@ -117,6 +140,17 @@ fn second_location_confirmation_must_match_the_current_vault() {
         .unwrap();
     desk.second_done(latest, NOW + 2).unwrap();
     assert_eq!(desk.second_ok(), Some(NOW + 2));
+}
+
+#[test]
+fn an_offline_second_folder_is_not_first_use_when_no_local_file_remains() {
+    let missing = FakeDisk::new();
+    assert!(desk(&missing).look(false).is_err());
+    let d = disk();
+    d.set_offline(Path::new("/second"), true);
+    assert!(desk(&d).look(false).is_err());
+    d.set_offline(Path::new("/second"), false);
+    assert!(matches!(desk(&d).look(false), Ok(Look::New)));
 }
 
 #[test]
