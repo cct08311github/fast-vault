@@ -1,6 +1,6 @@
 # FastVault 交接
 
-**接力棒：** 進行中（送審凍結）。Codex，2027-01-01 22:34 +08:00。[#21 登記](https://github.com/cct08311github/fast-vault/issues/21#issuecomment-8282513876)，分支 `codex/21-keepassxc-gui`。只改驗收與文件，不發佈。合併後從最新主線接手。
+**接力棒：** 進行中。Codex，2027-01-01 23:03 +08:00。[#18 登記](https://github.com/cct08311github/fast-vault/issues/18#issuecomment-8283841878)，分支 `codex/18-windows-acceptance`。由 `27c5cdb` 接續 Windows 驗收，僅用合成資料。必驗項目未齊不發佈。
 
 **1.0.0.0（2026-12-31）：** 使用者決定先發佈，全版審查與下面的驗收在發佈後補做，待辦在 [#18 到 #21](https://github.com/cct08311github/fast-vault/issues)。只限這一次，之後的版本仍要先審完、先問使用者。以下「不可發佈」的舊敘述以這段為準。版本號規則見 [release.md](release.md#版本號)。
 
