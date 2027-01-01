@@ -339,7 +339,7 @@ fn gate(app: &App, copies: &[Copy], choose: bool, pick: Option<usize>, by_code: 
         ));
     }
     if !app.state.settled {
-        parts.push(dim("上次的內容已寫入，正在等待換上正式檔。"));
+        parts.push(dim("上次的內容已寫入，正式檔與存檔紀錄還沒核對完成。"));
     }
     let candidates = match pick {
         Some(n) => copies.get(n..=n).unwrap_or_default(),
