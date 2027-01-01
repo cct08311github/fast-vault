@@ -2,6 +2,9 @@
 //! The pictures it takes of itself go to `target/pictures`.
 #![cfg(windows)]
 
+#[path = "frame/mod.rs"]
+mod acceptance;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,6 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{s, w};
 
 const ONE: &str = "tulip7 Kanban glacier ox";
+const TITLE: &str = "檔案伺服器";
+const SECRET: &str = "Pw-1-abc";
 
 struct Window {
     hwnd: HWND,
@@ -24,7 +29,7 @@ struct Window {
 
 /// Moves the mouse by nothing, as posted messages are no input to Windows: a
 /// computer nobody has touched for five minutes locks the vault at once.
-fn touch() {
+fn touch() -> bool {
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -36,9 +41,8 @@ fn touch() {
     };
     // SAFETY: a structure of the stated size.
     let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
-    assert_eq!(sent, 1);
     std::thread::sleep(Duration::from_millis(50));
-    assert!(vault_win::idle::without_input().is_some_and(|idle| idle < 10_000));
+    sent == 1 && vault_win::idle::without_input().is_some_and(|idle| idle < 10_000)
 }
 
 /// Handles messages until something is so.
@@ -198,7 +202,7 @@ fn a_vault_from_its_making_to_the_next_start() {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetFocus(Some(hwnd));
     }
-    touch();
+    assert!(touch());
     until("the first look", |a| matches!(a.screen, Screen::New));
 
     // Secrets go to the window itself.
@@ -233,13 +237,13 @@ fn a_vault_from_its_making_to_the_next_start() {
     // Other text goes through the edit control, and back again.
     key(VK_N, true);
     assert_ne!(focused(), hwnd);
-    write("檔案伺服器");
-    until("the name", |a| a.typed(Slot::Title) == "檔案伺服器");
+    write(TITLE);
+    until("the name", |a| a.typed(Slot::Title) == TITLE);
     key(VK_TAB, false);
     write("svc_backup");
     key(VK_TAB, false);
     assert_eq!(focused(), hwnd);
-    write("Pw-1-abc");
+    write(SECRET);
     w.picture("3-edit");
     key(VK_S, true);
     until("the entry", |a| {
@@ -291,6 +295,7 @@ fn a_vault_from_its_making_to_the_next_start() {
     assert!(root.join("drafts").read_dir().unwrap().next().is_some());
 
     the_next_start_notes_a_damaged_copy(&base, &root);
+    acceptance::run(&base, &root);
 }
 
 /// Closing waits for what is under way.
