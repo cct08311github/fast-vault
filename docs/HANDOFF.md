@@ -6,7 +6,7 @@
 
 ## 目前版本
 
-- [#19](https://github.com/cct08311github/fast-vault/issues/19) 已取消 Windows 24 小時損壞檔耐久測試，未執行，不列為通過。Linux 手動測試不變。斷電驗收保留舊報告，另建基準，依同次開機的事件 12、41、6008 核對。
+- [#19](https://github.com/cct08311github/fast-vault/issues/19) 已取消 Windows 24 小時損壞檔耐久測試和 10 次虛擬機斷電驗收。前者未執行，後者本輪為 0／10。兩項都不列為通過。保留舊報告、Linux 手動測試及 500 次程序中止測試。
 - 本批至台北時間 2027-01-03 16:00 前，依授權免做 ai-review 全版與差異審查，未執行項目不列為通過。獨立複核、安全檢查及驗收照常。結果見各票與對應 PR。
 
 - [PR #17](https://github.com/cct08311github/fast-vault/pull/17) 已合併，1.0.0.0 的主線是 [PR #22](https://github.com/cct08311github/fast-vault/pull/22) 的 `5cc9ea2`。#23 沿用此基準，發佈說明保持「尚未發佈」。
@@ -20,7 +20,7 @@
 ## 下一步
 
 1. 本票合併後核對主線檢查與 `FastVault-release-main-<提交>`、符號、摘要及出處證明。依[發佈流程](release.md)使用同次建置的成品做[真機檢查](machine-check.md)，不再先建草稿。分支產物只供前期檢查。
-2. [設計第 12 節](design.md#12-驗證)的 Windows 真機測試、存檔期間虛擬機斷電 10 次及互通實測仍待驗。略過檢查後需重建基準。通過後另開只改版本說明的 PR，發佈後重驗下載檔。
+2. [設計第 12 節](design.md#12-驗證)的 Windows 真機測試及互通實測仍待驗。略過檢查後需重建基準。通過後另開只改版本說明的 PR，發佈後重驗下載檔。
 3. [#14](https://github.com/cct08311github/fast-vault/issues/14) 的整合複驗已結案。共用元件仍固定 `f60e38a`。若要換版，須另行核對鎖定檔、授權清單與整合測試。
 
 ## 範圍與待確認
