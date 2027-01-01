@@ -14,6 +14,7 @@ use super::*;
 
 mod clipboard;
 mod idle;
+mod screen;
 mod second;
 mod storage;
 
@@ -40,15 +41,17 @@ type Observation = Result<String, &'static str>;
 type Check = fn(&Path, &Path) -> Observation;
 
 pub(super) fn run(base: &Path, source: &Path) {
-    let checks: [(&str, Check); 6] = [
+    let checks: [(&str, Check); 7] = [
         ("clipboard-lock", clipboard::lock),
         ("clipboard-timeout", clipboard::timeout),
         ("clipboard-replacement", clipboard::replacement),
         ("read-only-and-failed-save", storage::refusal),
         ("second-local-folder", second::automatic),
         ("idle-one-minute", idle::measure),
+        // No more desktop interaction after this check.
+        ("Windows-screen-lock", screen::measure),
     ];
-    for name in ["clipboard-history", "Windows-screen-lock", "RDP-disconnect"] {
+    for name in ["clipboard-history", "RDP-disconnect"] {
         report(name, "UNVERIFIED", "not exercised by this test");
     }
     let eligible = hosted();
@@ -188,6 +191,15 @@ fn edit_entry(hwnd: HWND) -> HWND {
 }
 
 fn locked(hwnd: HWND, edit: HWND) {
+    cleared();
+    key(VK_F, true);
+    assert!(
+        focused() == hwnd && look(|a| a.editing().is_none() && a.session.is_none()) == Some(true)
+    );
+    hidden(hwnd, edit);
+}
+
+fn cleared() {
     assert!(
         look(|a| a.session.is_none()
             && a.vault().is_none()
@@ -210,10 +222,9 @@ fn locked(hwnd: HWND, edit: HWND) {
             }
         )
     });
-    key(VK_F, true);
-    assert!(
-        focused() == hwnd && look(|a| a.editing().is_none() && a.session.is_none()) == Some(true)
-    );
+}
+
+fn hidden(hwnd: HWND, edit: HWND) {
     // SAFETY: inspect only the previously populated control of this window.
     unsafe {
         assert!(IsChild(hwnd, edit).as_bool());

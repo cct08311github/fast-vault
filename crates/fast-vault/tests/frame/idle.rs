@@ -7,10 +7,8 @@ use windows::core::PWSTR;
 
 use super::*;
 
-fn session(hwnd: HWND) -> Option<u32> {
-    let (mut text, mut bytes) = (PWSTR::null(), 0);
-    // SAFETY: query only this session. Check length and level before using
-    // the union and release the Windows allocation on every successful call.
+pub(super) fn session(hwnd: HWND) -> Option<u32> {
+    // SAFETY: the handle belongs to this test thread.
     unsafe {
         if GetForegroundWindow() != hwnd
             || IsIconic(hwnd).as_bool()
@@ -18,6 +16,18 @@ fn session(hwnd: HWND) -> Option<u32> {
         {
             return None;
         }
+    }
+    let (id, locked) = active_session()?;
+    (!locked).then_some(id)
+}
+
+/// This session's ID and Windows lock state. Reject session 0, disconnected
+/// sessions and unknown flags. Do not inspect other sessions.
+pub(super) fn active_session() -> Option<(u32, bool)> {
+    let (mut text, mut bytes) = (PWSTR::null(), 0);
+    // SAFETY: query only this session. Check length and level before using
+    // the union and release the Windows allocation on every successful call.
+    unsafe {
         WTSQuerySessionInformationW(
             Some(WTS_CURRENT_SERVER_HANDLE),
             WTS_CURRENT_SESSION,
@@ -35,8 +45,8 @@ fn session(hwnd: HWND) -> Option<u32> {
             // Session 0 is not an interactive desktop. Unlocked is 1.
             (current.SessionId != 0
                 && current.SessionState == WTSActive
-                && current.SessionFlags == 1)
-                .then_some(current.SessionId)
+                && matches!(current.SessionFlags, 0 | 1))
+            .then_some((current.SessionId, current.SessionFlags == 0))
         } else {
             None
         };
