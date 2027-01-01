@@ -1,6 +1,6 @@
 # FastVault 交接
 
-**接力棒：** 進行中。Codex，2027-01-01 21:54 +08:00。[#21 登記](https://github.com/cct08311github/fast-vault/issues/21#issuecomment-8282513876)，分支 `codex/21-keepassxc-gui`，從主線 `c70e679` 接手。僅以合成資料和現有 Windows CI 補驗 KeePassXC 2.8.0 圖形版與 FastVault 輪流存檔。只改驗收程式與文件，不發佈。
+**接力棒：** 進行中（送審凍結）。Codex，2027-01-01 22:34 +08:00。[#21 登記](https://github.com/cct08311github/fast-vault/issues/21#issuecomment-8282513876)，分支 `codex/21-keepassxc-gui`。只改驗收與文件，不發佈。合併後從最新主線接手。
 
 **1.0.0.0（2026-12-31）：** 使用者決定先發佈，全版審查與下面的驗收在發佈後補做，待辦在 [#18 到 #21](https://github.com/cct08311github/fast-vault/issues)。只限這一次，之後的版本仍要先審完、先問使用者。以下「不可發佈」的舊敘述以這段為準。版本號規則見 [release.md](release.md#版本號)。
 
@@ -20,7 +20,7 @@
 ## 下一步
 
 1. 本票合併後核對主線檢查與 `FastVault-release-main-<提交>`、符號、摘要及出處證明。依[發佈流程](release.md)使用同次建置的成品做[真機檢查](machine-check.md)，不再先建草稿。分支產物只供前期檢查。
-2. [設計第 12 節](design.md#12-驗證)的 Windows 真機測試及互通實測仍待驗。略過檢查後需重建基準。通過後另開只改版本說明的 PR，發佈後重驗下載檔。
+2. `3198abe` 已通過 [Windows 互通 8 項](https://github.com/cct08311github/fast-vault/actions/runs/53151840205)，含 KeePassXC 2.8.0 圖形版合成資料互存 20 輪。其餘驗收見 #18、#20。發佈前核對同版證據，發佈後重驗下載檔。
 3. [#14](https://github.com/cct08311github/fast-vault/issues/14) 的整合複驗已結案。共用元件仍固定 `f60e38a`。若要換版，須另行核對鎖定檔、授權清單與整合測試。
 
 ## 範圍與待確認
