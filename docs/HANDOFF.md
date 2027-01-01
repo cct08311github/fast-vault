@@ -1,6 +1,6 @@
 # FastVault 交接
 
-**接力棒：** 可接手，2026-12-31。`codex/14-vault-review` 的內容已併入 `main`，從最新的 `main` 開新分支接續，不要再從舊分支提交。
+**接力棒：** 進行中，Codex，2027-01-01 09:18（UTC+8）。從 `main`（`5cc9ea2`）建立 `codex/23-readonly-vault`，處理 [#23](https://github.com/cct08311github/fast-vault/issues/23) 的唯讀主檔開啟流程與回歸測試。待審。
 
 **1.0.0.0（2026-12-31）：** 使用者決定先發佈，全版審查與下面的驗收在發佈後補做，待辦在 [#18 到 #21](https://github.com/cct08311github/fast-vault/issues)。只限這一次，之後的版本仍要先審完、先問使用者。以下「不可發佈」的舊敘述以這段為準。版本號規則見 [release.md](release.md#版本號)。
 
