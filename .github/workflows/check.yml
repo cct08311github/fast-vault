@@ -306,6 +306,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $expected = @(
             'keepassxc_and_we_take_turns'
+            'keepassxc_gui_and_we_take_turns'
             'keepassxc_merges_our_vaults'
             'we_import_what_keepassxc_exports'
             'a_file_made_elsewhere_becomes_a_vault'

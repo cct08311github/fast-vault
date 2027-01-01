@@ -6,6 +6,8 @@
 //!
 //! On Windows `python3` has to be on the path too, and what the programs print
 //! may end its lines with CRLF, which only the comparisons undo.
+//! The GUI test additionally requires the hosted Windows interop job. For a
+//! local CLI-only run on Windows add `--skip keepassxc_gui_and_we_take_turns`.
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -19,6 +21,16 @@ use vault_core::random::SystemRandom;
 use vault_core::recovery_code;
 use vault_core::tree::FieldEdit;
 use vault_core::vault::{Known, Notices, Prepared, Vault};
+
+#[path = "programs/gui.rs"]
+mod gui;
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs the hosted Windows interop job and its official KeePassXC 2.8.0 GUI"]
+fn keepassxc_gui_and_we_take_turns() {
+    gui::take_turns();
+}
 
 const RAM: u64 = 8 << 30;
 const NOW: i64 = 1_798_117_227;
