@@ -57,7 +57,7 @@ pub fn describe(e: &Error) -> String {
                 }
                 _ => file(&FileError::Disk(*reason)),
             };
-            format!("已處理副本選擇，但還無法核對正式檔。{record}{detail}請先確認重新列出的副本再繼續。")
+            format!("還無法核對正式檔。{record}{detail}處理後請再解鎖一次。")
         }
         Error::RecoveryCode => "復原碼有誤，請照紙上再輸入一次。".into(),
     }
@@ -357,11 +357,28 @@ mod tests {
                 reason: DiskError::Busy,
                 state_not_written,
             });
-            assert!(words.contains("已處理副本選擇"));
+            assert!(words.contains("還無法核對正式檔"));
+            assert!(words.contains("再解鎖一次"));
             assert!(words.contains("正被其他程式使用"));
             assert!(!words.contains("唯讀"));
             assert_eq!(words.contains("存檔紀錄尚未寫入"), state_not_written);
             assert!(!words.contains("改變了"));
+        }
+    }
+
+    #[test]
+    fn denied_verification_explains_the_next_unlock_with_or_without_a_record() {
+        for state_not_written in [false, true] {
+            let words = describe(&Error::ChoiceUnconfirmed {
+                reason: DiskError::Other(std::io::ErrorKind::PermissionDenied),
+                state_not_written,
+            });
+            assert!(words.contains("vault.kdbx"));
+            assert!(words.contains("取消「唯讀」"));
+            assert!(words.contains("讀寫權限"));
+            assert!(words.contains("再解鎖一次"));
+            assert!(!words.contains("副本選擇"));
+            assert_eq!(words.contains("存檔紀錄尚未寫入"), state_not_written);
         }
     }
 

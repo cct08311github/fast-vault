@@ -334,6 +334,9 @@ fn a_read_only_main_file_explains_how_to_finish_a_swap() {
     assert_eq!(disk.get(&main).unwrap(), newest);
     s.sees("vault.kdbx");
     s.sees("取消「唯讀」");
+    s.sees("再解鎖一次");
+    s.sees("正式檔與存檔紀錄還沒核對完成");
+    assert!(!s.words().contains("已處理副本選擇"));
     s.sees("讀寫權限");
     assert!(!s.words().contains("正在等待換上正式檔"));
 
