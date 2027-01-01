@@ -1,24 +1,24 @@
 # FastVault 交接
 
-**接力棒：** 可接手，2026-12-31。`codex/14-vault-review` 的內容已併入 `main`，從最新的 `main` 開新分支接續，不要再從舊分支提交。
+**接力棒：** 可接手，2027-01-01。[#23 登記](https://github.com/cct08311github/fast-vault/issues/23#issuecomment-8269939703) 的工作分支是 `codex/23-readonly-vault`。若尚未合併，請先查該票 PR。
 
 **1.0.0.0（2026-12-31）：** 使用者決定先發佈，全版審查與下面的驗收在發佈後補做，待辦在 [#18 到 #21](https://github.com/cct08311github/fast-vault/issues)。只限這一次，之後的版本仍要先審完、先問使用者。以下「不可發佈」的舊敘述以這段為準。版本號規則見 [release.md](release.md#版本號)。
 
 ## 目前版本
 
-- 目標 `main`（`1e9e05f`）。#14 尚未合併，1.0.0 未建草稿或發佈。**全版含安全待審，整合差異待複審**。合併、建草稿及公開前分別核對授權範圍與交付條件，見 [AGENTS.md](../AGENTS.md)。
+- [PR #17](https://github.com/cct08311github/fast-vault/pull/17) 已合併，1.0.0.0 的主線是 [PR #22](https://github.com/cct08311github/fast-vault/pull/22) 的 `5cc9ea2`。#23 沿用此基準，發佈說明保持「尚未發佈」。
+- 核對正式檔時若存取遭拒，會提示檢查唯讀屬性與讀寫權限，處理後須再解鎖。自動處理副本時不再誤稱使用者選了副本。未改換檔、備份或解鎖規則。
+- `e57a8c6` 已通過本機、Wine、[Windows 與互通檢查](https://github.com/cct08311github/fast-vault/actions/runs/53089661926)。獨立 Code Review、安全檢查已完成。差異審查第一輪的提示文字已修正並補測。全版及補審未完成部分經本批限時豁免，未列為通過。整合後結果見該票 PR。
 - #13 已整合。[PR #16](https://github.com/cct08311github/fast-vault/pull/16) 換用 fast-common 定案版 `f60e38a`。[先前的交接與驗證紀錄](https://github.com/cct08311github/fast-vault/blob/9996febecfb9e3a30c3a521b0212e2f5b340e5c4/docs/HANDOFF.md)。
 - `cacf515` 起新保險箱、復原檔與草稿用 AES-256-CBC。既有 ChaCha20 不自動換設定，KeePassXC 偶爾無法存檔時見使用說明第 8 節。
 - `4cf272c` 限定 `chrono` 維護公告的例外只適用測試用 `keepass@0.18.9`，正式建置另查一般與建置相依套件。未改鎖定檔及授權清單。
-- `8472426` 已整合換檔與復原選擇、第二位置備份、桌面提示及驗收紀錄調整。非作者 Code Review 已通過至此提交。已做本機安全檢查與[公開內容檢查](https://github.com/cct08311github/fast-vault/actions/runs/52723246648)，本機及 GitHub 都未載入私人詞表。
-- `8472426` 格式、Clippy（含 MSVC）、授權清單、Python 3 項與 `cargo deny check` 通過。macOS 一般及最佳化各 397 項，驗收工具各 23 項。Wine 視窗與 15 項補測通過。Wine 的 `icacls` 無實作，權限繼承及日誌以 Windows 核對。[Windows](https://github.com/cct08311github/fast-vault/actions/runs/52723279244) 通過 470 項，含 500 次存檔期間中斷程式，互通另 7 項。已逐項核對 420 項本機案例與 50 項 Windows 專屬案例，含 93 項指定回歸測試。三份分支產物的 SHA-256 相符，同次建置的四份主程式、兩份符號檔各自相同。
+- [先前驗收與待審紀錄](https://github.com/cct08311github/fast-vault/blob/5cc9ea272bdb5956a2c9a17f7ce6771b2c2bc861/docs/HANDOFF.md) 及[歷史審查清單](reviews/pending.md)保留，舊收據不能代替本版驗證。
 
 ## 下一步
 
-1. 首三輪差異審查共 11 段。已獲准集中修正，再加一次複審。最後一輪仍有必修就停止交付。僅剩低風險時列清單一次決定。最新結果看 [#14](https://github.com/cct08311github/fast-vault/issues/14) 及對應 PR。
-2. [待審清單](reviews/pending.md)。已核對 `982ce4d` 全版 15 段原始報告、處置及三項資產確認依據。舊收據仍待確認，交付前須核對本版全程式碼覆蓋及實際差異的有效收據。
-3. `fast-log`、`fast-look`、`fast-ui` 對應的 49 個檔案（含共用設定）已核對定案提交的 9 段收據。主程式整合另審。合併與建草稿前再查定案提交仍在上游主線。換版須同步鎖定檔、授權清單及重驗。公開內容檢查的上游實測狀態另核。
-4. 通過後依 [README](../README.md#發佈新版) 在 `main` 驗證同次建置的草稿、程式、符號、SHA-256 及出處證明。用**同一份草稿**做[真機檢查](machine-check.md)與[設計第 12 節](design.md#12-驗證)驗收。Windows 真機驗收、24 小時測試及存檔期間虛擬機斷電 100 次仍待完成。略過檢查後需重建基準。分支產物只供前期檢查。
+1. #23 合併後核對主線檢查與 `FastVault-release-main-<提交>`、符號、摘要及出處證明。依[發佈流程](release.md)使用同次建置的成品做[真機檢查](machine-check.md)，不再先建草稿。分支產物只供前期檢查。
+2. [設計第 12 節](design.md#12-驗證)的 Windows 真機測試、24 小時測試、存檔期間虛擬機斷電 100 次及互通實測仍待驗。略過檢查後需重建基準。通過後另開只改版本說明的 PR，發佈後重驗下載檔。
+3. [#14](https://github.com/cct08311github/fast-vault/issues/14) 追蹤整合審查。共用元件仍固定 `f60e38a`。若要換版，須另行核對鎖定檔、授權清單與整合測試。
 
 ## 範圍與待確認
 

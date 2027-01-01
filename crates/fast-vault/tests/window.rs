@@ -310,6 +310,44 @@ fn a_busy_staged_original_does_not_label_the_installed_copy_as_older() {
 }
 
 #[test]
+fn a_read_only_main_file_explains_how_to_finish_a_swap() {
+    use vault_store::files::Action;
+
+    let disk = FakeDisk::new();
+    let main = layout().main();
+    let mut s = Stage::new(&disk);
+    s.make_vault(ONE);
+    disk.set_busy(&main, true);
+    s.add("current entry", "u", SECRET);
+    drop(s);
+    disk.set_busy(&main, false);
+
+    // Restart after the move, before the record was updated.
+    let startup = || vault_store::Store::new(&disk, layout()).startup().unwrap();
+    disk.replace(&startup().pending[0].path, &main).unwrap();
+    let newest = disk.get(&main).unwrap();
+    disk.set_read_only(&main, true);
+    let mut s = Stage::new(&disk);
+    s.unlock(ONE);
+    assert!(s.app.session.is_none());
+    assert_eq!(startup().action, Action::FinishRecord);
+    assert_eq!(disk.get(&main).unwrap(), newest);
+    s.sees("vault.kdbx");
+    s.sees("取消「唯讀」");
+    s.sees("再解鎖一次");
+    s.sees("正式檔與存檔紀錄還沒核對完成");
+    assert!(!s.words().contains("已處理副本選擇"));
+    s.sees("讀寫權限");
+    assert!(!s.words().contains("正在等待換上正式檔"));
+
+    disk.set_read_only(&main, false);
+    s.unlock(ONE);
+    s.sees("current entry");
+    assert_eq!(startup().action, Action::Open);
+    assert_eq!(disk.get(&main).unwrap(), newest);
+}
+
+#[test]
 fn unread_newer_content_and_a_swapped_vault_are_not_passed_over() {
     let disk = FakeDisk::new();
     let mut s = Stage::new(&disk);
