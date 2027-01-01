@@ -1,6 +1,6 @@
 # FastVault 交接
 
-**接力棒：** 進行中（送審凍結），Codex，2027-01-01 19:03 +08:00。[#19 登記](https://github.com/cct08311github/fast-vault/issues/19#issuecomment-8279492754)，工作分支 `codex/19-power-evidence`。只處理存檔中斷驗收與核定的 10 次標準。若已合併，請從最新的 `main` 接手。
+**接力棒：** 進行中。Codex，2027-01-01 20:20 +08:00。[#26 登記](https://github.com/cct08311github/fast-vault/issues/26#issuecomment-8280847155)，分支 `codex/26-acceptance-docs`。只同步 #19 的驗收文件，不發佈。合併後請從最新的 `main` 接手。
 
 **1.0.0.0（2026-12-31）：** 使用者決定先發佈，全版審查與下面的驗收在發佈後補做，待辦在 [#18 到 #21](https://github.com/cct08311github/fast-vault/issues)。只限這一次，之後的版本仍要先審完、先問使用者。以下「不可發佈」的舊敘述以這段為準。版本號規則見 [release.md](release.md#版本號)。
 
