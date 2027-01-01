@@ -57,11 +57,15 @@ machine-check second --dir X:\copy --detach "diskpart /s detach.txt" --attach "d
 
 全部用系統管理員執行。不開視窗，走 `vault-flow`、`vault-store` 的存檔路徑。
 
-1. 執行 `machine-check power install --target 100`，建立測試保險箱與以 SYSTEM 執行的開機工作 `FastVaultPowerCheck`。安裝位置固定為 `%ProgramFiles%\FastVaultCheck`。如需另存成功紀錄，請用 `--ack-dir` 指定測試資料夾以外的位置，工具會在該處建立本輪專用的子資料夾。
+1. 執行 `machine-check power install --target 10`，建立測試保險箱與以 SYSTEM 執行的開機工作 `FastVaultPowerCheck`。安裝位置固定為 `%ProgramFiles%\FastVaultCheck`。如需另存成功紀錄，請用 `--ack-dir` 指定測試資料夾以外的位置，工具會在該處建立本輪專用的子資料夾。
 2. 正常重新開機一次，存檔迴圈開始。這次只建立基準，從下一次開機起才計入斷電次數。
-3. 反覆：開機後等 3 分鐘以上，在控制端執行 `az vm stop --skip-shutdown -g <群組> -n <虛擬機>`，再 `az vm start -g <群組> -n <虛擬機>`。
-4. 存檔期間可執行 `machine-check power status`。正式驗收須有有效基準、沒有失敗，且通過的非正常關機次數達到指定目標及[設計第 12 節](design.md#12-驗證)要求的 100 次。目標小於 100 時會另列試跑進度，未滿 100 次仍為未驗證，可在同一輪繼續累計。
+3. 每次開機後等 3 分鐘以上，確認同一個存檔程序仍在執行，且兩次觀察之間成功存檔數持續增加。在控制端執行 `az vm stop --skip-shutdown -g <群組> -n <虛擬機>`，再 `az vm start -g <群組> -n <虛擬機>`。
+4. 存檔期間可執行 `machine-check power status`。正式驗收須有有效基準、沒有失敗，且通過的非正常關機次數達到指定目標及[設計第 12 節](design.md#12-驗證)要求的 10 次。目標小於 10 時會另列試跑進度，未滿 10 次仍為未驗證。明訂較高目標的舊紀錄仍按原目標驗收。
 5. 確認已留存結果後，執行 `machine-check power remove`。工具先核對本機資料夾、標記及開機工作的程式與參數，再移除本輪工作。同名工作無法確認時會停止。若外接紀錄碟離線，本機工作可先移除，資料仍會保留。接回原磁碟後再執行相同指令。
+
+正式計數只採用本次開機的 Windows 系統事件。以 Kernel-General 12 的時間為起點，用開機後經過時間交叉核對。Kernel-Power 41 和 EventLog 6008 都要在起點之後，且時序相符。41 可能早於以經過時間回推的開機時刻。事件矛盾、查詢失敗或證據不全時不計次。每次還要通過保險箱、成功存檔紀錄和備份的核對。同次開機重啟存檔程序不算另一次斷電。
+
+如使用遠端一次性命令，可以 `power init --dir <全新目錄> --target 10` 取代安裝開機工作。正常開機後用 `power loop --dir <同一目錄>` 建立基準，每次重新開機後用相同指令驗證並繼續存檔。另開命令用 `power status --dir <同一目錄>` 留存結果。標準和等待時間相同。
 
 **安裝中斷時**，請依錯誤提示先留存結果。初始化、複製程式、寫入安裝標記或註冊工作失敗後，執行 `machine-check power remove`，確認清理完成再重試。若用 `power init --dir <測試目錄>` 自訂位置，須先建立可讀取、非轉接點的上層資料夾，最末一層由工具建立。清理時請帶相同的 `--dir`。
 

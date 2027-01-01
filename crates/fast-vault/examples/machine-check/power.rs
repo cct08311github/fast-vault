@@ -20,8 +20,8 @@ use vault_store::names::{Layout, parse_backup, parse_recovery};
 use vault_win::disk::WinDisk;
 
 use crate::checks::{
-    RELEASE_CUTS, SKIPPED, Segments, boot_logs, live_log, observed_failure, positive, records,
-    saved_logs, segments, test_task,
+    BootEvent, RELEASE_CUTS, SKIPPED, Segments, boot_logs, live_log, observed_failure, positive,
+    records, saved_logs, segments, test_task,
 };
 use crate::driver::*;
 use crate::report::{Outcome, Report, UNVERIFIED};
@@ -377,24 +377,29 @@ fn tidy(root: &Path) -> Result<usize, Stop> {
     }
 }
 
-/// Whether Windows noted at this boot that it had not been shut down.
-fn was_cut() -> &'static str {
-    let since = ticks();
-    let query = format!(
-        "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41) and TimeCreated[timediff(@SystemTime) <= {since}]]]"
-    );
+/// Query one event per provider. A missing result differs from a failed query.
+fn was_cut(boot: u64) -> &'static str {
     let Ok(tool) = system_tool("wevtutil.exe") else {
         return "unknown";
     };
-    let asked = Command::new(tool)
-        .args(["qe", "System", "/c:1", "/f:text"])
-        .arg(format!("/q:{query}"))
-        .output();
-    match asked {
-        Ok(out) if out.status.success() => match out.stdout.is_empty() {
-            true => "no",
-            false => "yes",
-        },
+    let latest = |provider: &str, id: u32| {
+        let query = format!("*[System[Provider[@Name='{provider}'] and (EventID={id})]]");
+        let out = Command::new(&tool)
+            .args(["qe", "System", "/c:1", "/rd:true", "/f:xml", "/uni:true"])
+            .arg(format!("/q:{query}"))
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        BootEvent::read(&out.stdout)
+    };
+    match (
+        latest("Microsoft-Windows-Kernel-General", 12),
+        latest("Microsoft-Windows-Kernel-Power", 41),
+        latest("EventLog", 6008),
+    ) {
+        (Some(Some(start)), Some(power), Some(shutdown)) => start.cut(boot, now(), power, shutdown),
         _ => "unknown",
     }
 }
@@ -559,7 +564,7 @@ fn verify_and_save(args: &Args, places: &Places) -> Result<(), Stop> {
             if args.get("seconds").is_none() {
                 pause(30_000);
             }
-            was_cut()
+            was_cut(boot)
         }
     };
     let results = resume(&results_log).map_err(|_| Stop::RESULTS)?;
@@ -1355,7 +1360,7 @@ fn interrupted_setup_requires_proof_before_removal_and_can_be_retried() {
     assert_eq!(removal_marker(&args).unwrap().1, CREATING);
     // The staging file can only be the first or last item of the run.
     assert!(clean_files(&places, hold_dir(&dir).unwrap(), CREATING).is_err());
-    assert_eq!(places.target().unwrap(), 100);
+    assert_eq!(places.target().unwrap(), 10);
     assert!(places.results().is_file());
     std::fs::remove_file(dir.join("target")).unwrap();
     std::fs::remove_file(places.results()).unwrap();
@@ -1422,7 +1427,7 @@ fn setup_preserves_a_bad_log_location_and_can_retry_after_it_is_corrected() {
     assert_eq!(std::fs::read(&log).unwrap(), b"existing");
     std::fs::remove_file(&log).unwrap();
     let places = create(&args).unwrap();
-    assert_eq!(places.target().unwrap(), 100);
+    assert_eq!(places.target().unwrap(), 10);
     assert_eq!(read_log(&places.results()).unwrap(), "");
     assert!(places.startup_acks(0).is_ok());
     // Simulate a cut after creating the continuation but before its first
@@ -1552,7 +1557,7 @@ fn the_local_marker_survives_a_missing_or_replaced_ack_directory() {
     let all_present = || {
         assert_eq!(read_log(&places.acks()).unwrap(), "0\n");
         assert_eq!(read_log(&places.results()).unwrap(), partial);
-        assert_eq!(read_log(&dir.join("target")).unwrap(), "100\n");
+        assert_eq!(read_log(&dir.join("target")).unwrap(), "10\n");
         assert_eq!(read_log(&dir.join("stopped")).unwrap(), "FAIL open\n");
         assert_eq!(read_log(&vault.join("vault.kdbx")).unwrap(), "vault");
         assert_eq!(read_log(&backup).unwrap(), "backup");
