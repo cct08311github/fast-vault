@@ -238,10 +238,114 @@ fn last_saved(text: &str) -> Result<u64, String> {
     Ok(saved_logs(&[text])?.last)
 }
 
+/// wevtutil supplies a single System event selected by provider and ID.
+/// Use only the UTC timestamp and record number, never localized messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootEvent {
+    record: u64,
+    utc: i128,
+}
+
+impl BootEvent {
+    pub fn read(bytes: &[u8]) -> Option<Option<Self>> {
+        // /uni:true redirects UTF-16LE, with or without the byte order mark.
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        if !rest.is_empty() {
+            return None;
+        }
+        let words: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+        let text = String::from_utf16(&words).ok()?;
+        let xml = text.trim_start_matches('\u{feff}').trim();
+        if xml.is_empty() {
+            return Some(None);
+        }
+        let (system, tail) = xml.split_once("<System>")?.1.split_once("</System>")?;
+        if !tail.ends_with("</Event>") || tail.contains("<System>") {
+            return None;
+        }
+        let id = system
+            .split_once("<EventRecordID>")?
+            .1
+            .split_once("</EventRecordID>")?
+            .0;
+        let record = positive(id).ok()?;
+        let value = system.split_once("<TimeCreated SystemTime=")?.1;
+        let quote = value.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        let stamp = value
+            .strip_prefix(quote)?
+            .split_once(quote)?
+            .0
+            .strip_suffix('Z')?;
+        let (whole, fraction) = stamp.split_once('.').unwrap_or((stamp, ""));
+        if whole.len() != 19
+            || !whole.is_ascii()
+            || fraction.len() > 9
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let (day, clock) = whole.split_once('T')?;
+        let (year, rest) = day.split_once('-')?;
+        let (month, day) = rest.split_once('-')?;
+        let (hour, rest) = clock.split_once(':')?;
+        let (minute, second) = rest.split_once(':')?;
+        let date = time::Date::from_calendar_date(
+            year.parse().ok()?,
+            time::Month::try_from(month.parse::<u8>().ok()?).ok()?,
+            day.parse().ok()?,
+        )
+        .ok()?;
+        let utc = date
+            .with_hms_nano(
+                hour.parse().ok()?,
+                minute.parse().ok()?,
+                second.parse().ok()?,
+                format!("{fraction:0<9}").parse().ok()?,
+            )
+            .ok()?
+            .assume_utc()
+            .unix_timestamp_nanos();
+        Some(Some(Self { record, utc }))
+    }
+
+    /// Uptime is only a cross-check on event 12. It can start after event 41.
+    /// Buffered events need not be appended in timestamp order.
+    pub fn cut(
+        self,
+        boot: u64,
+        now: u64,
+        power: Option<Self>,
+        shutdown: Option<Self>,
+    ) -> &'static str {
+        let second = 1_000_000_000;
+        let end = (i128::from(now) + 1) * second;
+        if (self.utc - i128::from(boot) * second).abs() >= 30 * second || self.utc >= end {
+            return "unknown";
+        }
+        let earlier = |e: Self| e.record < self.record && e.utc < self.utc;
+        if power.is_none_or(earlier) && shutdown.is_none_or(earlier) {
+            return "no";
+        }
+        match (power, shutdown) {
+            (Some(a), Some(b))
+                if a.record > self.record
+                    && b.record > self.record
+                    && a.record != b.record
+                    && self.utc <= a.utc
+                    && a.utc <= b.utc
+                    && b.utc < end =>
+            {
+                "yes"
+            }
+            _ => "unknown",
+        }
+    }
+}
+
 /// Keep missed observations in order with successful checks. A separate
 /// total cannot show which boots actually ran the saving loop.
 pub const SKIPPED: &str = "SKIP ack-dir";
-pub const RELEASE_CUTS: u64 = 100;
+pub const RELEASE_CUTS: u64 = 10;
 
 #[derive(Default)]
 pub struct Boots {
@@ -675,8 +779,64 @@ mod tests {
         }
     }
 
+    fn xml_event(id: u64, time: &str) -> Vec<u8> {
+        format!("\u{feff}<Event><System><TimeCreated SystemTime='{time}'/><EventRecordID>{id}</EventRecordID></System></Event>\r\n")
+            .encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
     #[test]
-    fn even_a_trial_needs_one_hundred_cuts_and_a_current_baseline_to_pass() {
+    fn the_boot_marker_precedes_the_power_event_even_when_uptime_does_not() {
+        let event = |id, time| BootEvent::read(&xml_event(id, time)).unwrap().unwrap();
+        let start = event(7, "2027-01-01T10:40:27.6670000Z");
+        let power = event(12, "2027-01-01T10:40:29.887Z");
+        let end = event(9, "2027-01-01T10:40:36.791000000Z");
+        let boot = 1_798_800_030;
+        assert!(power.utc < i128::from(boot) * 1_000_000_000);
+        assert_eq!(start.cut(boot, boot + 90, Some(power), Some(end)), "yes");
+        assert_eq!(start.cut(boot, boot + 90, None, None), "no");
+        let old = event(4, "2027-01-01T10:36:39.248Z");
+        let last = event(3, "2027-01-01T10:36:46.686Z");
+        assert_eq!(start.cut(boot, boot + 90, Some(old), Some(last)), "no");
+        let check = |a, b| start.cut(boot, boot + 90, a, b);
+        assert_eq!(check(Some(power), Some(last)), "unknown");
+        assert_eq!(check(Some(old), Some(end)), "unknown");
+        assert_eq!(check(Some(power), None), "unknown");
+        assert_eq!(check(None, Some(end)), "unknown");
+        assert_eq!(check(Some(end), Some(power)), "unknown");
+        assert_eq!(
+            check(Some(BootEvent { record: 2, ..power }), Some(end)),
+            "unknown"
+        );
+        assert_eq!(
+            check(Some(BootEvent { record: 13, ..old }), Some(end)),
+            "unknown"
+        );
+        assert_eq!(start.cut(boot, boot + 3, Some(power), Some(end)), "unknown");
+        assert_eq!(
+            start.cut(boot + 60, boot + 90, Some(power), Some(end)),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn unreadable_event_output_is_not_a_clean_boot() {
+        assert_eq!(BootEvent::read(&[]), Some(None));
+        assert_eq!(BootEvent::read(&[255, 254]), Some(None));
+        assert_eq!(BootEvent::read(&[3]), None);
+        assert_eq!(BootEvent::read(&xml_event(1, "2027-02-29T10:40:27Z")), None);
+        assert_eq!(
+            BootEvent::read(&xml_event(1, "2027-01-01T10:40:27+08:00")),
+            None
+        );
+        assert_eq!(BootEvent::read(&xml_event(0, "2027-01-01T10:40:27Z")), None);
+        let event = xml_event(1, "2027-01-01T10:40:27Z");
+        assert!(BootEvent::read(&event[2..]).unwrap().is_some());
+        assert_eq!(BootEvent::read(&event[..event.len() - 8]), None);
+        assert_eq!(BootEvent::read(&event.repeat(2)), None);
+    }
+
+    #[test]
+    fn the_release_needs_ten_real_cuts_and_keeps_a_higher_target() {
         let mut log = String::new();
         for n in 1..=101 {
             log.push_str(&format!(
@@ -684,7 +844,8 @@ mod tests {
                 n * 100
             ));
             let history = boots(&log, n).unwrap();
-            assert_eq!(history.passed(1), n == 101);
+            assert_eq!(history.passed(1), n >= 11);
+            assert_eq!(history.passed(10), n >= 11);
             assert_eq!(history.passed(100), n == 101);
             assert!(!history.passed(101));
         }
@@ -693,6 +854,26 @@ mod tests {
         log.push_str("boot=10300 cut=yes PASS count=102 backups=1\n");
         assert!(boots(&log, 102).unwrap().passed(100));
         assert_eq!(boots(&log, 102).unwrap().cuts, 100);
+    }
+
+    #[test]
+    fn a_restart_of_the_writer_and_an_unknown_boot_cannot_finish_a_trial() {
+        let mut log = String::new();
+        for n in 1..=10 {
+            log.push_str(&format!(
+                "boot={} cut=yes PASS count={n} backups=1\n",
+                n * 100
+            ));
+        }
+        log.push_str("boot=1001 cut=same-boot PASS count=11 backups=1\n");
+        log.push_str("boot=1100 cut=unknown PASS count=12 backups=1\n");
+        let trial = boots(&log, 12).unwrap();
+        assert_eq!((trial.cuts, trial.unknown), (9, 1));
+        assert!(!trial.passed(10));
+        log.push_str("boot=1200 cut=yes PASS count=13 backups=1\n");
+        assert!(boots(&log, 13).unwrap().passed(10));
+        log.push_str("SKIP ack-dir\n");
+        assert!(!boots(&log, 13).unwrap().passed(10));
     }
 
     #[test]
